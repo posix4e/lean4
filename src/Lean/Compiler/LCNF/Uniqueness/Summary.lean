@@ -7,6 +7,7 @@ module
 prelude
 public import Init.While
 public import Lean.CoreM
+public import Lean.Compiler.LCNF.PublicDeclsExt
 
 /-!
 # What a function does to uniqueness, as its callers see it
@@ -159,7 +160,12 @@ builtin_initialize summaryExt : PersistentEnvExtension (Name × Summary) (Name �
     addImportedFn := fun mods => pure <|
       mods.foldl (init := {}) fun m entries => entries.foldl (init := m) fun m (n, s) => m.insert n s
     addEntryFn := fun m (n, s) => m.insert n s
-    exportEntriesFn := fun m => m.foldl (init := #[]) fun acc n s => acc.push (n, s)
+    -- As for impure signatures: in a fixed order, and only public declarations to other modules,
+    -- so that a change to a private body does not rebuild what imports this one.
+    exportEntriesFnEx env m := Id.run do
+      let all := (m.foldl (init := #[]) fun acc n s => acc.push (n, s)).qsort fun a b => Name.quickLt a.1 b.1
+      let exported := all.filter fun (n, _) => isDeclPublic env n
+      return { exported, server := exported, «private» := all }
     asyncMode := .sync
     replay? := some fun oldState newState _ otherState =>
       PersistentHashMap.foldlNewEntries (·.insert · ·) newState oldState otherState
