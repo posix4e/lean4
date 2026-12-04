@@ -113,7 +113,7 @@ structure Summary where
 
 /-- `unique.locate`: place each error on the expression it is about, not on the declaration. -/
 register_builtin_option unique.locate : Bool := {
-  defValue := false
+  defValue := true
   descr := "report uniqueness errors at the offending expression"
 }
 

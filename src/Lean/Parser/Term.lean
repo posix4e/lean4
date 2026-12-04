@@ -539,6 +539,16 @@ as owned.
 -/
 @[builtin_term_parser] def unique   := leading_parser
   "@* " >> termParser leadPrec
+/--
+`claim% "name" x` is `x`, claimed to have exactly one reference at this point.
+
+For the places the uniqueness checker cannot follow, such as a value taken out of a structure
+that holds a function. The checker takes the claim on trust and goes on from a unique value. The
+claim is tested when the program runs: it prints `shared RC claim:name` if it is false. It looks
+at the outermost reference only.
+-/
+@[builtin_term_parser] def claim := leading_parser:maxPrec
+  "claim% " >> strLit >> ppSpace >> termParser maxPrec
 /-- A literal of type `Name`. -/
 @[builtin_term_parser] def quotedName := leading_parser nameLit
 /--
