@@ -247,7 +247,7 @@ Examples:
  * `Array.replicate 0 "anything" = #[]`
 -/
 @[extern "lean_mk_array", expose]
-def replicate {α : Type u} (n : Nat) (v : α) : Array α where
+def replicate {α : Type u} (n : Nat) (v : α) : @* Array α where
   toList := List.replicate n v
 
 /--

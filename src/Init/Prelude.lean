@@ -3387,14 +3387,14 @@ Constructs a new empty array with initial capacity `c`.
 This will be deprecated in favor of `Array.emptyWithCapacity` in the future.
 -/
 @[extern "lean_mk_empty_array_with_capacity"]
-def Array.mkEmpty {α : Type u} (c : @& Nat) : Array α where
+def Array.mkEmpty {α : Type u} (c : @& Nat) : @* Array α where
   toList := List.nil
 
 /--
 Constructs a new empty array with initial capacity `c`.
 -/
 @[extern "lean_mk_empty_array_with_capacity", implicit_reducible]
-def Array.emptyWithCapacity {α : Type u} (c : @& Nat) : Array α where
+def Array.emptyWithCapacity {α : Type u} (c : @& Nat) : @* Array α where
   toList := List.nil
 
 /--

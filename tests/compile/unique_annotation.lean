@@ -22,6 +22,12 @@ def two (n : Nat) : Array Nat × Array Nat :=
   let b := fresh n
   ((dbgTraceIfShared "unique a" a).push 1, (dbgTraceIfShared "unique b" b).push 2)
 
+/-- The library's allocators promise a unique result, so this needs no annotation of its own. -/
+def twoLib (n : Nat) : Array Nat × Array Nat :=
+  let a := Array.replicate n 0
+  let b := Array.replicate n 0
+  ((dbgTraceIfShared "library a" a).push 1, (dbgTraceIfShared "library b" b).push 2)
+
 @[noinline] def identPlain (xs : Array Nat) : Array Nat := xs
 @[noinline] def ident (xs : @* Array Nat) : Array Nat := xs
 
@@ -35,5 +41,6 @@ def main (args : List String) : IO Unit := do
   let n := args.length + 3
   IO.println (twoPlain n).2.size
   IO.println (two n).2.size
+  IO.println (twoLib n).2.size
   IO.println (viaIdentPlain (freshPlain (n + 1))).size
   IO.println (viaIdent (fresh (n + 2))).size

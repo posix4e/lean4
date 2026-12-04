@@ -60,22 +60,24 @@ trace: [Compiler.cse] size: 10
       let _x.9 := @Array.markLinear _ _x.8;
       let _x.10 := @Prod.mk _ _ _x.6 _x.9;
       return _x.10
-[Compiler.cse] size: 5
+[Compiler.cse] size: 6
     def markedPair n : Array Nat × Array Nat :=
       let _x.1 := 0;
       let _x.2 := @Array.replicate _ n _x.1;
       let _x.3 := @Array.markLinear _ _x.2;
-      let _x.4 := @Array.markLinear _ _x.2;
-      let _x.5 := @Prod.mk _ _ _x.3 _x.4;
-      return _x.5
-[Compiler.cse] size: 5
+      let _x.4 := @Array.replicate _ n _x.1;
+      let _x.5 := @Array.markLinear _ _x.4;
+      let _x.6 := @Prod.mk _ _ _x.3 _x.5;
+      return _x.6
+[Compiler.cse] size: 6
     def markedPair n : Prod (Array Nat) (Array Nat) :=
       let _x.1 := 0;
       let _x.2 := Array.replicate ◾ n _x.1;
       let _x.3 := Array.markLinear ◾ _x.2;
-      let _x.4 := Array.markLinear ◾ _x.2;
-      let _x.5 := Prod.mk ◾ ◾ _x.3 _x.4;
-      return _x.5
+      let _x.4 := Array.replicate ◾ n _x.1;
+      let _x.5 := Array.markLinear ◾ _x.4;
+      let _x.6 := Prod.mk ◾ ◾ _x.3 _x.5;
+      return _x.6
 -/
 #guard_msgs in
 set_option trace.Compiler.cse true in
@@ -94,18 +96,20 @@ trace: [Compiler.cse] size: 8
       let _x.7 := @Array.replicate _ _x.6 _x.4;
       let _x.8 := @Prod.mk _ _ _x.5 _x.7;
       return _x.8
-[Compiler.cse] size: 3
+[Compiler.cse] size: 4
     def pair n : Array Nat × Array Nat :=
       let _x.1 := 0;
       let _x.2 := @Array.replicate _ n _x.1;
-      let _x.3 := @Prod.mk _ _ _x.2 _x.2;
-      return _x.3
-[Compiler.cse] size: 3
+      let _x.3 := @Array.replicate _ n _x.1;
+      let _x.4 := @Prod.mk _ _ _x.2 _x.3;
+      return _x.4
+[Compiler.cse] size: 4
     def pair n : Prod (Array Nat) (Array Nat) :=
       let _x.1 := 0;
       let _x.2 := Array.replicate ◾ n _x.1;
-      let _x.3 := Prod.mk ◾ ◾ _x.2 _x.2;
-      return _x.3
+      let _x.3 := Array.replicate ◾ n _x.1;
+      let _x.4 := Prod.mk ◾ ◾ _x.2 _x.3;
+      return _x.4
 -/
 #guard_msgs in
 set_option trace.Compiler.cse true in

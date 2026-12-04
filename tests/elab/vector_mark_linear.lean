@@ -62,24 +62,26 @@ trace: [Compiler.cse] size: 10
       let _x.9 := @Vector.markLinear _ _x.7 _x.8;
       let _x.10 := @Prod.mk _ _ _x.6 _x.9;
       return _x.10
-[Compiler.cse] size: 7
+[Compiler.cse] size: 8
     def markedPair n : Vector Nat lcAny × Vector Nat lcAny :=
       let _x.1 := 0;
       let _x.2 := @Array.replicate _ n _x.1;
       let _x.3 := @Array.markLinear _ _x.2;
       let _x.4 := @Vector.mk _ n _x.3 ◾;
-      let _x.5 := @Array.markLinear _ _x.2;
-      let _x.6 := @Vector.mk _ n _x.5 ◾;
-      let _x.7 := @Prod.mk _ _ _x.4 _x.6;
-      return _x.7
-[Compiler.cse] size: 5
+      let _x.5 := @Array.replicate _ n _x.1;
+      let _x.6 := @Array.markLinear _ _x.5;
+      let _x.7 := @Vector.mk _ n _x.6 ◾;
+      let _x.8 := @Prod.mk _ _ _x.4 _x.7;
+      return _x.8
+[Compiler.cse] size: 6
     def markedPair n : Prod (Array Nat) (Array Nat) :=
       let _x.1 := 0;
       let _x.2 := Array.replicate ◾ n _x.1;
       let _x.3 := Array.markLinear ◾ _x.2;
-      let _x.4 := Array.markLinear ◾ _x.2;
-      let _x.5 := Prod.mk ◾ ◾ _x.3 _x.4;
-      return _x.5
+      let _x.4 := Array.replicate ◾ n _x.1;
+      let _x.5 := Array.markLinear ◾ _x.4;
+      let _x.6 := Prod.mk ◾ ◾ _x.3 _x.5;
+      return _x.6
 -/
 #guard_msgs in
 set_option trace.Compiler.cse true in
@@ -100,25 +102,27 @@ trace: [Compiler.cse] size: 10
       let _x.9 := @Vector.propagateMark n _x.7 _ _ xs _x.8;
       let _x.10 := @Prod.mk _ _ _x.6 _x.9;
       return _x.10
-[Compiler.cse] size: 8
+[Compiler.cse] size: 9
     def propagatedPair n xs : Vector Nat lcAny × Vector Nat lcAny :=
       let _x.1 := 0;
       let _x.2 := @Array.replicate _ n _x.1;
       let _x.3 := xs # 0;
       let _x.4 := @Array.propagateMark _ _ _x.3 _x.2;
       let _x.5 := @Vector.mk _ n _x.4 ◾;
-      let _x.6 := @Array.propagateMark _ _ _x.3 _x.2;
-      let _x.7 := @Vector.mk _ n _x.6 ◾;
-      let _x.8 := @Prod.mk _ _ _x.5 _x.7;
-      return _x.8
-[Compiler.cse] size: 5
+      let _x.6 := @Array.replicate _ n _x.1;
+      let _x.7 := @Array.propagateMark _ _ _x.3 _x.6;
+      let _x.8 := @Vector.mk _ n _x.7 ◾;
+      let _x.9 := @Prod.mk _ _ _x.5 _x.8;
+      return _x.9
+[Compiler.cse] size: 6
     def propagatedPair n xs : Prod (Array Nat) (Array Nat) :=
       let _x.1 := 0;
       let _x.2 := Array.replicate ◾ n _x.1;
       let _x.3 := Array.propagateMark ◾ ◾ xs _x.2;
-      let _x.4 := Array.propagateMark ◾ ◾ xs _x.2;
-      let _x.5 := Prod.mk ◾ ◾ _x.3 _x.4;
-      return _x.5
+      let _x.4 := Array.replicate ◾ n _x.1;
+      let _x.5 := Array.propagateMark ◾ ◾ xs _x.4;
+      let _x.6 := Prod.mk ◾ ◾ _x.3 _x.5;
+      return _x.6
 -/
 #guard_msgs in
 set_option trace.Compiler.cse true in
@@ -137,19 +141,22 @@ trace: [Compiler.cse] size: 8
       let _x.7 := @Vector.replicate _ _x.6 _x.4;
       let _x.8 := @Prod.mk _ _ _x.5 _x.7;
       return _x.8
-[Compiler.cse] size: 4
+[Compiler.cse] size: 6
     def pair n : Vector Nat lcAny × Vector Nat lcAny :=
       let _x.1 := 0;
       let _x.2 := @Array.replicate _ n _x.1;
       let _x.3 := @Vector.mk _ n _x.2 ◾;
-      let _x.4 := @Prod.mk _ _ _x.3 _x.3;
-      return _x.4
-[Compiler.cse] size: 3
+      let _x.4 := @Array.replicate _ n _x.1;
+      let _x.5 := @Vector.mk _ n _x.4 ◾;
+      let _x.6 := @Prod.mk _ _ _x.3 _x.5;
+      return _x.6
+[Compiler.cse] size: 4
     def pair n : Prod (Array Nat) (Array Nat) :=
       let _x.1 := 0;
       let _x.2 := Array.replicate ◾ n _x.1;
-      let _x.3 := Prod.mk ◾ ◾ _x.2 _x.2;
-      return _x.3
+      let _x.3 := Array.replicate ◾ n _x.1;
+      let _x.4 := Prod.mk ◾ ◾ _x.2 _x.3;
+      return _x.4
 -/
 #guard_msgs in
 set_option trace.Compiler.cse true in
