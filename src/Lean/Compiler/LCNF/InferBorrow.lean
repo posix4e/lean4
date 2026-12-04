@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.PassManager
 import Lean.Compiler.ExportAttr
+import Lean.Compiler.UniqueAnnotation
 import Lean.Compiler.LCNF.MonadScope
 import Lean.Compiler.LCNF.FVarUtil
 import Lean.Compiler.LCNF.PhaseExt
@@ -92,9 +93,13 @@ where
       match decl.value with
       | .code code =>
         let exported := isExport (← getEnv) decl.name
+        let env ← getEnv
+        -- A `@*` parameter is owned: its one reference is handed over, not lent.
+        let params := (initParamsIfNotExported exported decl.params).mapIdx fun i p =>
+          if hasUniqueParam env decl.name i then { p with borrow := false } else p
         modify fun m =>
           { m with
-            map := m.map.insert (.decl decl.name) (initParamsIfNotExported exported decl.params),
+            map := m.map.insert (.decl decl.name) params,
             annotatedBorrows := decl.params.foldl (init := m.annotatedBorrows) fun acc p =>
               if p.borrow then acc.insert p.fvarId else acc
           }

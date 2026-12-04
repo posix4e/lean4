@@ -106,6 +106,10 @@ open Meta
   | `(@& $e) => return markBorrowed (← elabTerm e expectedType?)
   | _ => throwUnsupportedSyntax
 
+-- No quotation here: the compiler this is built with does not know `@*` yet.
+@[builtin_term_elab unique] def elabUnique : TermElab := fun stx expectedType? =>
+  return markUnique (← elabTerm stx[1] expectedType?)
+
 @[builtin_macro Lean.Parser.Term.show] def expandShow : Macro := fun stx =>
   match stx with
   | `(show $type by%$b $tac) => `(show $type from by%$b $tac)

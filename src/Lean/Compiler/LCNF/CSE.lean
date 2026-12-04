@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.ToExpr
 public import Lean.Compiler.LCNF.PassManager
 public import Lean.Compiler.NeverExtractAttr
+import Lean.Compiler.UniqueAnnotation
 
 public section
 
@@ -51,7 +52,8 @@ def replaceFun (decl : FunDecl .pure) (fvarId : FVarId) : M Unit := do
 def hasNeverExtract (v : LetValue .pure) : CompilerM Bool :=
   match v with
   | .const declName .. =>
-    return hasNeverExtractAttribute (← getEnv) declName
+    -- A unique result is one value per call; merging two would make it shared.
+    return hasNeverExtractAttribute (← getEnv) declName || hasUniqueResult (← getEnv) declName
   | .lit _ | .erased | .proj .. | .fvar .. =>
     return false
 

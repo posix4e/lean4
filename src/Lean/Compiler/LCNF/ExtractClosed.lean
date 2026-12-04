@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Compiler.ClosedTermCache
 public import Lean.Compiler.NeverExtractAttr
+import Lean.Compiler.UniqueAnnotation
 public import Lean.Compiler.LCNF.Internalize
 public import Lean.Compiler.LCNF.ToExpr
 import Lean.Compiler.LCNF.ElimDead
@@ -76,6 +77,9 @@ partial def shouldExtractLetValue (isRoot : Bool) (v : LetValue .pure) : M Bool 
     if (← read).sccDecls.any (·.name == name) then
       return false
     if hasNeverExtractAttribute (← getEnv) name then
+      return false
+    -- A constant is shared by every use, so a unique result cannot become one.
+    if hasUniqueResult (← getEnv) name then
       return false
     if isRoot then
       if let some constInfo := (← getEnv).find? name then

@@ -529,6 +529,16 @@ Please see https://lean-lang.org/doc/reference/latest/find/?domain=Verso.Genre.M
 -/
 @[builtin_term_parser] def borrowed   := leading_parser
   "@& " >> termParser leadPrec
+/--
+Indicates that a value has exactly one reference: on a parameter the caller's obligation, on a
+result the function's promise.
+
+From the perspective of Lean's type system, this annotation has no effect. The compiler does not
+merge a unique result with another value or hoist it into a constant, and passes a unique argument
+as owned.
+-/
+@[builtin_term_parser] def unique   := leading_parser
+  "@* " >> termParser leadPrec
 /-- A literal of type `Name`. -/
 @[builtin_term_parser] def quotedName := leading_parser nameLit
 /--
