@@ -1,0 +1,174 @@
+/-
+Copyright (c) 2026 Lean FRO, LLC. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Init.While
+public import Lean.CoreM
+
+/-!
+# What a function does to uniqueness, as its callers see it
+
+The checker never looks inside a callee. It reads a summary: which parameters must arrive unique,
+whether the result is unique, and which borrowed parameters may come back out. Helper functions the
+compiler invents (specialised loops, `f._redArg`) have no signature to annotate, so every function
+gets an inferred summary, stored here so later declarations and other modules can use it.
+-/
+
+public section
+
+namespace Lean.Compiler.LCNF.Unique
+open Lean
+
+/-- `unique.check`: run the static checker. Off leaves only the run-time markers. -/
+register_builtin_option unique.check : Bool := {
+  defValue := true
+  descr := "statically check `@*` uniqueness contracts"
+}
+
+/--
+Something about a parameter that a conclusion rests on: that it was unique on entry, or (`elems`)
+that it was an array whose elements were each held by it alone.
+-/
+structure Dep where
+  param : Nat
+  elems : Bool := false
+  deriving Inhabited, BEq, Repr
+
+def Dep.lt (a b : Dep) : Bool := a.param < b.param || (a.param == b.param && !a.elems && b.elems)
+
+def insertDep (xs : Array Dep) (x : Dep) : Array Dep :=
+  if xs.contains x then xs else (xs.push x).qsort Dep.lt
+
+def unionDep (xs ys : Array Dep) : Array Dep := ys.foldl insertDep xs
+
+/-- A parameter (or its elements) must be unique on entry, because marker `tag` is reached with it. -/
+structure Requirement where
+  param : Nat
+  elems : Bool := false
+  tag : String
+  /-- The value under the contract is not the parameter itself but something taken out of it. -/
+  via : Bool := false
+  deriving Inhabited, BEq, Repr
+
+def Requirement.dep (r : Requirement) : Dep := { param := r.param, elems := r.elems }
+
+/-- The result of a call, relative to the call's arguments. -/
+inductive Result where
+  /-- No promise. -/
+  | shared
+  /--
+  The caller holds the only reference, provided `deps` held of the arguments, and once the
+  (borrowed) arguments at `aliases` are released: the result may be one of them. With
+  `elems := some deps'`, the result's elements are each held by it alone, provided `deps'`.
+  -/
+  | tracked (deps : Array Dep) (aliases : Array Nat) (elems : Option (Array Dep))
+  deriving Inhabited, BEq, Repr
+
+def insertNat (xs : Array Nat) (x : Nat) : Array Nat :=
+  if xs.contains x then xs else (xs.push x).qsort (· < ·)
+
+def unionNat (xs ys : Array Nat) : Array Nat := ys.foldl insertNat xs
+
+def Result.join : Result → Result → Result
+  | .tracked d a e, .tracked d' a' e' =>
+    let elems := match e, e' with
+      | some x, some y => some (unionDep x y)
+      | _, _ => none
+    .tracked (unionDep d d') (unionNat a a') elems
+  | _, _ => .shared
+
+/--
+What a function does with a parameter that is itself a function. `once`: it calls it at most
+once, holding the only reference to it at that moment, so whatever the closure captured moves into
+the call untouched. `args` says which of the outer function's own parameters it passes along.
+-/
+structure FnUse where
+  param : Nat
+  once : Bool
+  args : Array (Option Nat) := #[]
+  deriving Inhabited, BEq, Repr
+
+structure Summary where
+  requires : Array Requirement := #[]
+  /-- Starts at the most optimistic value; the fixed point only moves it towards `shared`. -/
+  result : Result := .tracked #[] #[] (some #[])
+  /-- Borrowed parameters that may end up held somewhere the caller cannot see. -/
+  escapes : Array Nat := #[]
+  /-- Parameters some part of which (a field, an element) may end up held where the caller cannot see. -/
+  partEscapes : Array Nat := #[]
+  /-- The same, for array elements: the array is still the caller's own, its elements are not. -/
+  elemEscapes : Array Nat := #[]
+  /-- How function-valued parameters are used. A parameter not listed is not called here. -/
+  fnUses : Array FnUse := #[]
+  /-- The result is exactly what calling this function-valued parameter returned. -/
+  resultOfCall : Option Nat := none
+  /-- For a definition with no parameters whose value is a function: the function it was built
+  from and how many arguments it already holds. Its callers' obligations are that function's. -/
+  constClosure : Option (Name × Nat) := none
+  deriving Inhabited, BEq, Repr
+
+/-- `unique.locate`: place each error on the expression it is about, not on the declaration. -/
+register_builtin_option unique.locate : Bool := {
+  defValue := false
+  descr := "report uniqueness errors at the offending expression"
+}
+
+/-- `unique.strip`: remove a contract's run-time marker from a function the checker accepted. -/
+register_builtin_option unique.strip : Bool := {
+  defValue := false
+  descr := "remove proved `@*` markers from compiled code (claims are kept)"
+}
+
+/--
+An error from the checker, with what is needed to find it in the source. The checker runs on
+compiled code, which has no positions; these are the names it does have.
+-/
+structure Finding where
+  /-- The compiled declaration the finding is about; with `msg`, what tells findings apart. -/
+  decl : Name := .anonymous
+  msg : String
+  /-- The function whose contract is at stake, when the error is at a call of it. -/
+  callee? : Option String := none
+  /-- The user's variable the error is about. -/
+  var? : Option String := none
+  /-- A binder of the declaration itself that should have been marked. -/
+  binder? : Option String := none
+  deriving Inhabited, Repr
+
+/-- Findings waiting to be placed and reported once the command's source information is at hand. -/
+builtin_initialize pendingExt : EnvExtension (Array Finding) ←
+  registerEnvExtension (mkInitial := pure #[]) (asyncMode := .sync)
+    (replay? := some fun oldState newState _ otherState =>
+      otherState ++ newState.extract oldState.size newState.size)
+
+/--
+Findings shown without a command of their own to belong to (see `Locate`), so that they are shown
+once. A linter cannot change the environment, hence a reference.
+-/
+builtin_initialize strayRef : IO.Ref (Array (Name × String)) ← IO.mkRef #[]
+
+abbrev SummaryMap := PHashMap Name Summary
+
+/-- Summaries by declaration name. Compilation is asynchronous, hence `.sync` and the replay. -/
+builtin_initialize summaryExt : PersistentEnvExtension (Name × Summary) (Name × Summary) SummaryMap ←
+  registerPersistentEnvExtension {
+    mkInitial := pure {}
+    addImportedFn := fun mods => pure <|
+      mods.foldl (init := {}) fun m entries => entries.foldl (init := m) fun m (n, s) => m.insert n s
+    addEntryFn := fun m (n, s) => m.insert n s
+    exportEntriesFn := fun m => m.foldl (init := #[]) fun acc n s => acc.push (n, s)
+    asyncMode := .sync
+    replay? := some fun oldState newState _ otherState =>
+      PersistentHashMap.foldlNewEntries (·.insert · ·) newState oldState otherState
+  }
+
+def findSummary? (env : Environment) (declName : Name) : Option Summary :=
+  (summaryExt.getState env).find? declName
+
+def saveSummary (declName : Name) (s : Summary) : CoreM Unit :=
+  modifyEnv (summaryExt.addEntry · (declName, s))
+
+end Lean.Compiler.LCNF.Unique

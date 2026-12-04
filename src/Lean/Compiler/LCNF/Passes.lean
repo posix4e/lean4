@@ -30,6 +30,7 @@ public import Lean.Compiler.LCNF.CoalesceRC
 public import Lean.Compiler.LCNF.Toposort
 public import Lean.Compiler.LCNF.ExpandResetReuse
 public import Lean.Compiler.LCNF.SimpleGroundExpr
+public import Lean.Compiler.LCNF.Uniqueness.Check
 
 public section
 
@@ -91,6 +92,7 @@ open Pass
 
 def builtinPassManager : PassManager := {
   basePasses := #[
+    Unique.instrumentPass,
     init,
     pullInstances,
     cse (shouldElimFunDecls := false),
@@ -149,6 +151,7 @@ def builtinPassManager : PassManager := {
     inferBorrow,
     explicitBoxing,
     explicitRc,
+    Unique.checkPass,
     expandResetReuse,
     coalesceRC,
     pushProj (occurrence := 1),
