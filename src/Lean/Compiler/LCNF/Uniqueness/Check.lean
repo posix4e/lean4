@@ -264,7 +264,8 @@ private def classify (f : Name) : M Callee := do
   | some _ =>
     if let some c := primContract? f then return .known c
     let some c ← getContract? f | return .plain
-    unless ((← getEnv).find? f).any (mentionsMark ·.type) do return .known c
+    let some info := (← getEnv).find? f | return .known c
+    unless (← mentionsMarkDeep info.type) do return .known c
     -- A function that is always inlined or specialised is checked where its body ends up, not on
     -- its own. Where a call of it survives, its body is followed like that of a helper; if the
     -- body cannot be seen, what the function asks for holds but what it promises is not relied on.
@@ -674,21 +675,22 @@ private def checkDecl (decl : Decl .pure) : M Unit := do
   withReader (fun c => { c with root := decl.name, kind := .top result }) do
     run body
 
-private partial def demands (env : Environment) (code : Code .pure) : Bool :=
+private partial def demands (code : Code .pure) : CoreM Bool := do
   match code with
   | .let decl k =>
-    (match decl.value with
-      | .const f _ _ => constDemands env f
-      | _ => false) || demands env k
-  | .fun decl k | .jp decl k => demands env decl.value || demands env k
-  | .cases c => c.alts.any fun alt => demands env alt.getCode
-  | .jmp .. | .return _ | .unreach _ => false
+    if let .const f _ _ := decl.value then
+      if (← constDemands f) then return true
+    demands k
+  | .fun decl k | .jp decl k => demands decl.value <||> demands k
+  | .cases c => c.alts.anyM fun alt => demands alt.getCode
+  | .jmp .. | .return _ | .unreach _ => return false
 
-private def declDemands (env : Environment) (decl : Decl .pure) : Bool :=
-  (env.find? decl.name).any (mentionsMark ·.type) ||
-    match decl.value with
-    | .code code => demands env code
-    | .extern .. => false
+private def declDemands (decl : Decl .pure) : CoreM Bool := do
+  if let some info := (← getEnv).find? decl.name then
+    if (← mentionsMarkDeep info.type) then return true
+  match decl.value with
+  | .code code => demands code
+  | .extern .. => return false
 
 /--
 Whether anything in the batch asks for a unique value. If not, there is nothing to check and the
@@ -696,15 +698,13 @@ batch is compiled exactly as it would be without this feature.
 -/
 def needsCheck (sccs : Array (Array (Decl .pure))) : CompilerM Bool := do
   modifyEnv (reliedExt.setState · {})
-  let env ← getEnv
-  return sccs.any (·.any (declDemands env))
+  sccs.anyM (·.anyM (declDemands ·))
 
 /-- What a group that is not checked still owes: its lending facts, and asking for nothing. -/
 def withoutCheck (scc : Array (Decl .pure)) : CompilerM Unit := do
   computeLends scc
-  let env ← getEnv
   for decl in scc do
-    if declDemands env decl then
+    if (← declDemands decl) then
       throwError "uniqueness: `{decl.name}` came to ask for a unique value after its group was found to ask for none"
 
 /--
@@ -719,8 +719,7 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
   for scc in sccs do
     for _ in [0:2] do
       for decl in scc do
-        let env ← getEnv
-        if !demandExt.isTagged env decl.name && declDemands env decl then
+        if !demandExt.isTagged (← getEnv) decl.name && (← declDemands decl) then
           modifyEnv (demandExt.tag · decl.name)
   let mut errors := #[]
   let mut relied : FVarIdSet := {}

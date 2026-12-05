@@ -138,16 +138,46 @@ structure Cache where
   batch : Array Name := #[]
   /-- Whether the source of any of them asks for a unique value; computed on first use. -/
   batchDemands? : Option Bool := none
+  /-- Type definitions, by whether a mark is written in them or in the types they name. -/
+  markedDefs : PHashMap Name Bool := {}
+  /-- Constants, by whether their type asks for a unique value. -/
+  typeDemands : PHashMap Name Bool := {}
+  /-- Constants, by whether their type promises a unique value. -/
+  uniqueResults : PHashMap Name Bool := {}
   deriving Inhabited
 
 builtin_initialize cacheExt : EnvExtension Cache ←
   registerEnvExtension (pure {}) (asyncMode := .local)
 
+mutual
+
+/-- Whether a mark is written in the definition of a type, or in those of the types it names. -/
+partial def defMentionsMark (declName : Name) : CoreM Bool := do
+  if let some b := (cacheExt.getState (← getEnv)).markedDefs.find? declName then return b
+  let b ← match (← getEnv).find? declName with
+    | some (.defnInfo info) =>
+      if info.type.getForallBody.isSort then mentionsMarkDeep info.value else pure false
+    | _ => pure false
+  modifyEnv (cacheExt.modifyState · fun s => { s with markedDefs := s.markedDefs.insert declName b })
+  return b
+
+/-- `mentionsMark`, also for a mark inside a type definition: `abbrev Buf := @* ByteArray`. -/
+partial def mentionsMarkDeep (type : Expr) : CoreM Bool := do
+  if mentionsMark type then return true
+  type.getUsedConstants.anyM defMentionsMark
+
+end
+
 open Meta
 
-/-- Peel marks, unfold definitions, and repeat until the head is stable. -/
+/--
+Peel marks, unfold definitions, and repeat until the head is stable. Definitions are unfolded one
+at a time, since `whnf` drops a mark at the head of what it unfolds.
+-/
 private partial def headOf (type : Expr) (m : Mark) : MetaM (Expr × Mark) := do
-  let (t, m) := peelMarks type m
+  let (t, m) := peelMarks type.headBeta m
+  if let some t' ← withTransparency .all <| unfoldDefinition? t then
+    return ← headOf t' m
   let t' ← withTransparency .all <| whnf t
   if t' == t then return (t, m) else headOf t' m
 
@@ -166,7 +196,7 @@ private def computeLayout (indName : Name) : MetaM (Option IndLayout) := do
       for h : j in ind.numParams...xs.size do
         let fieldType := (← xs[j].fvarId!.getDecl).type
         let (t, m) := peelMarks fieldType
-        if m == .none && !mentionsMark t then
+        if m == .none && !(← mentionsMarkDeep t) then
           match params.findIdx? (· == t) with
           | some i => fields := fields.push (.param i)
           | none =>
@@ -249,9 +279,20 @@ partial def readType (tvars : Array (FVarId × Nat)) (type : Expr) (inherit : Ma
     return .node m kids
   | _ => return .plain
 
+/--
+The binders of a declared type. A type that carries a mark is also opened through definitions:
+`StateM (@* σ) α` has the state as one more parameter and as a part of the result, which is how
+the function is compiled.
+-/
+private def contractTelescope (type : Expr) (k : Array Expr → Expr → MetaM α) : MetaM α := do
+  if (← mentionsMarkDeep type) then
+    withTransparency .all <| forallTelescopeReducing type k
+  else
+    forallTelescope type k
+
 private def computeContract (declName : Name) : MetaM (Option Contract) := do
   let some info := (← getEnv).find? declName | return none
-  forallTelescope info.type fun xs body => do
+  contractTelescope info.type fun xs body => do
     let mut tvars := #[]
     for h : i in *...xs.size do
       if (← isTypeFormer xs[i]) then
@@ -370,11 +411,18 @@ def isPrimAllocator (declName : Name) : Bool :=
 Whether each call of `declName` returns a value of its own, so that two identical calls must stay
 two calls.
 -/
-def hasUniqueResult (env : Environment) (declName : Name) : Bool :=
-  isPrimAllocator declName ||
-  match env.find? declName with
-  | some info => (info.type.getForallBody.find? fun e => (annotation? `unique e).isSome).isSome
-  | none => false
+def hasUniqueResult (declName : Name) : CoreM Bool := do
+  if isPrimAllocator declName then return true
+  let env ← getEnv
+  if let some b := (cacheExt.getState env).uniqueResults.find? declName then return b
+  let b ← match env.find? declName with
+    | some info =>
+      let body := info.type.getForallBody
+      pure (body.find? fun e => (annotation? `unique e).isSome).isSome <||>
+        body.getUsedConstants.anyM defMentionsMark
+    | none => pure false
+  modifyEnv (cacheExt.modifyState · fun s => { s with uniqueResults := s.uniqueResults.insert declName b })
+  return b
 
 /--
 Declarations whose compiled code asks for a unique value: it holds a contract marker or a claim,
@@ -383,17 +431,34 @@ or calls something that asks. Inlining one of them brings the demand along.
 builtin_initialize demandExt : TagDeclarationExtension ←
   mkTagDeclarationExtension (asyncMode := .sync)
 
-/-- Whether a function of this type asks its caller for a unique value: `@*` in a parameter. -/
-partial def demandsUnique (type : Expr) : Bool :=
+/--
+Whether a function of this type asks its caller for a unique value: `@*` in a parameter. A marked
+result whose head is a definition counts, since it may unfold to a function, as a state monad
+does.
+-/
+partial def demandsUnique (type : Expr) : CoreM Bool := do
   match type with
-  | .forallE _ d b _ => (d.find? fun e => (annotation? `unique e).isSome).isSome || demandsUnique b
+  | .forallE _ d b _ =>
+    if (d.find? fun e => (annotation? `unique e).isSome).isSome then return true
+    if (← d.getUsedConstants.anyM defMentionsMark) then return true
+    demandsUnique b
   | .mdata _ e => demandsUnique e
-  | _ => false
+  | _ =>
+    match type.getAppFn with
+    | .const n _ =>
+      if ((← getEnv).find? n).any (· matches .defnInfo ..) then mentionsMarkDeep type else return false
+    | _ => return false
 
 /-- Whether a call of `declName` is a reason to check the code around it. -/
-def constDemands (env : Environment) (declName : Name) : Bool :=
-  declName == ``dbgTraceIfShared || demandExt.isTagged env declName ||
-    (env.find? declName).any (demandsUnique ·.type)
+def constDemands (declName : Name) : CoreM Bool := do
+  let env ← getEnv
+  if declName == ``dbgTraceIfShared || demandExt.isTagged env declName then return true
+  if let some b := (cacheExt.getState env).typeDemands.find? declName then return b
+  let b ← match env.find? declName with
+    | some info => demandsUnique info.type
+    | none => pure false
+  modifyEnv (cacheExt.modifyState · fun s => { s with typeDemands := s.typeDemands.insert declName b })
+  return b
 
 def setBatch (declNames : Array Name) : CoreM Unit :=
   modifyEnv (cacheExt.modifyState · fun s => { s with batch := declNames, batchDemands? := none })
@@ -407,14 +472,16 @@ def batchDemands : CoreM Bool := do
   let env ← getEnv
   let cache := cacheExt.getState env
   if let some b := cache.batchDemands? then return b
-  let demands (e : Expr) : Bool :=
-    (e.find? fun
-      | .const n _ => constDemands env n
-      | _ => false).isSome
-  let b := cache.batch.any fun n =>
-    match env.find? (Compiler.mkUnsafeRecName n) <|> env.find? n with
-    | some info => mentionsMark info.type || (info.value? (allowOpaque := true)).any demands
-    | none => false
+  let mut b := false
+  for n in cache.batch do
+    let some info := env.find? (Compiler.mkUnsafeRecName n) <|> env.find? n | continue
+    if (← mentionsMarkDeep info.type) then
+      b := true
+      break
+    if let some value := info.value? (allowOpaque := true) then
+      if (← value.getUsedConstants.anyM constDemands) then
+        b := true
+        break
   modifyEnv (cacheExt.modifyState · fun s => { s with batchDemands? := some b })
   return b
 

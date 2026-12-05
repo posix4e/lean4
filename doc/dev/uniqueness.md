@@ -36,6 +36,20 @@ def Array.push (xs : @*? Array α) (v : α) : @*? Array α
 
 It is the static counterpart of `Array.propagateMark`.
 
+A mark may be written inside a type definition, and a contract is read through definitions:
+
+```lean
+abbrev Buf := @* ByteArray
+abbrev BufM := StateM Buf
+def pushB (x : UInt8) : BufM Unit := modify (·.push x)
+```
+
+`pushB` is compiled as a function of two parameters returning a pair, and that is the contract it
+gets: the state is a `@*` parameter and a `@*` part of the result. One mark on the state type
+gives every function in the monad a checked contract. Only a type that mentions a mark, itself
+or through the definitions it names, is opened this way. The body of the definition has to be
+visible where the type is used.
+
 `claim% "name" e` asserts that `e` is unique without proof. It is the only unchecked escape, and
 it stays visible at run time (section 6).
 
@@ -404,6 +418,19 @@ stands here:
 | arrays of rows | the element idiom of section 3, the library contracts, and two of the four generators |
 | markers must be cheap | they exist only with `compiler.unique.debug` |
 
+### Two benchmarks, annotated
+
+`tests/compile_bench/qsort_unique.lean` and `unionfind_unique.lean` are the two array benchmarks
+with their arrays declared unique. Both are accepted, both run with every marker silent, and
+both pass as tests.
+
+| | what had to be written | what was found |
+|---|---|---|
+| `qsort` | `@*` in five signatures: the array parameter and result of `mkRandomArray`, `partitionAux`, `partition`, `qsortAux`, `qsort`. No change to a body. | `qsortAux` calls itself twice and uses the result, which the check did not follow: the self-call rule of section 3 comes from here. The result markers also turned its tail calls into calls; with the repair of section 5 the specialised loops are the same C as the plain benchmark's, apart from the numbers in variable names. |
+| `unionfind` | One mark: `abbrev ufData := @* Array nodeData`, the state of its monad. `read`, which returns the state while the monad keeps it, became `inspect f`, which applies `f` to it; two functions that used `read` changed with it. `run` became `@[inline]`. | With the mark alone nothing was checked: the contract reader did not look through `M`, `ExceptT'` and `StateT'` to the function underneath. Reading contracts through definitions (section 1) comes from here. Then `read` was rejected, rightly, since it hands out a second reference, and so was `run`, which calls a function value it knows nothing about. All 18 functions of the benchmark now carry a contract on the state. |
+
+Neither benchmark was shown to copy before: what the annotation adds is that it cannot start to.
+
 ### Random programs
 
 10,000 generated programs (20 seeds of 100 for each of the five generators), each compiled and
@@ -463,6 +490,15 @@ does not use the feature: none in the generated code.
   ordinary call, judged by its contract alone. A body that every use site accepts can so be
   rejected in a copy that no use site runs. The verdict is right for that copy. Annotating the
   loop's result removes it.
+- **Reading a unique state.** `get` returns the state while the monad still holds it, so in a
+  monad over a unique state it is rejected, and every use of it has to become a function applied
+  to the state (`modifyGet`, or the `inspect` of the benchmark). That is the right verdict and a
+  real cost: `let s ← get` is how such code is usually written. A borrowed result, "valid until
+  the next action", would be needed to keep it.
+- **Function values.** A function with a `@*` parameter can only be called with all its
+  arguments. `run (x : M α) s := x s` calls a value it knows nothing about, so its result is not
+  unique unless `run` is inlined into a caller that names the action. A unique state threaded
+  through `bind` works only because `bind` is inlined.
 - **Code the compiler deletes is not checked.** A call whose result is never used disappears
   before the check, and so does the marker of a `@*` parameter that is only passed along to a
   self-call and never read. `f a a` with both parameters unused but one marked `@*` is accepted.

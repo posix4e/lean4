@@ -162,7 +162,7 @@ def Decl.reduceArity (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := do
       return #[decl]
     -- A `@*` contract speaks of the parameters by position, so they all stay.
     if let some info := (← getEnv).find? decl.name then
-      if Uniqueness.mentionsMark info.type then
+      if (← Uniqueness.mentionsMarkDeep info.type) then
         return #[decl]
     let used ← collectUsedParams decl
     if used.size == decl.params.size then

@@ -617,8 +617,7 @@ where
     -- Two calls with a unique result are two values, even when the calls are identical.
     let uniqueResult ← match e.getAppFn with
       | .const declName _ =>
-        if Uniqueness.hasUniqueResult (← getEnv) declName then liftM (m := CoreM) Uniqueness.batchDemands
-        else pure false
+        liftM (m := CoreM) (Uniqueness.batchDemands <&&> Uniqueness.hasUniqueResult declName)
       | _ => pure false
     modify fun s =>
       if s.shouldCache && !uniqueResult then { s with cache := s.cache.insert key r } else s

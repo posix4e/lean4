@@ -530,3 +530,78 @@ info: 3
 -/
 #guard_msgs in
 #eval useTwoOf 2
+
+/-!
+A unique state. The mark is the state argument of a state monad, and the function is checked as it
+is compiled: with the state as one more parameter and as a part of the result.
+-/
+@[noinline] def pushS (x : UInt8) : StateM (@* ByteArray) Unit := modify (·.push x)
+
+def useState (n : Nat) : Nat :=
+  let (_, s) := (pushS 3).run (mkB n)
+  (put s 0).size
+
+/-- info: 3 -/
+#guard_msgs in
+#eval useState 3
+
+/-- error: the result of `keepOld` is declared unique (`@*`), but in `keepOld` it may have another reference -/
+#guard_msgs in
+@[noinline] def keepOld (x : UInt8) : StateM (@* ByteArray) ByteArray := do
+  let s ← get
+  modify (·.push x)
+  return s
+
+/-- error: `pushS` needs `argument 2` unique (`@*`), but in `sharedState` the value passed may have another reference -/
+#guard_msgs in
+def sharedState (n : Nat) : Nat :=
+  let a := mkB n
+  let (_, s) := (pushS 3).run a
+  s.size + a.size
+
+/--
+info: shared RC uniq:pushS/argument 2
+---
+info: 3
+-/
+#guard_msgs in
+#eval sharedState 3
+
+/-! The mark may be written inside a type definition. -/
+abbrev Buf := @* ByteArray
+abbrev BufM := StateM Buf
+
+@[noinline] def pushB (x : UInt8) : BufM Unit := modify (·.push x)
+
+def useBuf (n : Nat) : Nat :=
+  let (_, s) := (pushB 3).run (mkB n)
+  (put s 0).size
+
+/-- info: 3 -/
+#guard_msgs in
+#eval useBuf 3
+
+/-- error: `pushB` needs `argument 2` unique (`@*`), but in `sharedBuf` the value passed may have another reference -/
+#guard_msgs in
+def sharedBuf (n : Nat) : Nat :=
+  let a := mkB n
+  let (_, s) := (pushB 3).run a
+  s.size + a.size
+
+/--
+info: shared RC uniq:pushB/argument 2
+---
+info: 3
+-/
+#guard_msgs in
+#eval sharedBuf 3
+
+structure Pool where
+  buf : Buf
+  used : Nat
+
+/-- error: `put` needs `b` unique (`@*`), but in `Pool.bad` the value passed may have another reference -/
+#guard_msgs in
+def Pool.bad (p : @* Pool) : Nat :=
+  let b := p.buf
+  (put b 0).size + p.buf.size
