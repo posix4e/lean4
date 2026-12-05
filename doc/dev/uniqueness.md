@@ -206,9 +206,13 @@ returning a view of the element position.
 - **Not merged.** In a batch that asks for a unique value, `cse` and the `toLCNF` cache do not
   merge two calls of a function whose result is `@*`, nor two calls of an array allocator.
   Otherwise `let a := mkEmpty n; let b := mkEmpty n` is one array. Elsewhere merging is as before.
-- **Not reordered.** `floatLetIn` does not move a consuming call past a contract marker. With the
-  marker of an inlined function in the way, it would otherwise push the slot overwrite of
-  `Array.map` below the use of the element, and the element would have two holders at the marker.
+- **Not reordered.** `floatLetIn` does not move a read of a value that can hold a reference past
+  a contract marker. Two cases were found by the random programs. With the marker of an inlined
+  function in the way, the slot overwrite of `Array.map` was pushed below the use of the element,
+  so the element had two holders at the marker. And the last read of an array (`xs.size`) was
+  pushed below a marker, which kept the array, and with it a second reference to a row already
+  read out of it, alive there. In both the contract held in source order and was broken by the
+  move, and the marker fired at run time.
 - **Not narrowed.** `reduceArity` leaves a declaration with marks in its type alone, so its
   parameters still line up with its contract.
 - **Not hoisted, on demand.** The check records which `let`-bound values a successful demand
@@ -334,9 +338,60 @@ Rejected before, accepted now:
 | `literal`, `constOk` | an array literal that a contract relies on is no longer hoisted into a shared constant |
 | `runSpare`, `twoFresh` | two identical allocations are no longer merged; the run that tripped a marker is quiet |
 
+### Examples whose verdict came from compiled code
+
+About twenty of the suite's examples were rejected or accepted by the first checker because of
+something the compiler does and the source does not show. Each is decided here on purpose.
+
+| what the compiler does | examples | now |
+|---|---|---|
+| merges two identical allocations into one value | `twoFresh`, `runSpare` | accepted: the compiler keeps them apart in code that asks (section 5), and the run is quiet |
+| merges two reads of one field | `Counter.leak` | rejected: two holders in the source as well |
+| hoists a literal or closed term into a shared constant | `literal`, `constOk` | accepted: a value a contract relies on is not hoisted |
+| | `constant` (a definition with no parameters and a `@*` result) | rejected, with its own message: a constant is created once and shared |
+| | `useFreshOrConst`, `useWhole` (a constant reached on one branch) | rejected |
+| hoists a closure whose captures are constants | `tableHeld` | rejected: a function with a `@*` parameter is used as a value |
+| | `tableImported` | the table is accepted; the function stored in it is rejected instead |
+| returns a shared default after a panic | `bumpAtBang`, `firstRowBang` | rejected: the contracts of `swapAt!` and `xs[i]!` say so (section 7) |
+| returns its argument untouched when out of range | `swapFar`, `byteSetFar`, `copyFar` | rejected: unique only if the argument was |
+| copies into the shared empty array | `tailOf` (`ByteArray.extract`) | rejected |
+| makes a `@*` parameter owned | `viaIdent` | rejected under rule 1; accepted once `ident` is annotated `@*?` |
+
+### What a real program needed
+
+The first prototype was used on a unikernel's decoder path. What that code needed, and where it
+stands here:
+
+| need | here |
+|---|---|
+| a structure with a `@* ByteArray` field, updated through `{ s with buf := … }` | accepted |
+| a `for` loop with an early `return` over such a structure | accepted (`loopEarly`), also with the result in `Except String (@* W)` |
+| results inside `Except`, `Option` and pairs, where the error branch is a shared constant | accepted: the mark is on the type argument, so only the constructor that holds the value is asked (`useExcept`, `checkedTwice`, `useOption`, `usePair`) |
+| a unique state kept in a table next to a stored handler | `claim%`, tested at run time (`stepClaimed`); a false claim prints (`runFalseClaim`) |
+| no shared constant as a starting buffer | `ByteArray.empty` and `extract` are rejected as `@*`; `emptyWithCapacity` is accepted |
+| a program must not link the compiler at run time | nothing to do: the check is part of the compiler |
+| forty branches in a row must not blow up | states merge at joins; a function of forty `unless … do` updates checks in well under a second |
+| arrays of rows | the element idiom of section 3, the library contracts, and two of the four generators |
+| markers must be cheap | they exist only with `compiler.unique.debug` |
+
 ### Random programs
 
-To be filled in from the wide run.
+8,000 generated programs (20 seeds of 100 for each of the four generators), each compiled and
+run as written, with every helper `@[inline]`, and with every function `@[noinline]`: 24,000
+compilations.
+
+- **Holes: 0.** A marker fired in 12,457 of them; each of those had a static error.
+- **Accepted: 9,084.**
+- **Accepted only when inlined: 471.** Rejected by contracts alone, accepted once an `@[inline]`
+  helper is expanded (section 12, first item).
+- **Rejected only when inlined: 12**, all from the generator that keeps aliases of rows
+  (section 12, second item).
+
+These two oracles found four defects while this was built, none of which the tests written for
+the new rules showed. The random programs found the two `floatLetIn` moves of section 5, and
+saved helper bodies whose renumbered variables collided when two were read side by side. The old
+suite found a closure reused by the compiler for a second function, whose demand the "is this
+batch checked" test did not see.
 
 ### Standard library
 
