@@ -1,0 +1,252 @@
+# Uniqueness annotations: a design sketch with a working checker
+
+Status: experiment on a fork. Not proposed for merging as it is. The branch is `uniqueness-v2`.
+
+This note describes one concrete design for the "uniqueness annotations" item of the compiler
+roadmap, built far enough to run on the standard library, and what it says about the four items
+next to it (performance, stack-allocated objects, recursive join points, array programs).
+
+It replaces an earlier prototype that checked uniqueness *after* reference counting was inserted.
+That prototype is kept as a test oracle (section 9). Its lessons are in section 10.
+
+## 1. What the annotation means
+
+`@* T` in a signature says: the value has exactly one reference when it crosses that boundary.
+
+```lean
+def Buf.put (b : @* ByteArray) (x : UInt8) : @* ByteArray := b.push x
+```
+
+- On a parameter it is an obligation of the caller.
+- On a result it is an obligation of the function.
+- On a structure field it says the field is unique whenever the structure is.
+- On a type argument (`Array (@* Row)`, `Option (@* Buf)`) it says the same of what the container
+  holds.
+
+A mark on a part implies the mark on what holds it: `Except E (@* Buf)` in a result reads as
+`@* Except E (@* Buf)`. A unique part of a shared holder would mean nothing.
+
+`@*? T` is the conditional form: "unique if the caller's argument was". A function with `@*?`
+parameters promises its `@*?` results only to callers that pass unique values to all of them. It
+is what in-place library operations need, because they must keep accepting shared values:
+
+```lean
+def Array.push (xs : @*? Array α) (v : α) : @*? Array α
+```
+
+It is the static counterpart of `Array.propagateMark`.
+
+`claim% "name" e` asserts that `e` is unique without proof. It is the only unchecked escape, and
+it stays visible at run time (section 6).
+
+Nothing is inferred across a declaration the user wrote. An unannotated function's result is not
+known unique, and a body that needs a parameter unique must say so. The only inferred fact that
+crosses declarations is one bit per parameter (section 4).
+
+## 2. Where the check runs
+
+At the end of the mono phase, after `saveMono` and before `extractClosed` and `toImpure`.
+
+At that point the code is still typed and pure: `let`, `cases`, join points, `return`. Structure
+projections have become `cases` (`structProjCases`). Lambdas have been lifted. Loops exist as
+specialised helper declarations. Everything that merges or moves pure values (`cse`, `simp`,
+`floatLetIn`) has already run, so the check sees their result. Nothing after it duplicates a
+value except `extractClosed`, which the check controls (section 5).
+
+No reference-count instruction exists yet. The check does not read them. It relies on three
+properties of the passes that follow, each read from `ExplicitRC.lean` and `InferBorrow.lean` and
+each tested by running programs (section 9):
+
+1. A value is released at the first point where it is dead. In particular, the holder of a field
+   is released before any later use of that field if the holder itself is not used again.
+2. An argument passed to a parameter the callee owns is not incremented when the argument is dead
+   after the call.
+3. A parameter from which a part is taken and consumed is owned.
+
+The check adds nothing to `Param`, `LetDecl` or `Signature`. Contracts are read from the declared
+types in the environment, which already carry the annotation as metadata, as `@&` does.
+
+Consequence for error messages: LCNF has no source positions, so an error names the declaration
+and the binder. Under `compiler.postponeCompile` the check runs in `leanir`, and the message goes
+to its standard error with no position at all. A design that wants editor diagnostics under
+separate compilation has to decide the verdict before LCNF, or carry positions into it.
+
+## 3. The rules: counting holders
+
+The check runs the reference-counting discipline abstractly, on typed code.
+
+Every tracked value has a *token*. A value is unique at a program point when its token is held in
+exactly one place among the variables that are still live, and has not escaped.
+
+A variable's state is a small tree that follows its type: one node for the value, one child for
+each type argument (`Array α` has one, `Prod α β` has two), and one child for each field declared
+`@*`. Other fields are not tracked: reading one gives a shared value. A child stands for
+*everything* the container holds at that position, so "the rows of this array are unique" is one
+token held once.
+
+- **Fresh values.** A constructor application gets a new token. So does the result of a call
+  whose declared result is `@*`.
+- **Unknown values.** Parameters without `@*`, results of unannotated calls, string literals and
+  constants are shared.
+- **Storing.** `C a b` puts the trees of `a` and `b` under the new node. If `a` is still used
+  afterwards, its tokens now have two holders. Nothing is recorded: holders are counted when a
+  question is asked.
+- **Matching.** `cases x | C a b` gives `a` and `b` the children of `x`. They hold the same
+  tokens as `x` does. If `x` is dead in the branch, the fields are the only holders.
+- **Dropping.** A dead variable holds nothing. No rule is needed.
+- **Lending.** Passing a value to a parameter that keeps nothing (section 4) changes nothing.
+- **Giving away.** Passing a value to any other unannotated parameter, capturing it in a closure,
+  or storing it in an untracked field makes its tokens escape for good.
+- **Demands.** Passing to a `@*` parameter, returning from a `@*` result, and the marker of an
+  inlined contract each require the declared positions to be unique at that point, with the
+  variable dead afterwards. Failure is an error. A `@*?` parameter asks the same question and
+  records the answer instead of failing.
+- **Two things in one place.** When two values that already share a token are put at the same
+  position of one container (the same row pushed twice), the token escapes.
+- **Branches.** At a join point the states of the incoming jumps are merged: two positions that
+  share a token in either branch share one afterwards. Join points do not recurse, so one pass
+  suffices.
+
+There are no paths, no depth bound, no per-constructor verdicts and no work budget. Trees are
+bounded by the nesting of the types.
+
+### Loops and other compiler-made code
+
+Specialised loop bodies, lifted lambdas and `_redArg` wrappers have no declared type. When a
+checked declaration calls one, its body (as saved by `saveMono`) is analysed in the caller's
+state, with the parameters bound to the caller's trees. Nothing is stored about them.
+
+A helper that calls itself in tail position is treated as a loop: the parameter state is the
+merge over the entry and every back edge, iterated until it stops changing. The merge only ever
+coarsens a finite partition, so this terminates without fuel. A helper that recurses in any other
+way is treated as an unannotated function.
+
+### `for` with an early return
+
+`for x in xs do if c then return d; d := d.put x` builds `(some d, d)` on the early exit: the
+loop state and the returned value are the same object, held twice inside one pair. The caller
+matches the pair and uses one component. Counting holders accepts this with no special rule: once
+the pair and the other component are dead, one holder remains.
+
+### Taking an element out of an array
+
+`Array.modify`, `Array.mapM` and `Array.swapAt` are not opaque at the check. They are already
+inlined to
+
+```
+let v   := Array.getInternal xs i      -- or uget
+let xs' := Array.set xs i placeholder  -- or uset
+```
+
+The check recognises exactly this: a bounds-proved read and a store on the same array variable
+with the *same index variable*, where `v` is the only other holder of the element token. After
+it, `v` holds a token of its own. Two different index variables are never assumed to differ, and
+the panicking reads (`get!`) never qualify, because out of range they return a shared default.
+
+A plain `xs[i]` that is kept leaves the rows of `xs` with two holders, so they are no longer
+unique. That is the cost of not telling slots apart.
+
+## 4. The one inferred bit
+
+For every parameter of every compiled function: *the function keeps no reference to this argument
+or to any tracked part of it*. It is false if the parameter, or anything matched out of it at a
+tracked position, is returned, stored, captured, jumped with, or passed on to a parameter that
+does not have the bit.
+
+It is stored next to the borrow flag and exported the same way. It is what makes a read such as
+`buf.size` leave `buf` unique whether or not the parameter ended up borrowed.
+
+It is also the escape fact a stack-allocation design needs for the top-level object (section 8).
+
+Declared `@&` parameters of `extern` functions are taken to have the bit. Reads that return a
+part of their argument (`Array.getInternal`, `uget`, `get!Internal`) are listed separately as
+returning a view of the element position.
+
+## 5. What the compiler does so that the annotation holds
+
+- **Owned.** `@*` and `@*?` parameters start owned in `InferBorrow`.
+- **Not merged.** `cse` and the `toLCNF` cache do not merge two calls of a function whose result
+  is `@*` or `@*?`. Merging two allocations is never a gain, and it would make
+  `let a := mkEmpty n; let b := mkEmpty n` one array.
+- **Not hoisted, on demand.** The check records which `let`-bound values a successful demand
+  relied on. `extractClosed` leaves those alone. Array literals that nobody needs unique stay
+  constants, so code without annotations is compiled as before.
+- **Contract markers.** At the first pass, a `@*` parameter is rebound through a marker and a
+  `@*` result is returned through one. A marker is a demand, so a contract still binds after its
+  function has been inlined into a caller. After the check, markers are removed.
+
+Not done yet: two *constructor* applications with equal arguments are still merged. A fix that
+needs no new compiler state is for the check to split such a value again when both uses demand
+it, since allocation is pure.
+
+## 6. A run-time reading
+
+With `set_option compiler.unique.debug true` the markers are kept (`dbgTraceIfShared`, so a
+violated contract prints `shared RC uniq:<decl>/<binder>`), and `claim%` always keeps its own.
+The intended second half is to apply `markLinear` to arrays proved unique, so that a forced copy
+aborts with the existing backtrace under `LEAN_ABORT_ON_NONLINEAR`.
+
+This is how the design is tested: no accepted program may trip a marker.
+
+## 7. Library contracts
+
+Until `@*?` is written in `Init`, the contracts of the array primitives are a table inside the
+checker (`Uniqueness/Prims.lean`): which argument is the container, whether the result is fresh,
+conditional, or a view of the element position, and which argument is stored into it. The table
+is trusted, as an `extern` is.
+
+Type variables of any other polymorphic function are instantiated without marks. A function such
+as `fun x => (x, x)` is not parametric in uniqueness, and nothing here checks that one is.
+
+## 8. The other four roadmap items
+
+Filled in as the measurements are made (section 11).
+
+- **Array programs.** Contracts on the array API, the element idiom above, annotated variants of
+  the array benchmarks.
+- **Performance.** Cost with no annotation in user code; copies removed where annotated; the cost
+  of not merging allocators.
+- **Stack-allocated objects.** The bit of section 4 plus the fresh-value tracking of section 3
+  give, for every allocation site, "never escapes this function and its callees". Counted, not
+  compiled.
+- **Recursive join points.** The check already treats a tail-recursive loop helper as a join
+  point that jumps to itself. Counted: how many helpers have that form and one outside caller.
+
+## 9. How it is tested
+
+- The earlier prototype's suite: 73 runs (58 in which a contract marker fires, 15 quiet) and
+  about 100 static rejections, scored per run and not by message text.
+- Four random-program generators (arrays of rows, structures and pairs, rows in arrays, closures)
+  that run every accepted program with markers on.
+- A machine-checked soundness proof exists for a model of the earlier checker over
+  reference-counted code. Its gate is run as a second opinion on what this check accepts.
+
+## 10. What the first prototype taught
+
+- Ten soundness holes, none found by the hand-written suite. Six were in rules that told array
+  slots apart by index. This design has no such rule.
+- Verdicts computed after reference counting depend on borrow inference, reset/reuse and
+  constant hoisting. Roughly twenty suite examples had a verdict that was a property of the
+  compiled code and not of the program.
+- Inferred summaries had to be rich (paths into values, per constructor) and needed a depth bound
+  and a work budget.
+- Removing the run-time exclusivity checks for values proved unique is worth single-digit
+  percent on loops written to show it.
+
+## 11. Results
+
+To be filled in: the conformance table, the examples whose verdict changed and why, the nine
+requirements from a real program, and the measurements for section 8.
+
+## 12. Open questions
+
+- **Inlining adds precision.** An unannotated helper that returns a fresh value is not unique to
+  its caller, unless it was inlined. The verdict then depends on an inlining decision. Markers
+  make this impossible for annotated functions; for unannotated ones the choices are to infer
+  result uniqueness within a module, or to accept it and say so.
+- **Closures.** A captured unique value escapes. A closure that is called exactly once could keep
+  it.
+- **Polymorphism.** Which library functions may be instantiated at a unique element type.
+- **Closed terms in helpers.** A helper compiled before its caller has already had its closed
+  terms hoisted when the caller's demand is discovered.
+- **Diagnostics.** Positions, and where the error appears under separate compilation.
