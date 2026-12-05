@@ -127,21 +127,37 @@ def initialDecisions (cs : Cases .pure) : BaseFloatM (Std.HashMap FVarId Decisio
   let typeName := cs.typeName
   if typeName == ``EST.Out || typeName == ``ST.Out then
     return Std.HashMap.ofList <| (← read).decls.map fun decl => (decl.fvarId, .dont)
-  (map, _) ← (← read).decls.foldlM (init := (map, owned)) fun (acc, owned) val => do
+  -- The declarations are visited last to first. `afterMarker` says that a contract marker of a
+  -- `@*` binder (`dbgTraceIfShared`) comes later in the block.
+  (map, _, _) ← (← read).decls.foldlM (init := (map, owned, false)) fun (acc, owned, afterMarker) val => do
     if let .let decl := val then
       if (← ignore? decl) then
-        return (acc.insert decl.fvarId .dont, owned)
+        return (acc.insert decl.fvarId .dont, owned, afterMarker)
+      if decl.value matches .const ``dbgTraceIfShared .. then
+        let (_, owned) ← (visitDecl (← getEnv) val).run owned
+        return (acc.insert decl.fvarId .unknown, owned, true)
+      -- A value is unique at a marker only if every update before it has happened: overwriting
+      -- an array slot is what leaves the element read from it with one reference.
+      if afterMarker && (← consumesArg decl.value) then
+        let (_, owned) ← (visitDecl (← getEnv) val).run owned
+        return (acc.insert decl.fvarId .dont, owned, afterMarker)
     let (dont, owned) ← (visitDecl (← getEnv) val).run owned
     if dont then
-      return (acc.insert val.fvarId .dont, owned)
+      return (acc.insert val.fvarId .dont, owned, afterMarker)
     else
-      return (acc.insert val.fvarId .unknown, owned)
+      return (acc.insert val.fvarId .unknown, owned, afterMarker)
 
   if map.contains cs.discr then
     map := map.insert cs.discr .dont
   (_, map) ← goCases cs |>.run map
   return map
 where
+  consumesArg (value : LetValue .pure) : CompilerM Bool := do
+    let .const nm _ args := value | return false
+    let sig? ← getImpureSignature? nm
+    return args.size.any fun i _ =>
+      args[i]! matches .fvar _ && !(sig?.any fun sig => sig.params[i]?.any (·.borrow))
+
   visitDecl (env : Environment) (value : CodeDecl .pure) : StateRefT (Std.HashSet FVarId) CompilerM Bool := do
     match value with
     | .let decl => visitLetValue env decl.value

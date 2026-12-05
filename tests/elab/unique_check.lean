@@ -216,3 +216,159 @@ info: 2
 -/
 #guard_msgs in
 #eval (modifyAt (sameRow 2) 1).size
+
+/-!
+A read that panics when out of range returns the type's default value then, which is a shared
+constant. So it never yields a unique element, even when the array is dropped.
+-/
+/--
+error: `put` needs `b` unique (`@*`), but in `readBang` the value passed may have another reference
+-/
+#guard_msgs in
+def readBang (xs : @* Array (@* ByteArray)) (i : Nat) : @* ByteArray :=
+  put xs[i]! 7
+
+/-! The same with the fallback written out: one branch returns a value the caller still has. -/
+/--
+error: `put` needs `b` unique (`@*`), but in `readOr` the value passed may have another reference
+-/
+#guard_msgs in
+def readOr (xs : @* Array (@* ByteArray)) (i : Nat) (d : ByteArray) : Nat :=
+  (put (xs.getD i d) 7).size + d.size
+
+/--
+info: shared RC uniq:put/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval readOr (mkRows 2) 5 (mkB 1)
+
+/-! A `@&` parameter is lent: the caller's value is as unique afterwards as before. -/
+@[noinline] def total (xs : @& Array (@* ByteArray)) : Nat :=
+  xs.foldl (· + ·.size) 0
+
+def lendThenUse (xs : @* Array (@* ByteArray)) (h : 0 < xs.size) : @* ByteArray :=
+  let n := total xs
+  put xs[0] n.toUInt8
+
+/-- info: 2 -/
+#guard_msgs in
+#eval (lendThenUse (mkRows 2) (by decide)).size
+
+/-! What was lent cannot be handed on as unique. -/
+/--
+error: `put` needs `b` unique (`@*`), but in `keepLent` the value passed may have another reference
+-/
+#guard_msgs in
+@[noinline] def keepLent (b : @& ByteArray) : ByteArray :=
+  put b 1
+
+/--
+info: shared RC uniq:put/b
+---
+info: 2
+-/
+#guard_msgs in
+#eval (keepLent (mkB 3)).size
+
+/-!
+`Array.map` takes each element out of its slot before the function sees it. That has to survive
+inlining the function, which would otherwise let the slot's overwrite drift past the use.
+-/
+@[inline] def putI (b : @* ByteArray) : @* ByteArray :=
+  b.push 1
+
+def mapRows (xs : @* Array (@* ByteArray)) : @* Array (@* ByteArray) :=
+  xs.map putI
+
+/-- info: 2 -/
+#guard_msgs in
+#eval (modifyAt (mapRows (mkRows 2)) 1).size
+
+/-!
+An `@[inline]` function has no compiled form of its own, so its contract is checked where its body
+ends up. The definition below is wrong and is reported at its use.
+-/
+@[inline] def wrongI (b : ByteArray) : @* ByteArray :=
+  b
+
+/--
+error: the result of `wrongI` is declared unique (`@*`), but in `useWrongI` it may have another reference
+---
+error: `put` needs `b` unique (`@*`), but in `useWrongI` the value passed may have another reference
+-/
+#guard_msgs in
+def useWrongI (b : ByteArray) : Nat :=
+  (put (wrongI b) 1).size + b.size
+
+/--
+info: shared RC uniq:wrongI/result
+shared RC uniq:put/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval useWrongI (mkB 0)
+
+/-!
+Nothing is inferred across a declaration: the result of a function that does not say `@*` is not
+unique, whatever its body does. (No marker fires here; the rejection is by rule.)
+-/
+@[noinline] def idB (b : ByteArray) : ByteArray :=
+  b
+
+/--
+error: `put` needs `b` unique (`@*`), but in `viaId` the value passed may have another reference
+-/
+#guard_msgs in
+def viaId (n : Nat) : ByteArray :=
+  put (idB (mkB n)) 1
+
+/-!
+A closure made for one function and reused by the compiler for another, identical one is checked
+in both.
+-/
+@[noinline] def apply1 (k : UInt8 → ByteArray) (v : UInt8) : ByteArray :=
+  k v
+
+/--
+error: `put` needs `b` unique (`@*`), but in `capA` the value passed may have another reference
+-/
+#guard_msgs in
+def capA (b : ByteArray) (v : UInt8) : ByteArray × ByteArray :=
+  (apply1 (fun v => put b v) v, b)
+
+/--
+error: `put` needs `b` unique (`@*`), but in `capB` the value passed may have another reference
+-/
+#guard_msgs in
+def capB (b : ByteArray) (v : UInt8) : ByteArray × ByteArray :=
+  (apply1 (fun v => put b v) v, b)
+
+/--
+info: shared RC uniq:put/b
+---
+info: 2
+-/
+#guard_msgs in
+#eval (capB (mkB 0) 0).1.size
+
+/-!
+A loop specialised for one function is reused by the compiler for the next. Its saved code has its
+variables renumbered, so two such bodies read side by side must not be confused.
+-/
+@[inline] def putAll (xs : @* Array (@* ByteArray)) : @* Array (@* ByteArray) :=
+  xs.map putI
+
+@[noinline] def mapOnce (n : Nat) : Nat :=
+  (putAll (mkRows n)).size
+
+@[noinline] def mapAfterModify (n i : Nat) : Nat :=
+  let xs := (mkRows n).modify i putI
+  let xs := xs.modify (i + 1) putI
+  (putAll xs).size
+
+/-- info: 2 -/
+#guard_msgs in
+#eval mapAfterModify 2 0

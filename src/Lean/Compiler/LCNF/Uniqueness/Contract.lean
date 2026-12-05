@@ -65,6 +65,11 @@ partial def TShape.hasTVar : TShape → Bool
   | .node _ kids => kids.any (·.hasTVar)
   | .plain => false
 
+partial def TShape.mentions (i : Nat) : TShape → Bool
+  | .tvar j => i == j
+  | .node _ kids => kids.any (·.mentions i)
+  | .plain => false
+
 /-- Where a constructor field's value lives in the tree of the value that holds it. -/
 inductive FieldPos where
   /-- The field's type is the `i`-th parameter of the inductive type. -/
@@ -129,6 +134,10 @@ def mentionsMark (type : Expr) : Bool :=
 structure Cache where
   layouts : PHashMap Name (Option IndLayout) := {}
   contracts : PHashMap Name (Option Contract) := {}
+  /-- The declarations being compiled together. -/
+  batch : Array Name := #[]
+  /-- Whether the source of any of them asks for a unique value; computed on first use. -/
+  batchDemands? : Option Bool := none
   deriving Inhabited
 
 builtin_initialize cacheExt : EnvExtension Cache ←
@@ -244,8 +253,10 @@ private def computeContract (declName : Name) : MetaM (Option Contract) := do
     for x in xs do
       let decl ← x.fvarId!.getDecl
       binderNames := binderNames.push decl.userName
-      borrowed := borrowed.push (annotation? `borrowed decl.type).isSome
-      params := params.push (← readType tvars decl.type)
+      let isBorrowed := (annotation? `borrowed decl.type).isSome
+      borrowed := borrowed.push isBorrowed
+      -- A `@&` parameter is only looked at, so marks inside its type ask nothing of the caller.
+      params := params.push (← if isBorrowed then pure .plain else readType tvars decl.type)
     let result ← readType tvars body
     return some { params, binderNames, borrowed, result }
 
@@ -276,8 +287,16 @@ def primTable : List (Name × Contract) := [
   (``Array.uset, prim #[.plain, arr .cond, .plain, .tvar 0, .plain] (arr .cond)),
   (``Array.swap, prim #[.plain, arr .cond, .plain, .plain, .plain, .plain] (arr .cond)),
   (``Array.swapIfInBounds, prim #[.plain, arr .cond, .plain, .plain] (arr .cond)),
+  (``Array.replicate, prim #[.plain, .plain, .plain] (.node .hard #[.plain])),
   (``Array.getInternal, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
+  (``Array.getInternalBorrowed, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
   (``Array.uget, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
+  (``Array.ugetBorrowed, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
+  -- Out of range these return `default`, a value held elsewhere: the result is not followed, and
+  -- an element now has a holder the check does not see.
+  (``Array.get!Internal, prim #[.plain, .plain, arr .none, .plain] (.node .none #[.tvar 0]) (borrowed := #[2])),
+  (``Array.get!InternalBorrowed,
+    prim #[.plain, .plain, arr .none, .plain] (.node .none #[.tvar 0]) (borrowed := #[2])),
   (``Array.size, prim #[.plain, arr .none] .plain (borrowed := #[1])),
   (``Array.usize, prim #[.plain, arr .none] .plain (borrowed := #[1])),
   (``ByteArray.emptyWithCapacity, prim #[.plain] (bytes .hard)),
@@ -296,7 +315,20 @@ def primContract? (declName : Name) : Option Contract :=
 
 /-- Reads through which a part of the array comes back: the result is another holder of it. -/
 def isElementRead (declName : Name) : Bool :=
-  declName == ``Array.getInternal || declName == ``Array.uget
+  declName == ``Array.getInternal || declName == ``Array.uget ||
+  declName == ``Array.getInternalBorrowed || declName == ``Array.ugetBorrowed
+
+/-- Types whose values cannot refer to anything a caller holds. -/
+def isScalarType (type : Expr) : Bool :=
+  match (peelMarks type).1.getAppFn with
+  | .const n _ => [``Nat, ``Int, ``Bool, ``Unit, ``PUnit, ``Char, ``UInt8, ``UInt16, ``UInt32, ``UInt64,
+      ``USize, ``Int8, ``Int16, ``Int32, ``Int64, ``ISize, ``Float, ``Float32, ``Ordering, ``Decidable,
+      ``lcErased].contains n
+  | .sort _ => true
+  | _ => false
+
+def isScalarResult (type : Expr) : Bool :=
+  isScalarType type.getForallBody
 
 /-- Stores that replace one element: with `isElementRead`, the two halves of taking one out. -/
 def isElementStore (declName : Name) : Bool :=
@@ -325,5 +357,47 @@ def hasUniqueResult (env : Environment) (declName : Name) : Bool :=
   match env.find? declName with
   | some info => (info.type.getForallBody.find? fun e => (annotation? `unique e).isSome).isSome
   | none => false
+
+/--
+Declarations whose compiled code asks for a unique value: it holds a contract marker or a claim,
+or calls something that asks. Inlining one of them brings the demand along.
+-/
+builtin_initialize demandExt : TagDeclarationExtension ←
+  mkTagDeclarationExtension (asyncMode := .sync)
+
+/-- Whether a function of this type asks its caller for a unique value: `@*` in a parameter. -/
+partial def demandsUnique (type : Expr) : Bool :=
+  match type with
+  | .forallE _ d b _ => (d.find? fun e => (annotation? `unique e).isSome).isSome || demandsUnique b
+  | .mdata _ e => demandsUnique e
+  | _ => false
+
+/-- Whether a call of `declName` is a reason to check the code around it. -/
+def constDemands (env : Environment) (declName : Name) : Bool :=
+  declName == ``dbgTraceIfShared || demandExt.isTagged env declName ||
+    (env.find? declName).any (demandsUnique ·.type)
+
+def setBatch (declNames : Array Name) : CoreM Unit :=
+  modifyEnv (cacheExt.modifyState · fun s => { s with batch := declNames, batchDemands? := none })
+
+/--
+Whether the source of the batch being compiled has a mark in a signature, calls something that
+asks for a unique value, or makes a claim. Only then do identical allocations have to stay apart:
+code that asks for no unique value is compiled as if this feature did not exist.
+-/
+def batchDemands : CoreM Bool := do
+  let env ← getEnv
+  let cache := cacheExt.getState env
+  if let some b := cache.batchDemands? then return b
+  let demands (e : Expr) : Bool :=
+    (e.find? fun
+      | .const n _ => constDemands env n
+      | _ => false).isSome
+  let b := cache.batch.any fun n =>
+    match env.find? (Compiler.mkUnsafeRecName n) <|> env.find? n with
+    | some info => mentionsMark info.type || (info.value? (allowOpaque := true)).any demands
+    | none => false
+  modifyEnv (cacheExt.modifyState · fun s => { s with batchDemands? := some b })
+  return b
 
 end Lean.Compiler.LCNF.Uniqueness

@@ -166,6 +166,7 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
         if !(isValidMainType info.type) then
           throwError "`main` function must have type `(List String →)? IO (UInt32 | Unit | PUnit)`"
 
+  Uniqueness.setBatch declNames
   let decls ← declNames.mapM toDecl
   for decl in decls do
     checkMeta decl
@@ -193,6 +194,8 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
       let c := Compiler.getImplementedBy? (← getEnv) c |>.getD c
       resumeCompilation c baseOpts
 
+  -- Compiling the dependencies above replaced it.
+  Uniqueness.setBatch declNames
   let decls := markRecDecls decls
   let manager ← getPassManager
   let isCheckEnabled := compiler.check.get (← getOptions)
@@ -201,14 +204,25 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
   let sccs ← withTraceNode `Compiler.splitSCC (fun _ => return m!"Splitting up SCC") do
     splitScc decls
   -- The uniqueness check looks at a declaration together with the helpers made for it, before
-  -- constants are hoisted out of any of them. So the per-group passes stop there for every group,
-  -- the check runs, and only then does each group go on.
+  -- constants are hoisted out of any of them. So when something in the batch asks for a unique
+  -- value, the per-group passes stop there for every group, the check runs, and only then does
+  -- each group go on.
   let split := manager.monoPassesNoLambda.findIdx? (·.name == `extractClosed) |>.getD 0
-  let sccs ← sccs.mapM fun decls =>
-    runPassManagerPart .pure .pure "compilation (LCNF mono)" (manager.monoPassesNoLambda.extract 0 split) decls isCheckEnabled
-  let sccs ← withPhase .mono <| Uniqueness.checkAndStrip sccs
+  let beforeExtract := manager.monoPassesNoLambda.extract 0 split
+  let afterExtract := manager.monoPassesNoLambda.extract split
+  let checked ← Uniqueness.needsCheck sccs
+  let sccs ← if checked then
+      let sccs ← sccs.mapM fun decls =>
+        runPassManagerPart .pure .pure "compilation (LCNF mono)" beforeExtract decls isCheckEnabled
+      withPhase .mono <| Uniqueness.checkAndStrip sccs
+    else
+      pure sccs
   for decls in sccs do
-    let decls ← runPassManagerPart .pure .impure "compilation (LCNF mono)" (manager.monoPassesNoLambda.extract split) decls isCheckEnabled
+    let decls ← if checked then pure decls else
+      let decls ← runPassManagerPart .pure .pure "compilation (LCNF mono)" beforeExtract decls isCheckEnabled
+      withPhase .mono <| Uniqueness.withoutCheck decls
+      pure decls
+    let decls ← runPassManagerPart .pure .impure "compilation (LCNF mono)" afterExtract decls isCheckEnabled
     withPhase .impure do
       let decls ← runPassManagerPart .impure .impure "compilation (LCNF impure)" manager.impurePasses decls isCheckEnabled
 

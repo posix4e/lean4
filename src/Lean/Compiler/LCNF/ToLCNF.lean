@@ -615,10 +615,11 @@ where
       | .fvar fvarId => if (← get).toAny.contains fvarId then pure .erased else pure (.fvar fvarId)
       | .forallE .. | .mvar .. | .bvar .. | .sort ..  => unreachable!
     -- Two calls with a unique result are two values, even when the calls are identical.
-    let env ← getEnv
-    let uniqueResult := match e.getAppFn with
-      | .const declName _ => Uniqueness.hasUniqueResult env declName
-      | _ => false
+    let uniqueResult ← match e.getAppFn with
+      | .const declName _ =>
+        if Uniqueness.hasUniqueResult (← getEnv) declName then liftM (m := CoreM) Uniqueness.batchDemands
+        else pure false
+      | _ => pure false
     modify fun s =>
       if s.shouldCache && !uniqueResult then { s with cache := s.cache.insert key r } else s
     return r

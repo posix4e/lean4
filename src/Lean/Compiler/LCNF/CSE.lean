@@ -53,8 +53,9 @@ def hasNeverExtract (v : LetValue .pure) : CompilerM Bool :=
   match v with
   | .const declName .. => do
     let env ← getEnv
+    if hasNeverExtractAttribute env declName then return true
     -- Two calls with a unique result are two values, even when the calls are identical.
-    return hasNeverExtractAttribute env declName || Uniqueness.hasUniqueResult env declName
+    if Uniqueness.hasUniqueResult env declName then Uniqueness.batchDemands else return false
   | .lit _ | .erased | .proj .. | .fvar .. =>
     return false
 

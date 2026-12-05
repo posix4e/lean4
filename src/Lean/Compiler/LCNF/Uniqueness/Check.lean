@@ -10,6 +10,7 @@ public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.Uniqueness.State
 public import Lean.Compiler.LCNF.Uniqueness.Lend
 import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.Internalize
 import Init.While
 import Init.Data.String.Basic
 
@@ -120,6 +121,7 @@ structure St where
   strs : FVarIdMap String := {}
   closed : FVarIdSet := {}
   acodes : NameMap ACode := {}
+  foreignDecls : NameMap (Option (Decl .pure)) := {}
 
 abbrev M := ReaderT Ctx <| StateRefT St CompilerM
 
@@ -202,7 +204,11 @@ private partial def instantiate (ts : TShape) (bound : Array (Nat × Shape)) (un
   | .plain => return .shared
   | .tvar i => return (bound.findSome? fun (j, sh) => if i == j then some sh else none).getD unbound
   | .node m kids =>
-    if m == .none || (m == .cond && !condOk) then return .shared
+    if m == .none || (m == .cond && !condOk) then
+      -- What goes into a value the check does not follow has a holder it cannot see.
+      for (i, sh) in bound do
+        if ts.mentions i then modifyCur (·.escape sh)
+      return .shared
     let t ← modifyGetCur (·.fresh sites (cond := m == .cond && condFlag))
     return .node t (← kids.mapM (instantiate · bound unbound condOk condFlag sites))
 
@@ -213,20 +219,55 @@ inductive Callee where
   | plain
   | helper (decl : Decl .pure) (foreign : Bool)
 
+/--
+The saved code of a declaration of another batch. Saved code has its variables renumbered from 1,
+so it gets fresh ones before it is read next to other code.
+-/
+private def foreignDecl? (f : Name) : M (Option (Decl .pure)) := do
+  if let some decl? := (← get).foreignDecls.find? f then return decl?
+  let decl? ← (← getMonoDecl? f).mapM fun decl => liftM (m := CompilerM) decl.internalize
+  modify fun s => { s with foreignDecls := s.foreignDecls.insert f decl? }
+  return decl?
+
+private inductive Template where
+  | no
+  | followed (decl : Decl .pure) (foreign : Bool)
+  | unseen
+
+private def templateDecl? (f : Name) : M Template := do
+  let (decl, foreign) ← match (← read).batch.find? (·.name == f) with
+    | some decl => pure (decl, false)
+    | none =>
+      match (← foreignDecl? f) with
+      | some decl => pure (decl, true)
+      | none =>
+        let env ← getEnv
+        let inlined := (getInlineAttribute? env f).any (· != .noinline)
+        return if inlined || hasSpecializeAttribute env f then .unseen else .no
+  unless (← decl.isTemplateLike) do return .no
+  if decl.value matches .code .. then return .followed decl foreign else return .unseen
+
 private def classify (f : Name) : M Callee := do
   let env ← getEnv
   match env.find? f with
   | some (.ctorInfo info) => return .ctor info
   | some _ =>
-    match (← getContract? f) with
-    | some c => return .known c
-    | none => return .plain
+    if let some c := primContract? f then return .known c
+    let some c ← getContract? f | return .plain
+    unless ((← getEnv).find? f).any (mentionsMark ·.type) do return .known c
+    -- A function that is always inlined or specialised is checked where its body ends up, not on
+    -- its own. Where a call of it survives, its body is followed like that of a helper; if the
+    -- body cannot be seen, what the function asks for holds but what it promises is not relied on.
+    match (← templateDecl? f) with
+    | .followed decl foreign => return .helper decl foreign
+    | .unseen => return .known { c with result := .plain }
+    | .no => return .known c
   | none =>
     if let .str p "_redArg" := f then
       if env.contains p then return .plain
     if let some decl := (← read).batch.find? (·.name == f) then
       return .helper decl false
-    if let some decl ← getMonoDecl? f then
+    if let some decl ← foreignDecl? f then
       return .helper decl true
     return .plain
 
@@ -577,7 +618,8 @@ def isRelied (fvarId : FVarId) : CoreM Bool :=
 
 private def isRoot (decl : Decl .pure) : CoreM Bool := do
   let env ← getEnv
-  if env.contains decl.name then return true
+  -- Checked where it is inlined or specialised, and where a call of it survives.
+  if env.contains decl.name then return !(← decl.isTemplateLike)
   if let .str p "_redArg" := decl.name then return env.contains p
   return false
 
@@ -594,26 +636,38 @@ private def checkDecl (decl : Decl .pure) : M Unit := do
   withReader (fun c => { c with root := decl.name, kind := .top result }) do
     run body
 
-/-- Does this code, or a helper it calls, contain anything the check has to look at? -/
-private partial def demands (batch : Array (Decl .pure)) (code : Code .pure) (seen : IO.Ref NameSet) :
-    CompilerM Bool := do
+private partial def demands (env : Environment) (code : Code .pure) : Bool :=
   match code with
   | .let decl k =>
-    if let .const f _ _ := decl.value then
-      if f == ``dbgTraceIfShared then return true
-      let env ← getEnv
-      match env.find? f with
-      | some info => if mentionsMark info.type then return true
-      | none =>
-        unless (← seen.get).contains f || batch.any (·.name == f) do
-          seen.modify (·.insert f)
-          if let some hdecl ← getMonoDecl? f then
-            if let .code hcode := hdecl.value then
-              if (← demands batch hcode seen) then return true
-    demands batch k seen
-  | .fun decl k | .jp decl k => demands batch decl.value seen <||> demands batch k seen
-  | .cases c => c.alts.anyM fun alt => demands batch alt.getCode seen
-  | .jmp .. | .return _ | .unreach _ => return false
+    (match decl.value with
+      | .const f _ _ => constDemands env f
+      | _ => false) || demands env k
+  | .fun decl k | .jp decl k => demands env decl.value || demands env k
+  | .cases c => c.alts.any fun alt => demands env alt.getCode
+  | .jmp .. | .return _ | .unreach _ => false
+
+private def declDemands (env : Environment) (decl : Decl .pure) : Bool :=
+  (env.find? decl.name).any (mentionsMark ·.type) ||
+    match decl.value with
+    | .code code => demands env code
+    | .extern .. => false
+
+/--
+Whether anything in the batch asks for a unique value. If not, there is nothing to check and the
+batch is compiled exactly as it would be without this feature.
+-/
+def needsCheck (sccs : Array (Array (Decl .pure))) : CompilerM Bool := do
+  modifyEnv (reliedExt.setState · {})
+  let env ← getEnv
+  return sccs.any (·.any (declDemands env))
+
+/-- What a group that is not checked still owes: its lending facts, and asking for nothing. -/
+def withoutCheck (scc : Array (Decl .pure)) : CompilerM Unit := do
+  computeLends scc
+  let env ← getEnv
+  for decl in scc do
+    if declDemands env decl then
+      throwError "uniqueness: `{decl.name}` came to ask for a unique value after its group was found to ask for none"
 
 /--
 Check every user-written declaration of the batch, report what fails, and record which bindings
@@ -623,16 +677,13 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
   for scc in sccs do
     computeLends scc
   let batch := sccs.flatten
-  modifyEnv (reliedExt.setState · {})
-  let env ← getEnv
-  let seen ← IO.mkRef {}
-  let interesting ← batch.anyM fun decl => do
-    if let some info := env.find? decl.name then
-      if mentionsMark info.type then return true
-    match decl.value with
-    | .code code => demands batch code seen
-    | .extern .. => return false
-  unless interesting do return
+  -- Groups come callees first; the second round is for calls within a group.
+  for scc in sccs do
+    for _ in [0:2] do
+      for decl in scc do
+        let env ← getEnv
+        if !demandExt.isTagged env decl.name && declDemands env decl then
+          modifyEnv (demandExt.tag · decl.name)
   let mut errors := #[]
   let mut relied : FVarIdSet := {}
   for decl in batch do

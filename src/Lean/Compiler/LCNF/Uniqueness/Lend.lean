@@ -44,8 +44,12 @@ def lendsAt (assumed : NameMap (Array Bool)) (declName : Name) (i : Nat) : CoreM
     return c.borrowed[i]?.getD false
   if let some bits ← getLends? declName then
     return bits[i]?.getD false
-  if isExtern (← getEnv) declName then
-    -- An `extern` that takes a borrowed argument is trusted not to keep it.
+  let env ← getEnv
+  if isExtern env declName then
+    -- An `extern` that takes a borrowed argument is trusted not to keep it. It may still hand a
+    -- part of it back, so this holds only where the result cannot refer to anything.
+    let some info := env.find? declName | return false
+    unless isScalarResult info.type do return false
     let some c ← getContract? declName | return false
     return c.borrowed[i]?.getD false
   return false
@@ -66,7 +70,9 @@ private def keep (fvarId : FVarId) : M Unit := do
 private def keepArg (arg : Arg .pure) : M Unit := do
   if let .fvar fvarId := arg then keep fvarId
 
-private def derive (fvarId parent : FVarId) : M Unit := do
+/-- `fvarId`, of type `type`, may be or hold a part of `parent`. A scalar holds nothing. -/
+private def derive (fvarId : FVarId) (type : Expr) (parent : FVarId) : M Unit := do
+  if isScalarType type then return
   if let some p := (← get).derived.get? parent then
     modify fun s => { s with derived := s.derived.insert fvarId p }
 
@@ -75,15 +81,22 @@ private def visitLet (decl : LetDecl .pure) : M Unit := do
   | .const declName _ args =>
     if (← getEnv).find? declName matches some (.ctorInfo _) then
       args.forM keepArg
-    else if isElementRead declName then
-      if let some (Arg.fvar xs) := args[1]? then derive decl.fvarId xs
+    else if let some c := primContract? declName then
+      for h : i in *...args.size do
+        let .fvar fvarId := args[i] | continue
+        let ts := c.params[i]?.getD .plain
+        if c.result.hasTVar && ts.hasTVar then
+          -- The result may be, or hold, a part of this argument.
+          derive decl.fvarId decl.type fvarId
+        else if (← get).derived.contains fvarId then
+          unless c.borrowed[i]?.getD false do keep fvarId
     else
       for h : i in *...args.size do
         if let .fvar fvarId := args[i] then
           if (← get).derived.contains fvarId then
             unless (← lendsAt (← read) declName i) do keep fvarId
   | .fvar _ args => args.forM keepArg
-  | .proj _ _ fvarId => derive decl.fvarId fvarId
+  | .proj _ _ fvarId => derive decl.fvarId decl.type fvarId
   | .lit _ | .erased => return ()
 
 private partial def visit (code : Code .pure) : M Unit := do
@@ -107,7 +120,7 @@ private partial def visit (code : Code .pure) : M Unit := do
           let tracked := match fields? with
             | some fields => !(fields[j]? matches some .untracked)
             | none => true
-          if tracked then derive params[j].fvarId c.discr
+          if tracked then derive params[j].fvarId params[j].type c.discr
         visit k
       | .default k => visit k
 
