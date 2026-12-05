@@ -76,3 +76,31 @@ def flawedAlias (xss : @* Array (@* Array Nat)) (shared : Array Nat) (i j : Nat)
     let row := xss[j]
     (bump row 0).size + shared.size
   else 0
+
+/-! Found by generating random programs: two names for one slot, and a row kept across a swap. -/
+
+/--
+error: `bump` needs `xs` to be unique, but it may be the same element as another one of `xss`, known under a different index
+-/
+#guard_msgs in
+def storedThenOne (xss : @* Array (@* Array Nat)) (i j : Nat) : Nat :=
+  let xss := xss.set! i (Array.replicate (i + 8) 1)
+  match xss[j]? with
+  | none => 0
+  | some r1 =>
+    match xss[i]? with
+    | none => 0
+    | some r2 => (bump r1 0).size + r2.size + xss.size
+
+/--
+error: `bumpRows` needs `xss` to be unique, but an intermediate value still refers to an element of `xss`
+---
+error: `bump` needs `xs` to be unique, which here is an element of `xss`, but an intermediate value still refers to an element of `xss`
+-/
+#guard_msgs in
+def heldAcrossSwap (xss : @* Array (@* Array Nat)) (i j : Nat) : Nat :=
+  match xss[j]? with
+  | none => 0
+  | some r0 =>
+    let xss := xss.swapIfInBounds i j
+    (bumpRows xss).size + r0.size
