@@ -35,19 +35,8 @@ register_builtin_option compiler.unique.debug : Bool := {
   descr := "(compiler) keep the run-time markers of `@*` contracts, so that a value wrongly taken to be unique is reported as `shared RC uniq:<declaration>/<binder>`"
 }
 
-private def typeLevel (type : Expr) : CompilerM Level := do
-  match (← InferType.Pure.getLevel? type |>.run {}) with
-  | some u => return u.dec.getD .zero
-  | none => return .zero
-
-private def mkMarkerValue (tag : String) (y : FVarId) (type : Expr) :
-    CompilerM (LetDecl .pure × LetValue .pure) := do
-  let str ← mkAuxLetDecl (.lit (.str tag))
-  let u ← typeLevel type
-  return (str, .const ``dbgTraceIfShared [u] #[.type type, .fvar str.fvarId, .fvar y])
-
 /-- Wrap every `return` of the function itself, not of a local function, in the result marker. -/
-private partial def markReturns (tag : String) (code : Code .pure) : CompilerM (Code .pure) := do
+private partial def markReturns (tag : Tag) (code : Code .pure) : CompilerM (Code .pure) := do
   match code with
   | .let decl k => return code.updateLet! decl (← markReturns tag k)
   | .fun decl k => return code.updateFun! decl (← markReturns tag k)
@@ -65,7 +54,7 @@ private partial def markReturns (tag : String) (code : Code .pure) : CompilerM (
   | .jmp .. | .unreach .. => return code
 
 /-- `fun p => body` becomes `fun p₀ => let p := dbgTraceIfShared tag p₀; body`. -/
-private def markParam (tag : String) (p : Param .pure) (body : Code .pure) :
+private def markParam (tag : Tag) (p : Param .pure) (body : Code .pure) :
     CompilerM (Param .pure × Code .pure) := do
   let p₀ ← mkParam p.binderName p.type (borrow := false)
   let (str, value) ← mkMarkerValue tag p₀.fvarId p.type
@@ -84,11 +73,11 @@ def instrumentDecl (decl : Decl .pure) : CompilerM (Decl .pure) := do
   unless contract.params.size == decl.params.size do return decl
   let mut body := body
   if contract.result.mark == .hard then
-    body ← markReturns (resultTag decl.name) body
+    body ← markReturns (.ofResult decl.name) body
   let mut params := decl.params
   for i in *...params.size do
     if contract.params[i]!.mark == .hard then
-      let tag := paramTag decl.name (binderLabel contract.binderNames[i]! i)
+      let tag := Tag.ofParam decl.name (binderLabel contract.binderNames[i]! i)
       let (p₀, body') ← markParam tag params[i]! body
       params := params.set! i p₀
       body := body'

@@ -60,6 +60,10 @@ structure State where
   /-- Variables that are a parameter or a tracked part of one, with the parameter's index. -/
   derived : FVarIdMap Nat := {}
   kept : Array Bool
+  /-- Whether constructor allocations are followed too, each with an index after the parameters'. -/
+  allocs : Bool := false
+  /-- Values built from literals alone, which `extractClosed` turns into constants. -/
+  closed : FVarIdSet := {}
 
 abbrev M := ReaderT (NameMap (Array Bool)) <| StateRefT State CompilerM
 
@@ -76,11 +80,23 @@ private def derive (fvarId : FVarId) (type : Expr) (parent : FVarId) : M Unit :=
   if let some p := (← get).derived.get? parent then
     modify fun s => { s with derived := s.derived.insert fvarId p }
 
+private def trackAlloc (decl : LetDecl .pure) (ctor : ConstructorVal) (args : Array (Arg .pure)) :
+    M Unit := do
+  let s ← get
+  let closed := args.all fun
+    | .fvar fvarId => s.closed.contains fvarId
+    | _ => true
+  if closed then
+    set { s with closed := s.closed.insert decl.fvarId }
+  else if ctor.numFields > 0 && !isScalarType decl.type then
+    set { s with derived := s.derived.insert decl.fvarId s.kept.size, kept := s.kept.push false }
+
 private def visitLet (decl : LetDecl .pure) : M Unit := do
   match decl.value with
   | .const declName _ args =>
-    if (← getEnv).find? declName matches some (.ctorInfo _) then
+    if let some (.ctorInfo ctor) := (← getEnv).find? declName then
       args.forM keepArg
+      if (← get).allocs then trackAlloc decl ctor args
     else if let some c := primContract? declName then
       for h : i in *...args.size do
         let .fvar fvarId := args[i] | continue
@@ -97,7 +113,8 @@ private def visitLet (decl : LetDecl .pure) : M Unit := do
             unless (← lendsAt (← read) declName i) do keep fvarId
   | .fvar _ args => args.forM keepArg
   | .proj _ _ fvarId => derive decl.fvarId decl.type fvarId
-  | .lit _ | .erased => return ()
+  | .lit _ => modify fun s => { s with closed := s.closed.insert decl.fvarId }
+  | .erased => return ()
 
 private partial def visit (code : Code .pure) : M Unit := do
   match code with
@@ -130,6 +147,18 @@ def analyse (decl : Decl .pure) (assumed : NameMap (Array Bool)) : CompilerM (Ar
     m.insert decl.params[i].fvarId i
   let (_, s) ← (visit code).run assumed |>.run { derived, kept := decl.params.map fun _ => false }
   return s.kept.map (!·)
+
+/--
+The constructor allocations of `decl` that are not constants, and how many of them the function
+neither returns, nor stores, nor passes to anything that keeps them.
+-/
+def allocStats (decl : Decl .pure) : CompilerM (Nat × Nat) := do
+  let .code code := decl.value | return (0, 0)
+  let n := decl.params.size
+  let derived := n.fold (init := ({} : FVarIdMap Nat)) fun i _ m => m.insert decl.params[i].fvarId i
+  let (_, s) ← (visit code).run {} |>.run { derived, kept := decl.params.map fun _ => false, allocs := true }
+  let sites := s.kept.extract n s.kept.size
+  return (sites.size, (sites.filter (!·)).size)
 
 end Lend
 

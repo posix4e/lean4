@@ -258,6 +258,16 @@ returning a view of the element position.
   it are turned back into returns, so that a call in tail position before the annotation is in
   tail position after it. With this the specialised loops of an annotated `qsort` are the same C
   as those of the plain one.
+- **Markers do not hide constructors.** A marker is an opaque call to every pass before the
+  check, and an inlined function leaves its markers behind. Three things keep annotated code as
+  fast as plain code (section 11, "Cost"):
+  - A marker around a constructor application moves onto the fields that carry a mark, with the
+    position added to its tag (`uniq:f/x#1`), and the constructor is rebuilt around them. The
+    `cases` that follows sees the constructor again. The cell is new, so nothing is asked of it.
+  - `elimDeadBranches` reads `dbgTraceIfShared tag x` as `x`, so a caller still learns which
+    constructor a function with a `@*` result returns.
+  - A marker and its tag do not count toward the size below which a join point is split by
+    constructor (`isJpCases?`).
 
 - **Not renumbered.** What the check reads off types (contracts, layouts) is computed with a
   name supply of its own. `explicitRc` orders the decrements it emits at a branch by an index
@@ -298,17 +308,23 @@ as `fun x => (x, x)` is not parametric in uniqueness, and nothing here checks th
 
 ## 8. The other four roadmap items
 
-Filled in as the measurements are made (section 11).
+Numbers are in section 11.
 
-- **Array programs.** Contracts on the array API, the element idiom above, annotated variants of
-  the array benchmarks.
-- **Performance.** Cost with no annotation in user code; copies removed where annotated; the cost
-  of not merging allocators.
-- **Stack-allocated objects.** The bit of section 4 plus the fresh-value tracking of section 3
-  give, for every allocation site, "never escapes this function and its callees". Counted, not
-  compiled.
-- **Recursive join points.** The check already treats a tail-recursive loop helper as a join
-  point that jumps to itself. Counted: how many helpers have that form and one outside caller.
+- **Array programs.** The element idiom of section 3, the table of section 7, a unique state
+  through a monad (section 1), and the two array benchmarks annotated. `@*?` is not yet written
+  in `Init`: the table stands in for it.
+- **Performance.** Code without annotations is compiled to the same C. Annotated code runs at
+  the speed of the plain code once markers stop hiding constructors (section 5); before that a
+  monadic benchmark was 75% slower. Nothing is gained in speed by annotating: the gain is that
+  an update in place cannot silently become a copy. Removing the run-time uniqueness tests for
+  proved-unique values is not part of this work.
+- **Stack-allocated objects.** The bit of section 4 says which parameters keep nothing, which is
+  what passing a stack-held value needs. With it, a count over the library of constructor
+  allocations that never leave their function: 1.4%. Counted, not compiled.
+- **Recursive join points.** The check already treats a helper that calls itself in tail
+  position as a join point that jumps to itself (section 3). Counted over the library: 9,825
+  such helpers, 8,996 of them with one caller and one call site. Not built; what building it
+  would touch is listed in section 11.
 
 ## 9. How it is tested
 
@@ -418,6 +434,30 @@ stands here:
 | arrays of rows | the element idiom of section 3, the library contracts, and two of the four generators |
 | markers must be cheap | they exist only with `compiler.unique.debug` |
 
+The decoder path itself (four files, 290 lines: fresh buffers, framing, the decoder, its
+benchmark) was then compiled with this compiler. Three changes were needed:
+
+- the import of the checker's package is gone;
+- `u32be` built its four bytes on `ByteArray.empty`, a shared constant, so the first `push`
+  copies: rejected, and fixed by starting from `ByteArray.emptyWithCapacity 4`;
+- `Decoder.feed` returns a type whose field is declared `@*`, and the first checker inferred that
+  the result was unique. Here it has to be declared: `: @* Fed`.
+
+The benchmark's comment says its loop is a recursion because the first checker could not follow
+a `for` loop that returns early. Written as that loop here,
+
+```lean
+for chunk in chunks do
+  match decoder.feed chunk with
+  | .fault _ => return 0
+  | .frames next payloads => decoder := next; total := …
+```
+
+it is rejected at `decoder.feed`, and the compiled code shows why: `return 0` hands the loop's
+state back, `decoder` included, so `decoder` is still held when `feed` is called. The code that
+comes out is `inc decoder; let r := Decoder.feed decoder chunk`, and `feed` would copy the buffer
+on every chunk. What looked like a limit of the checker was a copy.
+
 ### Two benchmarks, annotated
 
 `tests/compile_bench/qsort_unique.lean` and `unionfind_unique.lean` are the two array benchmarks
@@ -431,16 +471,93 @@ both pass as tests.
 
 Neither benchmark was shown to copy before: what the annotation adds is that it cannot start to.
 
+### Cost
+
+*Code without annotations.* All 36 files of `tests/compile_bench` compile to byte-identical C
+with the unmodified compiler and with this one, and so does the library (below). Compiling the
+library module by module took 3,015 and 2,993 s of CPU with the unmodified compiler (2,863
+modules) and 2,953 and 3,001 s with this one (2,855: the eight that import the new modules could
+not be built in that set-up), alternating, on a machine that was not idle. No difference shows
+above a noise of about 1%, and the comparison cannot show a smaller one.
+
+*Annotated code.* CPU seconds, median of 7 to 9 alternating runs at the benchmark sizes:
+
+| | plain | annotated |
+|---|---|---|
+| `qsort 400` | 2.52 | 2.53 |
+| `unionfind 3000000` | 2.16 | 2.16 |
+| `unionfind`, before markers stopped hiding constructors | 2.17 | 3.84 |
+
+The last row is the finding. Every operation of the benchmark's monad is `@[inline]` and carries
+a marker on its result; after inlining, the marker sat between the pair an action returns and
+the `cases` that takes it apart, so the pair was allocated on every bind. The same source without
+the mark ran at 2.2 s, so the cost was the annotation's alone. Section 5 lists the three changes
+that removed it. They are measured on one benchmark.
+
+One difference remains in `qsort`: the empty array that `main` starts from is relied on as
+unique, so it is allocated on each of the outer loop's iterations and not hoisted into a
+constant (section 5, "Not hoisted").
+
+Not measured: the cost of keeping identical allocations apart in annotated code, and
+instruction counts (hardware counters are not available on the machine used).
+
+### Allocations that stay inside their function
+
+A trace-only count (`trace.Compiler.unique.count`), at the end of the mono phase, over the 2,855
+library modules. A site is a constructor application with at least one field that is not built
+from literals alone. It stays inside when the function neither returns it, nor stores it in
+another constructor or a closure, nor passes it or a part of it to a parameter that keeps
+something (section 4), nor sends it through a join point.
+
+- Sites: 296,500. Staying inside: 4,210, or 1.4%.
+
+The count is conservative in two ways: a value stored in a cell that itself stays inside is
+counted as leaving, and so is one passed to a join point. A likely reason for the low figure is
+that a constructor only taken apart in its own function has been removed by the simplifier
+before this point, so what is left is returned or stored; that was not checked. What it says for
+stack allocation: an analysis that stops at the function boundary finds little, even knowing
+which callees keep nothing. The sites that matter are those returned to a caller that takes them
+apart, which needs the caller to provide the space.
+
+### Helpers that are loops
+
+Counted at the same point, before the batch is split into groups, over the same modules:
+
+| | |
+|---|---|
+| helpers the compiler made that call themselves (all are specialisations) | 10,705 |
+| every self-call a tail call | 9,825 |
+| of those, one other declaration of the batch calls it | 9,350 |
+| and from one call site | 8,996 |
+
+A helper is shared between batches through the specialisation cache, so "one caller" is true of
+the batch and can be false of the module.
+
+What making such a helper a join point that jumps to itself would touch, from reading the
+compiler at this commit (nothing was built):
+
+- `LCNF/Check.lean` puts a join point's name in scope only for the code after it, and
+  `Internalize.lean` gives it a new name after copying its body.
+- Passes written for join points that cannot jump to themselves: `inlineJp?` and `JpCases` in
+  the simplifier, `extendJoinPointContext`, `commonJoinPointArgs`, `ReduceJpArity`, `ExplicitRC`
+  (liveness in one pass, where a loop needs a fixed point) and `ResetReuse`.
+- `EmitC.emitJmp` assigns a join point's parameters one after another. A jump whose arguments
+  mention the parameters needs temporaries, as `emitTailCall` already has for functions.
+- The inliner refuses a recursive declaration, and after `lambdaLifting` the helper and its
+  caller are compiled apart. The last point that sees both is the end of the mono passes.
+
 ### Random programs
 
 10,000 generated programs (20 seeds of 100 for each of the five generators), each compiled and
 run as written, with every helper `@[inline]`, and with every function `@[noinline]`: 30,000
 compilations.
 
-- **Holes: 0.** A marker fired in 16,338 of them; each of those had a static error.
-- **Accepted: 9,677.**
-- **Accepted only when inlined: 471.** Rejected by contracts alone, accepted once an `@[inline]`
-  helper is expanded (section 12, first item).
+- **Holes: 0.** A marker fired in 16,322 of them; each of those had a static error.
+- **Accepted: 9,813.**
+- **Accepted only when inlined: 607.** Rejected by contracts alone, accepted once an `@[inline]`
+  helper is expanded (section 12, first item). It was 471 before markers moved through
+  constructors: the other 136 pass a cell that something else still holds to an inlined
+  function, which now gets a new cell (section 12, "A shared cell is rebuilt").
 - **Rejected only when inlined: 118.** 106 are the copy of an `@[inline]` function that the
   compiler keeps for calls it does not inline (section 12, "The kept copy of an inlined
   function"). 12 come from the generator that keeps aliases of rows (section 12, second item).
@@ -458,10 +575,10 @@ checked" test did not see.
 The library was built twice: by the unmodified compiler at the same commit, and by the fork's
 compiler (stage 2, where the compiler compiles itself and the library).
 
-- The fork's build tree has five C files the baseline's does not: the check.
+- The fork adds six modules under `Uniqueness/`: the check. (The full stage 2 build was made when there were five.)
 - Each library module was also compiled by the fork's compiler against the baseline's imports,
-  and its C compared with the baseline's. All 2,853 modules whose source the fork does not touch
-  give byte-identical C. The other ten are the files this change edits.
+  and its C compared with the baseline's. All 2,850 modules whose source the fork does not touch
+  give byte-identical C. The other thirteen are the files this change edits.
 - The comparison found one defect on the way. A first full build showed 148 unchanged modules
   whose C had the same lines in another order; in the one traced, two reference-count decrements
   were swapped (section 5, "Not renumbered"). The module-by-module comparison run with that
@@ -483,6 +600,12 @@ does not use the feature: none in the generated code.
   to put it. If it lands before the call, `r` is dead there and the call is accepted; with `f`
   inlined it can land after `f`'s entry marker, and the same program is rejected. Both are sound.
   The source keeps `r` alive across the call, so a rule stated on source would reject both.
+- **A shared cell is rebuilt, not reported.** When a marker meets a constructor application it
+  moves to the marked fields and the cell is built again (section 5). If something else still
+  held the old cell, the program is accepted with a second, new cell where the contract as
+  written was broken. Fields are still reported. Without inlining the same program is rejected
+  at the call. The alternative, leaving the marker on the cell, made annotated monadic code 75%
+  slower.
 - **The kept copy of an inlined function.** The compiler specialises a loop where an `@[inline]`
   function is expanded, but not in the copy of that function it keeps for calls it does not
   inline (as a function value, or from the interpreter). When an unused parameter is dropped the
@@ -490,6 +613,12 @@ does not use the feature: none in the generated code.
   ordinary call, judged by its contract alone. A body that every use site accepts can so be
   rejected in a copy that no use site runs. The verdict is right for that copy. Annotating the
   loop's result removes it.
+- **An early `return` in a `for` loop hands back every mutable variable.** When the `return`
+  depends on the result of a call, a variable that call was given is among them, and so is still
+  held at the call (section 11, the decoder's loop; `earlyGiven` in the tests). The check is
+  right to reject it, but the message names the call and not the `return`, and the fix is to
+  write the loop as a recursion. When the `return` does not depend on the call, the compiler
+  moves the call into the other branch and the loop is accepted.
 - **Reading a unique state.** `get` returns the state while the monad still holds it, so in a
   monad over a unique state it is rejected, and every use of it has to become a function applied
   to the state (`modifyGet`, or the `inspect` of the benchmark). That is the right verdict and a

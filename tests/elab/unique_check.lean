@@ -605,3 +605,28 @@ structure Pool where
 def Pool.bad (p : @* Pool) : Nat :=
   let b := p.buf
   (put b 0).size + p.buf.size
+
+/-!
+An early `return` hands back the loop's state. When it depends on the result of a call, a variable
+that call was given is still in that state, and so still held at the call.
+-/
+/--
+error: `put` needs `b` unique (`@*`), but in `earlyGiven` the value passed may have another reference
+-/
+#guard_msgs in
+def earlyGiven (xs : Array UInt8) : Nat := Id.run do
+  let mut b := mkB 4
+  for x in xs do
+    let b' := put b x
+    if b'.size > 9 then return 0
+    b := b'
+  return b.size
+
+/--
+info: shared RC uniq:put/b
+shared RC uniq:put/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval earlyGiven #[1, 2]

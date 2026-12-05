@@ -510,6 +510,10 @@ where
     | .const declName _ args =>
       let env ← getEnv
       args.forM handleFunArg
+      -- `dbgTraceIfShared tag x` is `x`. A `@*` contract puts one around a result, and a caller
+      -- should still learn which constructor it gets.
+      if declName == ``dbgTraceIfShared && args.size == 3 then
+        return ← findArgValue args[2]!
       match (← getDecl? declName) with
       | some ⟨_, decl⟩ =>
         if decl.getArity == args.size then

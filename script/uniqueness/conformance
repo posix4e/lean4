@@ -171,7 +171,8 @@ for f in sorted(os.listdir(src)):
 json.dump(dict(runs=rows, defs=drows), open(f'{out}/rows.json', 'w'), indent=1)
 def explained(r):
     """Every marker that fired is named by an error in something the run reaches."""
-    for f, b in set(re.findall(r'shared RC uniq:([^\s/]+)/(\S+)', r['new_out'])):
+    # A tag may end in `#` and a position below the binder.
+    for f, b in set((f, b.split('#')[0]) for f, b in re.findall(r'shared RC uniq:([^\s/]+)/(\S+)', r['new_out'])):
         last = f.split('.')[-1]
         pat = (r'the result of `[^`]*%s` is declared unique' % re.escape(last)) if b == 'result' \
             else (r'`[^`]*%s` needs `%s` unique' % (re.escape(last), re.escape(b)))

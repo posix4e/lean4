@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.Uniqueness.State
 public import Lean.Compiler.LCNF.Uniqueness.Lend
+public import Lean.Compiler.LCNF.Uniqueness.Tag
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.Internalize
 import Init.While
@@ -282,24 +283,6 @@ private def classify (f : Name) : M Callee := do
       return .helper decl true
     return .plain
 
-/-- How a binder is named in messages and marker tags. -/
-def binderLabel (binder : Name) (index : Nat) : String :=
-  if binder.isAnonymous || binder.hasMacroScopes then s!"argument {index + 1}" else toString binder
-
-def paramTag (declName : Name) (label : String) : String := s!"uniq:{declName}/{label}"
-def resultTag (declName : Name) : String := s!"uniq:{declName}/result"
-
-/-- A marker tag, split into the declaration and the binder (or `result`) it speaks for. -/
-def parseTag? (s : String) : Option (Name × String) :=
-  if s.startsWith "uniq:" then
-    -- The declaration's name is everything before the last `/`.
-    let (decl?, label) := (s.drop 5).toString.foldl (init := (none, "")) fun (decl?, label) c =>
-      if c == '/' then
-        (some (match decl? with | some d => d ++ "/" ++ label | none => label), "")
-      else (decl?, label.push c)
-    decl?.map fun d => (d.toName, label)
-  else none
-
 private def kidAt (sh : Shape) (i : Nat) : Shape :=
   match sh with
   | .node _ kids => kids[i]?.getD .shared
@@ -432,12 +415,10 @@ private def markerRule (x : FVarId) (args : Array (Arg .pure)) (live : FVarIdSet
   if tag.startsWith "claim:" then
     let t ← modifyGetCur (·.fresh [x])
     return .node t (match sh with | .node _ kids => kids | _ => #[])
-  let some (declName, label) := parseTag? tag | return sh
-  let some c ← getContract? declName | return sh
-  let ts? := if label == "result" then some c.result else
-    c.params.size.fold (init := none) fun i _ acc =>
-      if binderLabel c.binderNames[i]! i == label then some c.params[i]! else acc
-  let some ts := ts? | return sh
+  let some tag := Tag.parse? tag | return sh
+  let some ts ← tag.shape? | return sh
+  let declName := tag.decl
+  let label := tag.label
   let hs ← holders live #[.fvar y]
   let s := (← get).cur
   if meets s hs sh ts then
@@ -700,9 +681,68 @@ def needsCheck (sccs : Array (Array (Decl .pure))) : CompilerM Bool := do
   modifyEnv (reliedExt.setState · {})
   sccs.anyM (·.anyM (declDemands ·))
 
+builtin_initialize registerTraceClass `Compiler.unique.count
+
+private def traceAllocs (scc : Array (Decl .pure)) : CompilerM Unit := do
+  unless (← isTracingEnabledFor `Compiler.unique.count) do return
+  for decl in scc do
+    let (sites, inside) ← Lend.allocStats decl
+    if sites > 0 then
+      addTrace `Compiler.unique.count m!"allocs {sites} inside {inside} in {decl.name}"
+
+private partial def selfCalls (f : Name) (arity : Nat) : Code .pure → Nat × Nat
+  | .let decl k =>
+    let (calls, tails) := selfCalls f arity k
+    match decl.value with
+    | .const g _ args =>
+      if g != f then (calls, tails) else
+        let tail := args.size == arity && match k with
+          | .return x => x == decl.fvarId
+          | _ => false
+        (calls + 1, if tail then tails + 1 else tails)
+    | _ => (calls, tails)
+  | .fun decl k | .jp decl k =>
+    let (c₁, t₁) := selfCalls f arity decl.value
+    let (c₂, t₂) := selfCalls f arity k
+    (c₁ + c₂, t₁ + t₂)
+  | .cases c => c.alts.foldl (init := (0, 0)) fun (calls, tails) alt =>
+    let (c, t) := selfCalls f arity alt.getCode
+    (calls + c, tails + t)
+  | .jmp .. | .return _ | .unreach _ => (0, 0)
+
+/--
+For the design note: helpers the compiler made that call themselves, with how many of those calls
+are tail calls and how many other declarations of the batch call the helper.
+-/
+def traceLoops (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
+  unless (← isTracingEnabledFor `Compiler.unique.count) do return
+  let env ← getEnv
+  let batch := sccs.flatten
+  for decl in batch do
+    if env.contains decl.name then continue
+    if let .str p "_redArg" := decl.name then
+      if env.contains p then continue
+    let .code code := decl.value | continue
+    let (calls, tails) := selfCalls decl.name decl.params.size code
+    if calls == 0 then continue
+    let mut callers := 0
+    let mut sites := 0
+    for other in batch do
+      if other.name == decl.name then continue
+      -- The wrapper that `reduceArity` leaves in front of the helper is not a caller of its own.
+      if decl.name == .str other.name "_redArg" then continue
+      let .code code := other.value | continue
+      let (n, _) := selfCalls decl.name decl.params.size code
+      if n > 0 then
+        callers := callers + 1
+        sites := sites + n
+    addTrace `Compiler.unique.count
+      m!"loop selfcalls {calls} tail {tails} callers {callers} sites {sites} in {decl.name}"
+
 /-- What a group that is not checked still owes: its lending facts, and asking for nothing. -/
 def withoutCheck (scc : Array (Decl .pure)) : CompilerM Unit := do
   computeLends scc
+  traceAllocs scc
   for decl in scc do
     if (← declDemands decl) then
       throwError "uniqueness: `{decl.name}` came to ask for a unique value after its group was found to ask for none"
@@ -714,6 +754,7 @@ the verdict depends on. `sccs` is the batch as the rest of the pipeline will see
 def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
   for scc in sccs do
     computeLends scc
+    traceAllocs scc
   let batch := sccs.flatten
   -- Groups come callees first; the second round is for calls within a group.
   for scc in sccs do

@@ -210,6 +210,7 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
   let split := manager.monoPassesNoLambda.findIdx? (·.name == `extractClosed) |>.getD 0
   let beforeExtract := manager.monoPassesNoLambda.extract 0 split
   let afterExtract := manager.monoPassesNoLambda.extract split
+  withPhase .mono <| Uniqueness.traceLoops sccs
   let checked ← Uniqueness.needsCheck sccs
   let sccs ← if checked then
       let sccs ← sccs.mapM fun decls =>
