@@ -64,3 +64,15 @@ def heldTwo (xss : @* Array (@* Array Nat)) (i j : Nat) (hi : i < xss.size) (hj 
   let k := b.size
   let ys := bumpRows xss
   ys.size + a.size + k
+
+/--
+error: `bump` needs `xs` to be unique, but it is an element of `xss`, and it may be the slot that was set to a value that is not unique
+-/
+#guard_msgs in
+def flawedAlias (xss : @* Array (@* Array Nat)) (shared : Array Nat) (i j : Nat)
+    (hi : i < xss.size) : Nat :=
+  let xss := xss.set i shared
+  if hj : j < xss.size then
+    let row := xss[j]
+    (bump row 0).size + shared.size
+  else 0
