@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Run the four hunters over a range of seeds, in three inlining modes, and compare.
+
+    script/uniqueness/hunt FIRST_SEED LAST_SEED COUNT [JOBS]
+
+`noinline` is the reading by contracts alone: every function is checked against its own signature
+and callers see only signatures.
+
+* A *hole* is a program with no static error whose run prints `shared RC`. It is a defect of the
+  uniqueness check, and the only thing that sets exit status 1.
+* A *loss* is a program accepted with nothing inlined and rejected once functions are inlined.
+  Each one has to be read: either the optimiser moved something the check depends on, which is a
+  defect, or an alias of a part of a value is taken apart later in the inlined code than in the
+  other, which is a known sensitivity (see `doc/dev/uniqueness.md`).
+* *Only when inlined* counts programs rejected by contracts alone and accepted once an
+  `@[inline]` function is expanded. That is by design: such a function is checked where it is
+  used.
+"""
+import concurrent.futures, json, os, subprocess, sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+first, last, count = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+jobs = int(sys.argv[4]) if len(sys.argv) > 4 else os.cpu_count() or 4
+HUNTERS = ['fuzz', 'fuzz-parts', 'fuzz-rows', 'fuzz-calls']
+MODES = ['asis', 'inline', 'noinline']
+
+def run(task):
+    hunter, seed, mode = task
+    env = dict(os.environ, HUNT_MODE=mode)
+    p = subprocess.run([sys.executable, os.path.join(here, hunter), str(seed), str(count)],
+                       capture_output=True, text=True, env=env)
+    result, summary = None, ''
+    for line in p.stdout.split('\n'):
+        if line.startswith('RESULT '):
+            result = json.loads(line[7:])
+        elif line.startswith('seed '):
+            summary = line
+    return task, p.returncode, result, summary, p.stdout + p.stderr
+
+tasks = [(h, s, m) for h in HUNTERS for s in range(first, last + 1) for m in MODES]
+results = {}
+holes = flips = broken = 0
+total = accepted = fired = 0
+with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+    for task, code, result, summary, out in pool.map(run, tasks):
+        if result is None:
+            broken += 1
+            print('BROKEN', task, out[-400:])
+            continue
+        results[task] = set(result['rejected'])
+        total += count
+        accepted += count - len(result['rejected'])
+        fired += len(result['fired'])
+        if code != 0:
+            holes += 1
+            print('HOLE', task)
+            print(out[-1500:])
+gained = 0
+for h in HUNTERS:
+    for s in range(first, last + 1):
+        sets = {m: results.get((h, s, m)) for m in MODES}
+        if None in sets.values():
+            continue
+        for m in ['asis', 'inline']:
+            lost = sets[m] - sets['noinline']
+            gained += len(sets['noinline'] - sets[m])
+            if lost:
+                flips += len(lost)
+                print(f'LOSS {h} seed {s}: accepted with nothing inlined, rejected in {m}: {sorted(lost)[:10]}')
+print(f'{total} programs run ({len(tasks)} files): accepted {accepted}, marker fired {fired}; '
+      f'holes {holes}, losses {flips}, only when inlined {gained}, broken runs {broken}')
+sys.exit(1 if holes or broken else 0)
