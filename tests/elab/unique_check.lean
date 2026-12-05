@@ -372,3 +372,29 @@ variables renumbered, so two such bodies read side by side must not be confused.
 /-- info: 2 -/
 #guard_msgs in
 #eval mapAfterModify 2 0
+
+/-!
+The last read of an array is what lets it be released. With the array gone, the row read out of
+it is the only reference left, so `Row.take` gets a unique row. `floatLetIn` must not move that
+read below the marker of the inlined `Row.take`.
+-/
+structure Row where
+  buf : @* ByteArray
+  tag : Nat
+
+@[inline] def Row.take (r : @* Row) : @* ByteArray :=
+  r.buf
+
+@[noinline] def mkRowsR (n : Nat) : @* Array (@* Row) :=
+  ((Array.emptyWithCapacity 2).push { buf := mkB n, tag := 0 }).push { buf := mkB n, tag := 1 }
+
+def lastReadThenTake (xs : @* Array (@* Row)) (i : Nat) : Nat :=
+  match xs[i]? with
+  | none => 0
+  | some r =>
+    let xs := xs.pop
+    xs.size + (put r.take 1).size
+
+/-- info: 3 -/
+#guard_msgs in
+#eval lastReadThenTake (mkRowsR 2) 0

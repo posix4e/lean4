@@ -111,7 +111,7 @@ work=os.environ.get('HUNT_DIR') or tempfile.mkdtemp(prefix='hunt')
 os.makedirs(work, exist_ok=True)
 path=os.path.join(work, f'C{seed}{MODE}.lean')
 open(path,'w').write(src)
-p=subprocess.run([LEAN,'-DElab.inServer=true','-Dcompiler.postponeCompile=false',path],capture_output=True,text=True)
+p=subprocess.run([LEAN,'-DElab.inServer=true','-DmaxErrors=100000','-Dcompiler.postponeCompile=false',path],capture_output=True,text=True)
 out=p.stdout+p.stderr
 ran=len(set(re.findall(r'^== (\d+)',out,re.M)))
 if ran<N:

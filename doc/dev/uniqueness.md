@@ -265,12 +265,25 @@ Filled in as the measurements are made (section 11).
 
 ## 9. How it is tested
 
-- The earlier prototype's suite: 73 runs (58 in which a contract marker fires, 15 quiet) and
-  about 100 static rejections, scored per run and not by message text.
-- Four random-program generators (arrays of rows, structures and pairs, rows in arrays, closures)
-  that run every accepted program with markers on.
-- A machine-checked soundness proof exists for a model of the earlier checker over
-  reference-counted code. Its gate is run as a second opinion on what this check accepts.
+Everything rests on one observable: with `compiler.unique.debug` on, a contract marker prints
+`shared RC` when the value it guards is not unique. An accepted program whose run prints it is a
+*hole*.
+
+- `tests/elab/unique_check.lean`: each rule, accepted and rejected, with the run that shows the
+  rejection was right.
+- **The first prototype's suite** (`script/uniqueness/conformance`): 73 runs and about 250
+  definitions with the first checker's verdict. Scored per run and not by message text: for every
+  run in which a marker fires there must be a static error, either naming that marker or in a
+  function the run reaches upstream of it.
+- **Four random-program generators** (`script/uniqueness/fuzz*`, driven by
+  `script/uniqueness/hunt`): arrays of rows under two index variables, structures and pairs, rows
+  that are structures, closures and lending. Every program is compiled and run three times: as
+  written, with every helper `@[inline]`, and with every function `@[noinline]`.
+- **The standard library** is compiled by the fork's own compiler (stage 2), and its C output is
+  compared with that of the unmodified compiler.
+- A machine-checked soundness proof exists for a model of the first checker over
+  reference-counted code. Running its gate as a second opinion on what this check accepts is
+  planned.
 
 ## 10. What the first prototype taught
 
@@ -286,18 +299,67 @@ Filled in as the measurements are made (section 11).
 
 ## 11. Results
 
-To be filled in: the conformance table, the examples whose verdict changed and why, the nine
-requirements from a real program, and the measurements for section 8.
+### The first prototype's suite
+
+Of 73 runs, a contract marker fires in 57. All 57 have a static error: in 39 it names the marker
+that fires, in 17 it is in a function upstream (for example `keepPart` passes an array it still
+holds to `bumpAll`, and the marker that fires is the one inside `bumpAll`'s loop), and one is a
+deliberately false `claim%`. No accepted run trips a marker.
+
+Definitions, first checker against this one: 141 accepted by both, 84 rejected by both, 15
+accepted before and rejected now, 18 the other way.
+
+Accepted before, rejected now:
+
+| definitions | why | with the signature written |
+|---|---|---|
+| `viaIdent`, `viaPlain` | the result of an unannotated function is not unique | accepted (`@*?`) |
+| `mapPlain`, `runElements` | `mapPlain` has no contract | accepted |
+| `usePlain`, `usePartition`, `useSplit`, `useNested` | a pair from an unannotated function | accepted |
+| `deepStep` | unannotated state two constructors down | accepted (`@* CounterL` in the type) |
+| `once`, `onceVia`, `passArg` | a closure called exactly once | still rejected: captured values escape |
+| `runRecursive` | a list of unique arrays | still rejected: recursive types are not tracked |
+| `runPrims` | needs the lending facts of library functions | open until the library is compiled by the fork |
+
+`script/uniqueness/conformance --annotate` rewrites the nine signatures involved. Rejections of
+previously accepted definitions fall from 15 to 5, and the quiet runs that are accepted rise from
+7 to 11 of 16. That is the measured price of inferring nothing across declarations: nine
+signatures in a suite of about 250 definitions.
+
+Rejected before, accepted now:
+
+| definitions | why |
+|---|---|
+| `runLeak`, `runNeedsUnique`, `runStrippedBad`, `runStealShared`, `runTaggedSteal`, `runFromShared`, `runSwapFar`, `runByteSetFar`, `runCopyFar`, `runSameRows`, `runAddShared`, `runUnmarked`, `tableImported`, `deepHeld` | the first checker reported a broken contract at the caller; this one rejects the function whose contract is false, and a caller that only relies on contracts is fine. Each of these runs still has its error. |
+| `literal`, `constOk` | an array literal that a contract relies on is no longer hoisted into a shared constant |
+| `runSpare`, `twoFresh` | two identical allocations are no longer merged; the run that tripped a marker is quiet |
+
+### Random programs
+
+To be filled in from the wide run.
+
+### Standard library
+
+To be filled in from the stage 2 comparison.
 
 ## 12. Open questions
 
-- **Inlining adds precision.** An unannotated helper that returns a fresh value is not unique to
-  its caller, unless it was inlined. The verdict then depends on an inlining decision. Markers
-  make this impossible for annotated functions; for unannotated ones the choices are to infer
-  result uniqueness within a module, or to accept it and say so.
+- **Inlining adds precision.** An unannotated function is opaque to its callers, unless the
+  compiler inlines it: then the caller is checked against the body. So a program can be accepted
+  only because something was inlined. For `@[inline]` functions that is the rule (section 2). For
+  small functions inlined by heuristic it makes the verdict depend on the heuristic. It cannot
+  make an accepted program wrong. Closing it would mean not inlining unannotated functions into
+  checked code, or inferring results within a module.
+- **Where an alias is taken apart.** `match xs[j]? with | some r => f xs + r.other.size` keeps an
+  alias `r` of an element. The compiler turns `r.other` into a `cases` on `r` and decides where
+  to put it. If it lands before the call, `r` is dead there and the call is accepted; with `f`
+  inlined it can land after `f`'s entry marker, and the same program is rejected. Both are sound.
+  The source keeps `r` alive across the call, so a rule stated on source would reject both.
 - **Closures.** A captured unique value escapes. A closure that is called exactly once could keep
   it.
+- **Recursive types.** `List (@* T)` and trees are not tracked.
 - **Polymorphism.** Which library functions may be instantiated at a unique element type.
-- **Closed terms in helpers.** A helper compiled before its caller has already had its closed
-  terms hoisted when the caller's demand is discovered.
+- **Closed terms in reused helpers.** A helper compiled for an earlier declaration has already
+  had its closed terms hoisted, so a later caller sees them as shared.
 - **Diagnostics.** Positions, and where the error appears under separate compilation.
+- **Wrong contracts on `@[inline]` functions** are reported at uses, not at the definition.

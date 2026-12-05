@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.FVarUtil
 public import Lean.Compiler.LCNF.PassManager
 import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.Uniqueness.Contract
 
 public section
 
@@ -136,9 +137,10 @@ def initialDecisions (cs : Cases .pure) : BaseFloatM (Std.HashMap FVarId Decisio
       if decl.value matches .const ``dbgTraceIfShared .. then
         let (_, owned) ← (visitDecl (← getEnv) val).run owned
         return (acc.insert decl.fvarId .unknown, owned, true)
-      -- A value is unique at a marker only if every update before it has happened: overwriting
-      -- an array slot is what leaves the element read from it with one reference.
-      if afterMarker && (← consumesArg decl.value) then
+      -- A value is unique at a marker only if every use written before the marker has happened
+      -- by then: overwriting an array slot is what leaves the element read from it with one
+      -- reference, and the last read of an array is what lets it be released.
+      if afterMarker && (← readsRef decl.value) then
         let (_, owned) ← (visitDecl (← getEnv) val).run owned
         return (acc.insert decl.fvarId .dont, owned, afterMarker)
     let (dont, owned) ← (visitDecl (← getEnv) val).run owned
@@ -152,11 +154,16 @@ def initialDecisions (cs : Cases .pure) : BaseFloatM (Std.HashMap FVarId Decisio
   (_, map) ← goCases cs |>.run map
   return map
 where
-  consumesArg (value : LetValue .pure) : CompilerM Bool := do
-    let .const nm _ args := value | return false
-    let sig? ← getImpureSignature? nm
-    return args.size.any fun i _ =>
-      args[i]! matches .fvar _ && !(sig?.any fun sig => sig.params[i]?.any (·.borrow))
+  readsRef (value : LetValue .pure) : CompilerM Bool := do
+    let ofArgs (args : Array (Arg .pure)) := args.filterMap fun
+      | .fvar x => some x
+      | _ => none
+    let vars := match value with
+      | .const _ _ args => ofArgs args
+      | .fvar f args => (ofArgs args).push f
+      | .proj _ _ x => #[x]
+      | .lit _ | .erased => #[]
+    vars.anyM fun x => return !Uniqueness.isScalarType (← getType x)
 
   visitDecl (env : Environment) (value : CodeDecl .pure) : StateRefT (Std.HashSet FVarId) CompilerM Bool := do
     match value with

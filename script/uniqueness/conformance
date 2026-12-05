@@ -14,6 +14,8 @@ definitions whose verdict differs from the first checker's are listed in `<out d
 """
 import json, os, re, subprocess, sys
 
+annotate = '--annotate' in sys.argv
+sys.argv = [a for a in sys.argv if a != '--annotate']
 src, out = sys.argv[1], sys.argv[2]
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 lean = sys.argv[3] if len(sys.argv) > 3 else os.path.join(root, 'build', 'release', 'stage1', 'bin', 'lean')
@@ -50,6 +52,26 @@ COMMON_PATCH = [
      '@[noinline] def mk (n : Nat) : @* Array Nat := claim% "mk" (Array.replicate n 7)'),
 ]
 
+# The first checker inferred what unannotated functions need and return. With `--annotate` the
+# suite's unannotated helpers get the signatures this design asks the programmer to write.
+ANNOTATE = [
+    ('def ident (xs : Array Nat) : Array Nat :=', 'def ident (xs : @*? Array Nat) : @*? Array Nat :='),
+    ('def plainPush (xs : Array Nat) : Array Nat :=', 'def plainPush (xs : @*? Array Nat) : @*? Array Nat :='),
+    ('def mapPlain (xss : Array (Array Nat)) : Array (Array Nat) :=',
+     'def mapPlain (xss : @* Array (@* Array Nat)) : @* Array (@* Array Nat) :='),
+    ('def plainPair (n : Nat) : Array Nat × Array Nat :=', 'def plainPair (n : Nat) : @* Array Nat × @* Array Nat :='),
+    ('def wrapped (n : Nat) : Array Nat × Array Nat :=', 'def wrapped (n : Nat) : @* Array Nat × @* Array Nat :='),
+    ('def partition (xs : Array Nat) : Array Nat × Array Nat :=',
+     'def partition (xs : @& Array Nat) : @* Array Nat × @* Array Nat :='),
+    ('def splitLoop (xs : @& Array Nat) (i : Nat) (acc : Array Nat × Array Nat) :\n    Array Nat × Array Nat :=',
+     'def splitLoop (xs : @& Array Nat) (i : Nat) (acc : @* Array Nat × @* Array Nat) :\n    @* Array Nat × @* Array Nat :='),
+    ('def nested (n : Nat) : (Array Nat × Array Nat) × Array Nat :=',
+     'def nested (n : Nat) : (@* Array Nat × @* Array Nat) × @* Array Nat :='),
+    ('def deepStep (k : Nat) (b : Option Nat × (CounterL × Nat)) : Option Nat × (CounterL × Nat) :=',
+     'def deepStep (k : Nat) (b : Option Nat × (@* CounterL × Nat)) : Option Nat × (@* CounterL × Nat) :='),
+]
+annotated = set()
+
 rows = []
 drows = []
 for f in sorted(os.listdir(src)):
@@ -64,7 +86,13 @@ for f in sorted(os.listdir(src)):
         parts.append(f'-- from {dep}.lean\n{t}\n')
     prefix = ''.join(parts)
     _, text, expects = body(name, True)
-    lines = (prefix + f'-- from {name}.lean\n' + text).split('\n')
+    whole = prefix + f'-- from {name}.lean\n' + text
+    if annotate:
+        for a, b in ANNOTATE:
+            if a in whole:
+                annotated.add(a)
+                whole = whole.replace(a, b)
+    lines = whole.split('\n')
     # Commands: a line starting in column 0 that begins a declaration or an eval, to the next one.
     starts = [i for i, l in enumerate(lines)
               if re.match(r'(@\[|private |partial |unsafe |noncomputable |def |structure |inductive |instance |abbrev |theorem |#eval|mutual|namespace|end |--EXPECT)', l)]
@@ -85,7 +113,7 @@ for f in sorted(os.listdir(src)):
         pending = None
     path = f'{out}/{name}.lean'
     open(path, 'w').write('\n'.join(lines))
-    p = subprocess.run([lean, '--json', '-DElab.inServer=true', '-Dcompiler.postponeCompile=false', path],
+    p = subprocess.run([lean, '--json', '-DElab.inServer=true','-DmaxErrors=100000', '-Dcompiler.postponeCompile=false', path],
                        capture_output=True, text=True)
     msgs = []
     for l in (p.stdout + p.stderr).split('\n'):
@@ -150,6 +178,8 @@ def explained(r):
         if not any(re.search(pat, m) for m in r['new_msgs']):
             return False
     return True
+if annotate:
+    print(f'signatures rewritten: {len(annotated)} of {len(ANNOTATE)}')
 fires = [r for r in rows if r['new_fire']]
 named = [r for r in fires if explained(r)]
 upstream = [r for r in fires if not explained(r) and r['new_rej']]
