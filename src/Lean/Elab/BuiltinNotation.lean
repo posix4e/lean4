@@ -106,6 +106,19 @@ open Meta
   | `(@& $e) => return markBorrowed (← elabTerm e expectedType?)
   | _ => throwUnsupportedSyntax
 
+-- No quotations for these three: the compiler this file is built with does not know the syntax.
+@[builtin_term_elab unique] def elabUnique : TermElab := fun stx expectedType? =>
+  return markUnique (← elabTerm stx[1] expectedType?)
+
+@[builtin_term_elab uniqueIf] def elabUniqueIf : TermElab := fun stx expectedType? =>
+  return markUniqueIf (← elabTerm stx[1] expectedType?)
+
+@[builtin_term_elab claim] def elabClaim : TermElab := fun stx expectedType? => do
+  let some name := stx[1].isStrLit? | throwUnsupportedSyntax
+  let tag := Syntax.mkStrLit ("claim:" ++ name)
+  let x : Term := ⟨stx[2]⟩
+  elabTerm (← `(dbgTraceIfShared $tag $x)) expectedType?
+
 @[builtin_macro Lean.Parser.Term.show] def expandShow : Macro := fun stx =>
   match stx with
   | `(show $type by%$b $tac) => `(show $type from by%$b $tac)
