@@ -1,0 +1,652 @@
+/-
+Copyright (c) 2026 Alex Newman. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: Alex Newman
+-/
+module
+
+prelude
+public import Lean.Compiler.LCNF.CompilerM
+public import Lean.Compiler.LCNF.Uniqueness.State
+public import Lean.Compiler.LCNF.Uniqueness.Lend
+import Lean.Compiler.LCNF.PhaseExt
+import Init.While
+import Init.Data.String.Basic
+
+/-!
+# The uniqueness check
+
+Runs on typed code at the end of the mono phase, over one batch: a declaration and the helpers
+the compiler made for it. See `doc/dev/uniqueness.md` for the rules.
+
+A declaration the user wrote is checked against its declared type and is seen by its callers only
+through that type. A helper the compiler made (a specialised loop, a lifted lambda) has no
+declared type, so it is followed in the state of each caller.
+-/
+
+public section
+
+namespace Lean.Compiler.LCNF.Uniqueness
+
+/-! ## Code with the variables that are live after each binding -/
+
+inductive ACode where
+  | let (decl : LetDecl .pure) (live : FVarIdSet) (k : ACode)
+  | fn (decl : FunDecl .pure) (captured : FVarIdSet) (body : ACode) (k : ACode)
+  | jp (decl : FunDecl .pure) (live : FVarIdSet) (body : ACode) (k : ACode)
+  | jmp (fvarId : FVarId) (args : Array (Arg .pure))
+  | cases (typeName : Name) (discr : FVarId) (alts : Array (Option (Name × Array (Param .pure)) × ACode))
+  | ret (fvarId : FVarId)
+  | unreach
+  deriving Inhabited
+
+private def eraseVar (s : FVarIdSet) (x : FVarId) : FVarIdSet := Std.TreeSet.erase s x
+private def hasVar (s : FVarIdSet) (x : FVarId) : Bool := Std.TreeSet.contains s x
+
+private def argVars (args : Array (Arg .pure)) (s : FVarIdSet) : FVarIdSet :=
+  args.foldl (init := s) fun s a => match a with
+    | .fvar x => s.insert x
+    | _ => s
+
+private def valueVars (v : LetValue .pure) (s : FVarIdSet) : FVarIdSet :=
+  match v with
+  | .const _ _ args => argVars args s
+  | .fvar f args => argVars args (s.insert f)
+  | .proj _ _ x => s.insert x
+  | .lit _ | .erased => s
+
+/-- `jps` gives, for each join point in scope, the variables its body needs from outside. -/
+partial def annotate (jps : FVarIdMap FVarIdSet) (code : Code .pure) : ACode × FVarIdSet :=
+  match code with
+  | .let decl k =>
+    let (k, fv) := annotate jps k
+    (.let decl fv k, valueVars decl.value (eraseVar fv decl.fvarId))
+  | .fun decl k =>
+    let (body, bfv) := annotate jps decl.value
+    let captured := decl.params.foldl (init := bfv) fun s p => eraseVar s p.fvarId
+    let (k, fv) := annotate jps k
+    (.fn decl captured body k, captured.union (eraseVar fv decl.fvarId))
+  | .jp decl k =>
+    let (body, bfv) := annotate jps decl.value
+    let free := decl.params.foldl (init := bfv) fun s p => eraseVar s p.fvarId
+    let (k, fv) := annotate (jps.insert decl.fvarId free) k
+    (.jp decl bfv body k, fv)
+  | .jmp j args => (.jmp j args, argVars args ((jps.get? j).getD {}))
+  | .cases c =>
+    let (alts, fv) := c.alts.foldl (init := (#[], ({} : FVarIdSet).insert c.discr)) fun (alts, fv) alt =>
+      match alt with
+      | .alt ctorName params k =>
+        let (k, kfv) := annotate jps k
+        let kfv := params.foldl (init := kfv) fun s p => eraseVar s p.fvarId
+        (alts.push (some (ctorName, params), k), fv.union kfv)
+      | .default k =>
+        let (k, kfv) := annotate jps k
+        (alts.push (none, k), fv.union kfv)
+    (.cases c.typeName c.discr alts, fv)
+  | .return x => (.ret x, ({} : FVarIdSet).insert x)
+  | .unreach _ => (.unreach, {})
+
+/-! ## The monad -/
+
+inductive FrameKind where
+  /-- The declaration being checked; `result` is what its type promises, if the arities agree. -/
+  | top (result : Option TShape)
+  /-- A compiler-made helper, followed in its caller's state. -/
+  | helper (name : Name)
+  /-- A function value: called later, from a state the check does not see. -/
+  | lambda
+  deriving Inhabited
+
+structure Ctx where
+  root : Name
+  batch : Array (Decl .pure)
+  kind : FrameKind
+  /-- Variables of enclosing frames that are used after the call being followed. -/
+  outerLive : FVarIdSet := {}
+  stack : List Name := []
+  lamStack : List Name := []
+  /-- Inside a helper of another batch, whose constants are already hoisted. -/
+  foreign : Bool := false
+
+structure St where
+  cur : PState := {}
+  jumps : FVarIdMap (Array PState) := {}
+  jpParams : FVarIdMap (Array (Param .pure)) := {}
+  exits : Array (PState × FVarId) := #[]
+  /-- Recursive calls of helpers being followed, with the callee's parameters bound. -/
+  backs : Array (Name × PState) := #[]
+  errors : Array String := #[]
+  relied : FVarIdSet := {}
+  strs : FVarIdMap String := {}
+  closed : FVarIdSet := {}
+  acodes : NameMap ACode := {}
+
+abbrev M := ReaderT Ctx <| StateRefT St CompilerM
+
+private def modifyCur (f : PState → PState) : M Unit :=
+  modify fun s => { s with cur := f s.cur }
+
+private def modifyGetCur (f : PState → α × PState) : M α :=
+  modifyGet fun s => let (a, cur) := f s.cur; (a, { s with cur })
+
+private def shapeOf (x : FVarId) : M Shape :=
+  return (← get).cur.shape x
+
+private def argShape (a : Arg .pure) : M Shape :=
+  return (← get).cur.argShape a
+
+private def escapeArgs (args : Array (Arg .pure)) : M Unit :=
+  modifyCur fun s => args.foldl (init := s) fun s a => s.escape (s.argShape a)
+
+private def addError (msg : String) : M Unit :=
+  modify fun s => if s.errors.contains msg then s else { s with errors := s.errors.push msg }
+
+/-- Every shape that holds a reference once the current call has taken its arguments. -/
+private def holders (live : FVarIdSet) (args : Array (Arg .pure)) : M (Array Shape) := do
+  let s := (← get).cur
+  let mut hs := #[]
+  for x in live do
+    hs := hs.push (s.shape x)
+  for x in (← read).outerLive do
+    unless hasVar live x do hs := hs.push (s.shape x)
+  for a in args do
+    if let .fvar x := a then hs := hs.push (s.shape x)
+  return hs.filter (· matches .node ..)
+
+private def countIn (s : PState) (hs : Array Shape) (root : Nat) : Nat :=
+  hs.foldl (init := 0) fun n h => n + s.count root h
+
+/--
+Does `sh` meet what `ts` asks: at every marked position a token that has not escaped and that
+`hs` holds exactly once.
+-/
+private partial def meets (s : PState) (hs : Array Shape) (sh : Shape) (ts : TShape) : Bool :=
+  match ts with
+  | .node m kids =>
+    if m == .none then true else
+    match sh with
+    | .bot => true
+    | .shared => false
+    | .node t skids =>
+      let r := s.find t
+      let tok := s.toks[r]!
+      !tok.escaped && !(m == .hard && tok.cond) && countIn s hs r == 1 &&
+        kids.size.all fun i _ => meets s hs (skids[i]?.getD .shared) kids[i]!
+  | _ => true
+
+private partial def anyCond (s : PState) (sh : Shape) (ts : TShape) : Bool :=
+  match ts, sh with
+  | .node m kids, .node t skids =>
+    m != .none && (s.toks[s.find t]!.cond || kids.size.any fun i _ => anyCond s (skids[i]?.getD .shared) kids[i]!)
+  | _, _ => false
+
+private partial def sitesOf (s : PState) (sh : Shape) (ts : TShape) (acc : List FVarId) : List FVarId :=
+  match ts, sh with
+  | .node m kids, .node t skids =>
+    if m == .none then acc else
+    kids.size.fold (init := s.toks[s.find t]!.sites ++ acc) fun i _ acc =>
+      sitesOf s (skids[i]?.getD .shared) kids[i]! acc
+  | _, _ => acc
+
+/-- The check concluded something from these tokens being unique: their values must stay fresh. -/
+private def rely (sh : Shape) (ts : TShape) : M Unit :=
+  modify fun s => { s with relied := (sitesOf s.cur sh ts []).foldl (·.insert ·) s.relied }
+
+/--
+A value of declared type `ts` about which nothing else is known. `bound` gives the shapes of type
+variables; `condOk` says whether `@*?` positions are unique, `condFlag` whether only conditionally.
+-/
+private partial def instantiate (ts : TShape) (bound : Array (Nat × Shape)) (unbound : Shape)
+    (condOk condFlag : Bool) (sites : List FVarId) : M Shape := do
+  match ts with
+  | .plain => return .shared
+  | .tvar i => return (bound.findSome? fun (j, sh) => if i == j then some sh else none).getD unbound
+  | .node m kids =>
+    if m == .none || (m == .cond && !condOk) then return .shared
+    let t ← modifyGetCur (·.fresh sites (cond := m == .cond && condFlag))
+    return .node t (← kids.mapM (instantiate · bound unbound condOk condFlag sites))
+
+inductive Callee where
+  | ctor (info : ConstructorVal)
+  | known (c : Contract)
+  /-- Seen only through the "keeps nothing" bits: its arguments are lent or escape. -/
+  | plain
+  | helper (decl : Decl .pure) (foreign : Bool)
+
+private def classify (f : Name) : M Callee := do
+  let env ← getEnv
+  match env.find? f with
+  | some (.ctorInfo info) => return .ctor info
+  | some _ =>
+    match (← getContract? f) with
+    | some c => return .known c
+    | none => return .plain
+  | none =>
+    if let .str p "_redArg" := f then
+      if env.contains p then return .plain
+    if let some decl := (← read).batch.find? (·.name == f) then
+      return .helper decl false
+    if let some decl ← getMonoDecl? f then
+      return .helper decl true
+    return .plain
+
+/-- How a binder is named in messages and marker tags. -/
+def binderLabel (binder : Name) (index : Nat) : String :=
+  if binder.isAnonymous || binder.hasMacroScopes then s!"argument {index + 1}" else toString binder
+
+def paramTag (declName : Name) (label : String) : String := s!"uniq:{declName}/{label}"
+def resultTag (declName : Name) : String := s!"uniq:{declName}/result"
+
+/-- A marker tag, split into the declaration and the binder (or `result`) it speaks for. -/
+def parseTag? (s : String) : Option (Name × String) :=
+  if s.startsWith "uniq:" then
+    -- The declaration's name is everything before the last `/`.
+    let (decl?, label) := (s.drop 5).toString.foldl (init := (none, "")) fun (decl?, label) c =>
+      if c == '/' then
+        (some (match decl? with | some d => d ++ "/" ++ label | none => label), "")
+      else (decl?, label.push c)
+    decl?.map fun d => (d.toName, label)
+  else none
+
+private def kidAt (sh : Shape) (i : Nat) : Shape :=
+  match sh with
+  | .node _ kids => kids[i]?.getD .shared
+  | sh => sh
+
+private def fieldShape (layout? : Option IndLayout) (ctorName : Name) (holder : Shape) (j : Nat) : Shape :=
+  match layout?.bind fun l => (l.fields? ctorName).map (l, ·) with
+  | none => .shared
+  | some (l, fields) =>
+    match fields[j]? with
+    | some (.param i) => kidAt holder i
+    | some (.marked k) => kidAt holder (l.numParams + k)
+    | _ => .shared
+
+private def bind (x : FVarId) (sh : Shape) : M Unit := do
+  let foreign := (← read).foreign
+  modifyCur fun s =>
+    let s := if foreign then s else s.addSite x sh
+    { s with shapes := s.shapes.insert x sh }
+
+private def ctorRule (x : FVarId) (info : ConstructorVal) (args : Array (Arg .pure)) : M Shape := do
+  if info.numFields == 0 then return .bot
+  let some layout ← getLayout? info.induct | escapeArgs args; return .shared
+  let some fields := layout.fields? info.name | escapeArgs args; return .shared
+  if args.size != info.numParams + info.numFields then escapeArgs args; return .shared
+  let mut kids : Array Shape := (Array.range layout.numKids).map fun i =>
+    if layout.opaqueParams[i]?.getD false then .shared else .bot
+  for h : j in *...fields.size do
+    let sh ← argShape args[info.numParams + j]!
+    match fields[j] with
+    | .param i =>
+      let kid ← modifyGetCur (·.coexist kids[i]! sh)
+      kids := kids.set! i kid
+    | .marked k => kids := kids.set! (layout.numParams + k) sh
+    | .untracked => modifyCur (·.escape sh)
+  let t ← modifyGetCur (·.fresh [x])
+  return .node t kids
+
+/-- The parts of `sh` at the type variables of `ts`. -/
+private partial def bindTVars (ts : TShape) (sh : Shape) (acc : Array (Nat × Shape)) : Array (Nat × Shape) :=
+  match ts with
+  | .tvar i => acc.push (i, sh)
+  | .node _ kids => kids.size.fold (init := acc) fun j _ acc => bindTVars kids[j]! (kidAt sh j) acc
+  | .plain => acc
+
+/--
+Taking an element out: `v := xs[i]` followed by a store to `xs[i]`. Once the slot is overwritten
+`v` is the only reference to what was there, provided `xs` is unique and nothing else got hold of
+an element in between.
+-/
+private def takeElement (xs i : FVarId) (args : Array (Arg .pure)) (live : FVarIdSet) : M Unit := do
+  let s := (← get).cur
+  let cands := s.reads.foldl (init := #[]) fun acc v (xs', i') =>
+    if xs' == xs && i' == i && (hasVar live v || args.contains (.fvar v)) then acc.push v else acc
+  let #[v] := cands | return
+  let .node tx kx := s.shape xs | return
+  let some (Shape.node te _) := kx[0]? | return
+  let .node tv _ := s.shape v | return
+  let hs ← holders live args
+  let rx := s.find tx
+  let re := s.find te
+  if s.toks[rx]!.escaped || countIn s hs rx != 1 then return
+  if s.find tv != re || s.toks[re]!.escaped then return
+  let expected := 1 + (if hasVar live v then 1 else 0) + (args.filter (· == .fvar v)).size
+  if countIn s hs re != expected then return
+  let sh ← modifyGetCur (·.refresh (s.shape v))
+  modifyCur fun s => { s with shapes := s.shapes.insert v sh }
+
+private def callKnown (x : FVarId) (f : Name) (c : Contract) (args : Array (Arg .pure))
+    (live : FVarIdSet) : M Shape := do
+  let root := (← read).root
+  if args.size != c.params.size then
+    if c.hasHardParam then
+      addError s!"`{f}` has a `@*` parameter and is used as a function value in `{root}`; call it with all its arguments"
+    escapeArgs args
+    return .shared
+  let hs ← holders live args
+  let mut condOk := true
+  let mut condFlag := false
+  let mut sites := [x]
+  for h : i in *...args.size do
+    let ts := c.params[i]!
+    if ts.mark == .none then continue
+    let s := (← get).cur
+    let sh := s.argShape args[i]
+    if meets s hs sh ts then
+      rely sh ts
+      if ts.mark == .cond then
+        condFlag := condFlag || anyCond s sh ts
+        if let .node t _ := sh then sites := s.toks[s.find t]!.sites ++ sites
+    else if ts.mark == .cond then
+      condOk := false
+    else
+      addError s!"`{f}` needs `{binderLabel c.binderNames[i]! i}` unique (`@*`), but in `{root}` the value passed may have another reference"
+  let mut bound : Array (Nat × Shape) := #[]
+  for h : i in *...args.size do
+    let ts := c.params[i]!
+    let sh ← argShape args[i]
+    if c.trusted then
+      for (k, part) in bindTVars ts sh #[] do
+        if !condOk then
+          modifyCur (·.escape part)
+        match bound.findIdx? (·.1 == k) with
+        | some idx =>
+          let merged ← modifyGetCur (·.coexist bound[idx]!.2 part)
+          bound := bound.set! idx (k, merged)
+        | none => bound := bound.push (k, part)
+    match ts with
+    | .node .none _ | .plain =>
+      unless (← lendsAt {} f i) do modifyCur (·.escape sh)
+    | .tvar _ =>
+      unless c.trusted || (← lendsAt {} f i) do modifyCur (·.escape sh)
+    | .node .cond _ =>
+      unless condOk do modifyCur (·.escape sh)
+    | .node .hard _ => pure ()
+  let unbound := if c.trusted then .bot else .shared
+  instantiate c.result bound unbound condOk condFlag sites
+
+private def callPlain (f : Name) (args : Array (Arg .pure)) : M Shape := do
+  for h : i in *...args.size do
+    unless (← lendsAt {} f i) do
+      modifyCur fun s => s.escape (s.argShape args[i])
+  return .shared
+
+/-- `dbgTraceIfShared tag y`: a contract marker that inlining carried here, a claim, or neither. -/
+private def markerRule (x : FVarId) (args : Array (Arg .pure)) (live : FVarIdSet) : M Shape := do
+  let #[_, .fvar tagVar, .fvar y] := args | escapeArgs args; return .shared
+  let sh ← shapeOf y
+  let some tag := (← get).strs.get? tagVar | return sh
+  if tag.startsWith "claim:" then
+    let t ← modifyGetCur (·.fresh [x])
+    return .node t (match sh with | .node _ kids => kids | _ => #[])
+  let some (declName, label) := parseTag? tag | return sh
+  let some c ← getContract? declName | return sh
+  let ts? := if label == "result" then some c.result else
+    c.params.size.fold (init := none) fun i _ acc =>
+      if binderLabel c.binderNames[i]! i == label then some c.params[i]! else acc
+  let some ts := ts? | return sh
+  let hs ← holders live #[.fvar y]
+  let s := (← get).cur
+  if meets s hs sh ts then
+    rely sh ts
+  else
+    let root := (← read).root
+    if label == "result" then
+      addError s!"the result of `{declName}` is declared unique (`@*`), but in `{root}` it may have another reference"
+    else
+      addError s!"`{declName}` needs `{label}` unique (`@*`), but in `{root}` the value passed may have another reference"
+  return sh
+
+private def isClosedValue (v : LetValue .pure) : M Bool := do
+  let closed := (← get).closed
+  match v with
+  | .lit _ | .erased => return true
+  | .const _ _ args => return args.all fun
+    | .fvar x => hasVar closed x
+    | _ => true
+  | _ => return false
+
+private def helperACode (decl : Decl .pure) : M (Option ACode) := do
+  if let some a := (← get).acodes.find? decl.name then return some a
+  let .code code := decl.value | return none
+  let (a, _) := annotate {} code
+  modify fun s => { s with acodes := s.acodes.insert decl.name a }
+  return some a
+
+mutual
+
+/-- The shape of a `let`'s value, or `none` if control does not come back here. -/
+partial def evalLet (decl : LetDecl .pure) (live : FVarIdSet) (tail : Bool) : M (Option Shape) := do
+  let x := decl.fvarId
+  match decl.value with
+  | .lit (.str s) =>
+    modify fun st => { st with strs := st.strs.insert x s }
+    return some .shared
+  | .lit _ | .erased => return some .bot
+  | .proj typeName idx struct =>
+    let layout? ← getLayout? typeName
+    let ctorName := (layout?.bind (·.ctors[0]?)).map (·.1) |>.getD .anonymous
+    return some (fieldShape layout? ctorName (← shapeOf struct) idx)
+  | .fvar f args =>
+    if args.isEmpty then return some (← shapeOf f)
+    escapeArgs args
+    return some .shared
+  | .const f _ args =>
+    if f == ``dbgTraceIfShared then
+      return some (← markerRule x args live)
+    match (← classify f) with
+    | .ctor info => return some (← ctorRule x info args)
+    | .plain => return some (← callPlain f args)
+    | .known c =>
+      if isElementStore f then
+        if let (some (Arg.fvar xs), some (Arg.fvar i)) := (args[1]?, args[2]?) then
+          takeElement xs i args live
+      let sh ← callKnown x f c args live
+      if isElementRead f then
+        if let (some (Arg.fvar xs), some (Arg.fvar i)) := (args[1]?, args[2]?) then
+          modifyCur fun s => { s with reads := s.reads.insert x (xs, i) }
+      return some sh
+    | .helper hdecl foreign => callHelper x hdecl foreign args live tail
+
+/-- A function value: its body runs later, when nothing is known about what it is given. -/
+partial def lambdaFrame (name? : Option Name) (params : Array (Param .pure)) (body : ACode) : M Unit := do
+  if let some name := name? then
+    if (← read).lamStack.contains name then return
+  let saved ← get
+  modifyCur fun s => params.foldl (init := s) fun s p => { s with shapes := s.shapes.insert p.fvarId .shared }
+  withReader (fun c => { c with
+      kind := .lambda, outerLive := {}
+      lamStack := match name? with | some n => n :: c.lamStack | none => c.lamStack }) do
+    run body
+  modify fun s => { saved with errors := s.errors, relied := s.relied, strs := s.strs, acodes := s.acodes, jpParams := s.jpParams }
+
+partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args : Array (Arg .pure))
+    (live : FVarIdSet) (tail : Bool) : M (Option Shape) := do
+  let some body ← helperACode decl | return some (← callPlain decl.name args)
+  let h := decl.name
+  let ctx ← read
+  if args.size != decl.params.size then
+    escapeArgs args
+    withReader (fun c => { c with foreign := c.foreign || foreign }) do
+      lambdaFrame (some h) decl.params body
+    return some .shared
+  let bindParams (s : PState) : PState :=
+    let shs := args.map s.argShape
+    decl.params.size.fold (init := s) fun i _ s => { s with shapes := s.shapes.insert decl.params[i]!.fvarId shs[i]! }
+  if ctx.stack.contains h then
+    let innermost := match ctx.kind with
+      | .helper n => n == h
+      | _ => false
+    if tail && innermost then
+      modify fun s => { s with backs := s.backs.push (h, bindParams s.cur) }
+      return none
+    escapeArgs args
+    modify fun s => { s with backs := s.backs.push (h, bindParams s.cur) }
+    return some .shared
+  let outer := ctx.outerLive.union live
+  let vars := decl.params.map (·.fvarId) ++ outer.toArray
+  let saved ← get
+  let mut entry := bindParams saved.cur
+  repeat
+    modify fun s => { s with cur := entry, errors := saved.errors, relied := saved.relied, exits := #[], backs := saved.backs }
+    withReader (fun c => { c with
+        kind := .helper h, outerLive := outer, stack := h :: c.stack, foreign := c.foreign || foreign }) do
+      run body
+    let backs := (← get).backs.filterMap fun (n, s) => if n == h then some s else none
+    if backs.isEmpty then break
+    let entry' := mergeStates (#[entry] ++ backs) vars
+    if canonical entry' vars == canonical entry vars then break
+    entry := entry'
+  let exits := (← get).exits
+  modify fun s => { s with exits := saved.exits, backs := s.backs.filter (·.1 != h), jumps := saved.jumps }
+  if exits.isEmpty then return none
+  let states := exits.map fun (s, r) => { s with shapes := s.shapes.insert x (s.shape r) }
+  let merged := mergeStates states (outer.toArray.push x)
+  modify fun s => { s with cur := merged }
+  return some (merged.shape x)
+
+partial def run (code : ACode) : M Unit := do
+  match code with
+  | .let decl live k =>
+    let tail := match k with
+      | .ret y => y == decl.fvarId
+      | _ => false
+    let some sh ← evalLet decl live tail | return
+    let sh ← if (← read).foreign && (← isClosedValue decl.value) then
+        modify fun s => { s with closed := s.closed.insert decl.fvarId, cur := s.cur.escape sh }
+        pure (match sh with | .node .. => Shape.shared | sh => sh)
+      else pure sh
+    bind decl.fvarId sh
+    run k
+  | .fn decl captured body k =>
+    modifyCur fun s => captured.foldl (init := s) fun s x => s.escape (s.shape x)
+    lambdaFrame none decl.params body
+    bind decl.fvarId .shared
+    run k
+  | .jp decl live body k =>
+    modify fun s => { s with jpParams := s.jpParams.insert decl.fvarId decl.params }
+    run k
+    let states := ((← get).jumps.get? decl.fvarId).getD #[]
+    modify fun s => { s with jumps := s.jumps.erase decl.fvarId }
+    if states.isEmpty then return
+    let vars := decl.params.map (·.fvarId) ++ live.toArray ++ (← read).outerLive.toArray
+    modify fun s => { s with cur := mergeStates states vars }
+    run body
+  | .jmp j args =>
+    let some params := (← get).jpParams.get? j | return
+    modify fun s =>
+      let shs := args.map s.cur.argShape
+      let st := params.size.fold (init := s.cur) fun i _ st =>
+        { st with shapes := st.shapes.insert params[i]!.fvarId (shs[i]?.getD .shared) }
+      { s with jumps := s.jumps.insert j (((s.jumps.get? j).getD #[]).push st) }
+  | .cases typeName discr alts =>
+    let entry := (← get).cur
+    let layout? ← getLayout? typeName
+    let holder := entry.shape discr
+    for (alt?, k) in alts do
+      modify fun s => { s with cur := entry }
+      if let some (ctorName, params) := alt? then
+        for h : j in *...params.size do
+          modifyCur fun s => { s with shapes := s.shapes.insert params[j].fvarId (fieldShape layout? ctorName holder j) }
+      run k
+  | .ret x =>
+    match (← read).kind with
+    | .top (some ts) =>
+      let s := (← get).cur
+      let sh := s.shape x
+      if meets s #[sh] sh ts then
+        rely sh ts
+      else if ts.mark != .none then
+        let root := (← read).root
+        addError s!"the result of `{root}` is declared unique (`@*`), but in `{root}` it may have another reference"
+    | .top none | .lambda => return
+    | .helper _ => modify fun s => { s with exits := s.exits.push (s.cur, x) }
+  | .unreach => return
+
+end
+
+/-! ## Checking a batch -/
+
+/-- Variables whose `let` must not be hoisted into a shared constant. -/
+builtin_initialize reliedExt : EnvExtension FVarIdSet ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
+
+def isRelied (fvarId : FVarId) : CoreM Bool :=
+  return hasVar (reliedExt.getState (← getEnv)) fvarId
+
+private def isRoot (decl : Decl .pure) : CoreM Bool := do
+  let env ← getEnv
+  if env.contains decl.name then return true
+  if let .str p "_redArg" := decl.name then return env.contains p
+  return false
+
+private def checkDecl (decl : Decl .pure) : M Unit := do
+  let .code code := decl.value | return
+  let contract? ← if (← getEnv).contains decl.name then getContract? decl.name else pure none
+  let aligned := contract?.any (·.params.size == decl.params.size)
+  for h : i in *...decl.params.size do
+    let ts := if aligned then contract?.bind (·.params[i]?) |>.getD .plain else .plain
+    let sh ← instantiate ts #[] .shared (condOk := true) (condFlag := true) []
+    modifyCur fun s => { s with shapes := s.shapes.insert decl.params[i].fvarId sh }
+  let result := if aligned then contract?.map (·.result) else none
+  let (body, _) := annotate {} code
+  withReader (fun c => { c with root := decl.name, kind := .top result }) do
+    run body
+
+/-- Does this code, or a helper it calls, contain anything the check has to look at? -/
+private partial def demands (batch : Array (Decl .pure)) (code : Code .pure) (seen : IO.Ref NameSet) :
+    CompilerM Bool := do
+  match code with
+  | .let decl k =>
+    if let .const f _ _ := decl.value then
+      if f == ``dbgTraceIfShared then return true
+      let env ← getEnv
+      match env.find? f with
+      | some info => if mentionsMark info.type then return true
+      | none =>
+        unless (← seen.get).contains f || batch.any (·.name == f) do
+          seen.modify (·.insert f)
+          if let some hdecl ← getMonoDecl? f then
+            if let .code hcode := hdecl.value then
+              if (← demands batch hcode seen) then return true
+    demands batch k seen
+  | .fun decl k | .jp decl k => demands batch decl.value seen <||> demands batch k seen
+  | .cases c => c.alts.anyM fun alt => demands batch alt.getCode seen
+  | .jmp .. | .return _ | .unreach _ => return false
+
+/--
+Check every user-written declaration of the batch, report what fails, and record which bindings
+the verdict depends on. `sccs` is the batch as the rest of the pipeline will see it.
+-/
+def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
+  for scc in sccs do
+    computeLends scc
+  let batch := sccs.flatten
+  modifyEnv (reliedExt.setState · {})
+  let env ← getEnv
+  let seen ← IO.mkRef {}
+  let interesting ← batch.anyM fun decl => do
+    if let some info := env.find? decl.name then
+      if mentionsMark info.type then return true
+    match decl.value with
+    | .code code => demands batch code seen
+    | .extern .. => return false
+  unless interesting do return
+  let mut errors := #[]
+  let mut relied : FVarIdSet := {}
+  for decl in batch do
+    unless (← isRoot decl) do continue
+    let ctx : Ctx := { root := decl.name, batch, kind := .top none }
+    let ((), s) ← (checkDecl decl).run ctx |>.run {}
+    for e in s.errors do
+      unless errors.contains e do errors := errors.push e
+    relied := relied.union s.relied
+  for e in errors do
+    logError e
+  modifyEnv (reliedExt.setState · relied)
+
+builtin_initialize
+  registerTraceClass `Compiler.unique (inherited := true)
+
+end Lean.Compiler.LCNF.Uniqueness

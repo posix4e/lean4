@@ -1,0 +1,329 @@
+/-
+Copyright (c) 2026 Alex Newman. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: Alex Newman
+-/
+module
+
+prelude
+public import Lean.Compiler.LCNF.CompilerM
+import Lean.Compiler.BorrowedAnnotation
+import Lean.Compiler.ExternAttr
+import Lean.Compiler.LCNF.MonoTypes
+import Lean.Meta.Basic
+import Lean.Meta.WHNF
+import Lean.Meta.InferType
+
+/-!
+# Uniqueness contracts read from declared types
+
+`@* T` and `@*? T` are metadata on types in the environment. This file turns a declared type into
+a `TShape`: which positions of a value the type speaks about, and what it says of each. See
+`doc/dev/uniqueness.md`.
+-/
+
+public section
+
+namespace Lean.Compiler.LCNF.Uniqueness
+
+/-- What a type says about one position: nothing, "unique if the arguments are" or "unique". -/
+inductive Mark where
+  | none | cond | hard
+  deriving Inhabited, BEq, Repr
+
+def Mark.max : Mark → Mark → Mark
+  | .hard, _ | _, .hard => .hard
+  | .cond, _ | _, .cond => .cond
+  | .none, .none => .none
+
+/--
+A declared type, position by position. A `node` has one child per parameter of its inductive
+type, then one per field of that type declared `@*`.
+-/
+inductive TShape where
+  /-- Not tracked: a scalar, a function, a type the checker does not follow. -/
+  | plain
+  /-- A type parameter of the declaration the type belongs to, by binder index. -/
+  | tvar (idx : Nat)
+  | node (mark : Mark) (kids : Array TShape)
+  deriving Inhabited, BEq, Repr
+
+def TShape.mark : TShape → Mark
+  | .node m _ => m
+  | _ => .none
+
+partial def TShape.hasMark : TShape → Bool
+  | .node m kids => m != .none || kids.any (·.hasMark)
+  | _ => false
+
+partial def TShape.hasHard : TShape → Bool
+  | .node m kids => m == .hard || kids.any (·.hasHard)
+  | _ => false
+
+partial def TShape.hasTVar : TShape → Bool
+  | .tvar _ => true
+  | .node _ kids => kids.any (·.hasTVar)
+  | .plain => false
+
+/-- Where a constructor field's value lives in the tree of the value that holds it. -/
+inductive FieldPos where
+  /-- The field's type is the `i`-th parameter of the inductive type. -/
+  | param (i : Nat)
+  /-- The field is declared `@*`; `k` counts such fields over all constructors. -/
+  | marked (k : Nat)
+  | untracked
+  deriving Inhabited, BEq, Repr
+
+structure IndLayout where
+  numParams : Nat
+  /-- `(constructor, field index)` of every field declared `@*`, in order. -/
+  marked : Array (Name × Nat)
+  ctors : Array (Name × Array FieldPos)
+  /--
+  Parameters whose values can also sit in a field the check does not follow (the tail of a list).
+  Nothing can be said about the values at such a parameter's position.
+  -/
+  opaqueParams : Array Bool
+  deriving Inhabited
+
+def IndLayout.numKids (l : IndLayout) : Nat := l.numParams + l.marked.size
+
+def IndLayout.fields? (l : IndLayout) (ctorName : Name) : Option (Array FieldPos) :=
+  l.ctors.findSome? fun (n, fs) => if n == ctorName then some fs else none
+
+/-- A declaration's contract: one `TShape` per binder of its type, and one for the result. -/
+structure Contract where
+  params : Array TShape
+  binderNames : Array Name
+  /-- Binders declared `@&`. -/
+  borrowed : Array Bool
+  result : TShape
+  /--
+  Whether type parameters may stand for unique values. True only for the built-in table: nothing
+  checks that an arbitrary polymorphic function uses a value of type `α` once.
+  -/
+  trusted : Bool := false
+  deriving Inhabited
+
+def Contract.hasMark (c : Contract) : Bool :=
+  c.result.hasMark || c.params.any (·.hasMark)
+
+def Contract.hasHardParam (c : Contract) : Bool :=
+  c.params.any (·.hasHard)
+
+/-- Strip `@*`, `@*?` and `@&` from the head of a type. -/
+partial def peelMarks (type : Expr) (m : Mark := .none) : Expr × Mark :=
+  match annotation? `unique type with
+  | some t => peelMarks t .hard
+  | none =>
+    match annotation? `uniqueIf type with
+    | some t => peelMarks t (m.max .cond)
+    | none =>
+      match annotation? `borrowed type with
+      | some t => peelMarks t m
+      | none => (type, m)
+
+def mentionsMark (type : Expr) : Bool :=
+  (type.find? fun e => (annotation? `unique e).isSome || (annotation? `uniqueIf e).isSome).isSome
+
+structure Cache where
+  layouts : PHashMap Name (Option IndLayout) := {}
+  contracts : PHashMap Name (Option Contract) := {}
+  deriving Inhabited
+
+builtin_initialize cacheExt : EnvExtension Cache ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
+
+open Meta
+
+/-- Peel marks, unfold definitions, and repeat until the head is stable. -/
+private partial def headOf (type : Expr) (m : Mark) : MetaM (Expr × Mark) := do
+  let (t, m) := peelMarks type m
+  let t' ← withTransparency .all <| whnf t
+  if t' == t then return (t, m) else headOf t' m
+
+private def computeLayout (indName : Name) : MetaM (Option IndLayout) := do
+  let some (.inductInfo ind) := (← getEnv).find? indName | return none
+  let mut marked := #[]
+  let mut ctors := #[]
+  let mut opaqueParams := Array.replicate ind.numParams false
+  for ctorName in ind.ctors do
+    let some (.ctorInfo ctor) := (← getEnv).find? ctorName | return none
+    let (fields, marked', hidden') ← forallTelescope ctor.type fun xs _ => do
+      let mut fields := #[]
+      let mut marked := marked
+      let mut hidden := opaqueParams
+      let params := xs.extract 0 ind.numParams
+      for h : j in ind.numParams...xs.size do
+        let fieldType := (← xs[j].fvarId!.getDecl).type
+        let (t, m) := peelMarks fieldType
+        if m == .none && !mentionsMark t then
+          match params.findIdx? (· == t) with
+          | some i => fields := fields.push (.param i)
+          | none =>
+            fields := fields.push .untracked
+            for h : i in *...params.size do
+              if t.containsFVar params[i].fvarId! then
+                hidden := hidden.set! i true
+        else
+          fields := fields.push (.marked marked.size)
+          marked := marked.push (ctorName, j - ind.numParams)
+      return (fields, marked, hidden)
+    marked := marked'
+    opaqueParams := hidden'
+    ctors := ctors.push (ctorName, fields)
+  return some { numParams := ind.numParams, marked, ctors, opaqueParams }
+
+def getLayout? (indName : Name) : CoreM (Option IndLayout) := do
+  if let some l := (cacheExt.getState (← getEnv)).layouts.find? indName then
+    return l
+  let l ← try (computeLayout indName).run' catch _ => pure none
+  modifyEnv (cacheExt.modifyState · fun c => { c with layouts := c.layouts.insert indName l })
+  return l
+
+/--
+Read a declared type. `tvars` are the type parameters in scope. `inherit` is the mark a holder
+passes down to a field declared `@*`. `stack` stops at a type that contains itself.
+-/
+partial def readType (tvars : Array (FVarId × Nat)) (type : Expr) (inherit : Mark := .none)
+    (stack : List Name := []) : MetaM TShape := do
+  let (t, m) ← headOf type inherit
+  match t.getAppFn with
+  | .fvar fvarId =>
+    if m != .none then
+      return .node m #[]
+    match tvars.find? (·.1 == fvarId) with
+    | some (_, idx) => return if t.isApp then .plain else .tvar idx
+    | none => return .plain
+  | .const indName _ =>
+    let some (.inductInfo ind) := (← getEnv).find? indName | return .plain
+    let args := t.getAppArgs
+    if args.size < ind.numParams then return .plain
+    if let some info ← hasTrivialStructure? indName then
+      let some (.ctorInfo ctor) := (← getEnv).find? info.ctorName | return .plain
+      let ctorType ← instantiateForall ctor.type (args.extract 0 info.numParams)
+      return ← forallTelescope ctorType fun xs _ => do
+        let some x := xs[info.fieldIdx]? | return .plain
+        let fieldType := (← x.fvarId!.getDecl).type
+        if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return .plain
+        readType tvars fieldType m stack
+    let some layout ← getLayout? indName | return .plain
+    let mut kids := #[]
+    let mut m := m
+    for i in *...ind.numParams do
+      let arg := args[i]!
+      let kid ← if (← isTypeFormer arg) && !(← isProp arg) then readType tvars arg .none stack else pure .plain
+      -- A mark on a part implies the mark on what holds it.
+      m := m.max kid.mark
+      kids := kids.push kid
+    for (ctorName, fieldIdx) in layout.marked do
+      if m == .none || stack.contains indName then
+        kids := kids.push .plain
+      else
+        let some (.ctorInfo ctor) := (← getEnv).find? ctorName | return .plain
+        let ctorType ← instantiateForall ctor.type (args.extract 0 ind.numParams)
+        let kid ← forallTelescope ctorType fun xs _ => do
+          let some x := xs[fieldIdx]? | return .plain
+          let fieldType := (← x.fvarId!.getDecl).type
+          if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return .plain
+          readType tvars fieldType m (indName :: stack)
+        kids := kids.push kid
+    return .node m kids
+  | _ => return .plain
+
+private def computeContract (declName : Name) : MetaM (Option Contract) := do
+  let some info := (← getEnv).find? declName | return none
+  forallTelescope info.type fun xs body => do
+    let mut tvars := #[]
+    for h : i in *...xs.size do
+      if (← isTypeFormer xs[i]) then
+        tvars := tvars.push (xs[i].fvarId!, i)
+    let mut params := #[]
+    let mut binderNames := #[]
+    let mut borrowed := #[]
+    for x in xs do
+      let decl ← x.fvarId!.getDecl
+      binderNames := binderNames.push decl.userName
+      borrowed := borrowed.push (annotation? `borrowed decl.type).isSome
+      params := params.push (← readType tvars decl.type)
+    let result ← readType tvars body
+    return some { params, binderNames, borrowed, result }
+
+/-!
+## The built-in table
+
+Contracts of array primitives, written as their signatures would read with `@*?` in `Init`. They
+are trusted the way an `extern` is: each entry also asserts that the primitive puts every value
+of the element type in at most one place.
+-/
+
+private def arr (m : Mark) : TShape := .node m #[.tvar 0]
+private def bytes (m : Mark) : TShape := .node m #[]
+
+private def prim (params : Array TShape) (result : TShape) (borrowed : Array Nat := #[]) : Contract :=
+  { params, result, trusted := true
+    binderNames := params.map fun _ => .anonymous
+    borrowed := params.mapIdx fun i _ => borrowed.contains i }
+
+def primTable : List (Name × Contract) := [
+  (``Array.mkEmpty, prim #[.plain, .plain] (arr .hard)),
+  (``Array.emptyWithCapacity, prim #[.plain, .plain] (arr .hard)),
+  (``Array.push, prim #[.plain, arr .cond, .tvar 0] (arr .cond)),
+  (``Array.pop, prim #[.plain, arr .cond] (arr .cond)),
+  (``Array.set, prim #[.plain, arr .cond, .plain, .tvar 0, .plain] (arr .cond)),
+  (``Array.set!, prim #[.plain, arr .cond, .plain, .tvar 0] (arr .cond)),
+  (``Array.setIfInBounds, prim #[.plain, arr .cond, .plain, .tvar 0] (arr .cond)),
+  (``Array.uset, prim #[.plain, arr .cond, .plain, .tvar 0, .plain] (arr .cond)),
+  (``Array.swap, prim #[.plain, arr .cond, .plain, .plain, .plain, .plain] (arr .cond)),
+  (``Array.swapIfInBounds, prim #[.plain, arr .cond, .plain, .plain] (arr .cond)),
+  (``Array.getInternal, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
+  (``Array.uget, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
+  (``Array.size, prim #[.plain, arr .none] .plain (borrowed := #[1])),
+  (``Array.usize, prim #[.plain, arr .none] .plain (borrowed := #[1])),
+  (``ByteArray.emptyWithCapacity, prim #[.plain] (bytes .hard)),
+  (``ByteArray.push, prim #[bytes .cond, .plain] (bytes .cond)),
+  (``ByteArray.set, prim #[bytes .cond, .plain, .plain, .plain] (bytes .cond)),
+  (``ByteArray.set!, prim #[bytes .cond, .plain, .plain] (bytes .cond)),
+  (``ByteArray.uset, prim #[bytes .cond, .plain, .plain, .plain] (bytes .cond)),
+  (``ByteArray.copySlice,
+    prim #[bytes .none, .plain, bytes .cond, .plain, .plain, .plain] (bytes .cond) (borrowed := #[0])),
+  (``String.push, prim #[bytes .cond, .plain] (bytes .cond)),
+  (``String.append, prim #[bytes .cond, bytes .none] (bytes .cond) (borrowed := #[1]))
+]
+
+def primContract? (declName : Name) : Option Contract :=
+  primTable.lookup declName
+
+/-- Reads through which a part of the array comes back: the result is another holder of it. -/
+def isElementRead (declName : Name) : Bool :=
+  declName == ``Array.getInternal || declName == ``Array.uget
+
+/-- Stores that replace one element: with `isElementRead`, the two halves of taking one out. -/
+def isElementStore (declName : Name) : Bool :=
+  declName == ``Array.set || declName == ``Array.uset
+
+def getContract? (declName : Name) : CoreM (Option Contract) := do
+  if let some c := primContract? declName then
+    return some c
+  if let some c := (cacheExt.getState (← getEnv)).contracts.find? declName then
+    return c
+  let c ← try (computeContract declName).run' catch _ => pure none
+  modifyEnv (cacheExt.modifyState · fun s => { s with contracts := s.contracts.insert declName c })
+  return c
+
+/-- Allocators of the built-in table: each call returns a new value. -/
+def isPrimAllocator (declName : Name) : Bool :=
+  declName == ``Array.mkEmpty || declName == ``Array.emptyWithCapacity ||
+  declName == ``ByteArray.emptyWithCapacity
+
+/--
+Whether each call of `declName` returns a value of its own, so that two identical calls must stay
+two calls.
+-/
+def hasUniqueResult (env : Environment) (declName : Name) : Bool :=
+  isPrimAllocator declName ||
+  match env.find? declName with
+  | some info => (info.type.getForallBody.find? fun e => (annotation? `unique e).isSome).isSome
+  | none => false
+
+end Lean.Compiler.LCNF.Uniqueness

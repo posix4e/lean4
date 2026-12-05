@@ -12,6 +12,7 @@ public import Lean.Compiler.LCNF.Internalize
 public import Lean.Compiler.LCNF.ToExpr
 import Lean.Compiler.LCNF.ElimDead
 import Lean.Compiler.LCNF.DependsOn
+import Lean.Compiler.LCNF.Uniqueness.Check
 meta import Init.Data.FloatArray.Basic
 
 public section
@@ -168,6 +169,9 @@ mutual
 partial def visitCode (code : Code .pure) : M (Code .pure) := do
   match code with
   | .let decl k =>
+    -- The uniqueness check accepted the function because this value is fresh on every run.
+    if (← Uniqueness.isRelied decl.fvarId) then
+      return code.updateLet! decl (← visitCode k)
     let visitLetDefault := do
       if let some (decl, k) ← searchArrayLiteral decl k then
         let name ← performExtraction decl

@@ -200,8 +200,15 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
   let decls ← runPassManagerPart .pure .pure "compilation (LCNF mono)" manager.monoPasses decls isCheckEnabled
   let sccs ← withTraceNode `Compiler.splitSCC (fun _ => return m!"Splitting up SCC") do
     splitScc decls
+  -- The uniqueness check looks at a declaration together with the helpers made for it, before
+  -- constants are hoisted out of any of them. So the per-group passes stop there for every group,
+  -- the check runs, and only then does each group go on.
+  let split := manager.monoPassesNoLambda.findIdx? (·.name == `extractClosed) |>.getD 0
+  let sccs ← sccs.mapM fun decls =>
+    runPassManagerPart .pure .pure "compilation (LCNF mono)" (manager.monoPassesNoLambda.extract 0 split) decls isCheckEnabled
+  let sccs ← withPhase .mono <| Uniqueness.checkAndStrip sccs
   for decls in sccs do
-    let decls ← runPassManagerPart .pure .impure "compilation (LCNF mono)" manager.monoPassesNoLambda decls isCheckEnabled
+    let decls ← runPassManagerPart .pure .impure "compilation (LCNF mono)" (manager.monoPassesNoLambda.extract split) decls isCheckEnabled
     withPhase .impure do
       let decls ← runPassManagerPart .impure .impure "compilation (LCNF impure)" manager.impurePasses decls isCheckEnabled
 

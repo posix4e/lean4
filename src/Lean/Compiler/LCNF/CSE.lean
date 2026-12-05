@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.ToExpr
 public import Lean.Compiler.LCNF.PassManager
 public import Lean.Compiler.NeverExtractAttr
+import Lean.Compiler.LCNF.Uniqueness.Contract
 
 public section
 
@@ -50,8 +51,10 @@ def replaceFun (decl : FunDecl .pure) (fvarId : FVarId) : M Unit := do
 
 def hasNeverExtract (v : LetValue .pure) : CompilerM Bool :=
   match v with
-  | .const declName .. =>
-    return hasNeverExtractAttribute (← getEnv) declName
+  | .const declName .. => do
+    let env ← getEnv
+    -- Two calls with a unique result are two values, even when the calls are identical.
+    return hasNeverExtractAttribute env declName || Uniqueness.hasUniqueResult env declName
   | .lit _ | .erased | .proj .. | .fvar .. =>
     return false
 
