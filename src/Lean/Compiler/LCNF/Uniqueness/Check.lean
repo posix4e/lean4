@@ -116,6 +116,10 @@ structure St where
   exits : Array (PState × FVarId) := #[]
   /-- Recursive calls of helpers being followed, with the callee's parameters bound. -/
   backs : Array (Name × PState) := #[]
+  /-- What each helper being followed has been seen to return so far. -/
+  results : NameMap RShape := {}
+  /-- Helpers whose entry in `results` a call has used. -/
+  asked : NameSet := {}
   errors : Array String := #[]
   relied : FVarIdSet := {}
   strs : FVarIdMap String := {}
@@ -175,6 +179,12 @@ private partial def meets (s : PState) (hs : Array Shape) (sh : Shape) (ts : TSh
       !tok.escaped && !(m == .hard && tok.cond) && countIn s hs r == 1 &&
         kids.size.all fun i _ => meets s hs (skids[i]?.getD .shared) kids[i]!
   | _ => true
+
+/-- Every part of `sh` whose value `hs` does not hold exactly once has a holder out of sight. -/
+private partial def escapeUnlessSole (s : PState) (hs : Array Shape) : Shape → PState
+  | sh@(.node t kids) =>
+    if countIn s hs (s.find t) == 1 then kids.foldl (escapeUnlessSole · hs) s else s.escape sh
+  | _ => s
 
 private partial def anyCond (s : PState) (sh : Shape) (ts : TShape) : Bool :=
   match ts, sh with
@@ -512,8 +522,12 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
     withReader (fun c => { c with foreign := c.foreign || foreign }) do
       lambdaFrame (some h) decl.params body
     return some .shared
+  -- A value passed for two parameters is held twice for the whole call: `inferBorrow` may make
+  -- one of them borrowed, and then the caller keeps its reference after that parameter is dead.
   let bindParams (s : PState) : PState :=
     let shs := args.map s.argShape
+    let hs := shs.filter (· matches .node ..)
+    let s := shs.foldl (escapeUnlessSole · hs) s
     decl.params.size.fold (init := s) fun i _ s => { s with shapes := s.shapes.insert decl.params[i]!.fvarId shs[i]! }
   if ctx.stack.contains h then
     let innermost := match ctx.kind with
@@ -522,25 +536,49 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
     if tail && innermost then
       modify fun s => { s with backs := s.backs.push (h, bindParams s.cur) }
       return none
-    escapeArgs args
-    modify fun s => { s with backs := s.backs.push (h, bindParams s.cur) }
-    return some .shared
+    -- The call's result is used. An argument that nothing else holds moves into the callee, so
+    -- the callee sees it as its caller did; any other has a holder the callee cannot see.
+    let hs ← holders live args
+    modifyCur fun s => args.foldl (init := s) fun s a => escapeUnlessSole s hs (s.argShape a)
+    modify fun s => { s with backs := s.backs.push (h, bindParams s.cur), asked := s.asked.insert h }
+    -- Until a path that returns has been followed, this call does not come back.
+    let some r := (← get).results.find? h | return none
+    return some (← modifyGetCur (·.adopt r))
   let outer := ctx.outerLive.union live
   let vars := decl.params.map (·.fvarId) ++ outer.toArray
   let saved ← get
   let mut entry := bindParams saved.cur
+  let mut result? : Option RShape := none
   repeat
-    modify fun s => { s with cur := entry, errors := saved.errors, relied := saved.relied, exits := #[], backs := saved.backs }
+    modify fun s => { s with
+      cur := entry, errors := saved.errors, relied := saved.relied, exits := #[], backs := saved.backs
+      results := match result? with | some r => s.results.insert h r | none => s.results.erase h
+      asked := s.asked.erase h }
     withReader (fun c => { c with
         kind := .helper h, outerLive := outer, stack := h :: c.stack, foreign := c.foreign || foreign }) do
       run body
-    let backs := (← get).backs.filterMap fun (n, s) => if n == h then some s else none
+    let st ← get
+    let backs := st.backs.filterMap fun (n, s) => if n == h then some s else none
     if backs.isEmpty then break
     let entry' := mergeStates (#[entry] ++ backs) vars
-    if canonical entry' vars == canonical entry vars then break
+    let result' := if !st.asked.contains h then result? else
+      st.exits.foldl (init := result?) fun acc (s, r) =>
+        let sh := s.shape r
+        let hs := (outer.toArray.map s.shape).push sh |>.filter (· matches .node ..)
+        let new := RShape.ofShape s hs sh
+        some (match acc with | some old => old.join new | none => new)
+    let sameResult := match result?, result' with
+      | none, none => true
+      | some a, some b => a.same b
+      | _, _ => false
+    if canonical entry' vars == canonical entry vars && sameResult then break
     entry := entry'
+    result? := result'
   let exits := (← get).exits
-  modify fun s => { s with exits := saved.exits, backs := s.backs.filter (·.1 != h), jumps := saved.jumps }
+  modify fun s => { s with
+    exits := saved.exits, backs := s.backs.filter (·.1 != h), jumps := saved.jumps
+    results := match saved.results.find? h with | some r => s.results.insert h r | none => s.results.erase h
+    asked := if saved.asked.contains h then s.asked.insert h else s.asked.erase h }
   if exits.isEmpty then return none
   let states := exits.map fun (s, r) => { s with shapes := s.shapes.insert x (s.shape r) }
   let merged := mergeStates states (outer.toArray.push x)

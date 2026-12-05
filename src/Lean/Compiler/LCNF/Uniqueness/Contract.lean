@@ -183,10 +183,19 @@ private def computeLayout (indName : Name) : MetaM (Option IndLayout) := do
     ctors := ctors.push (ctorName, fields)
   return some { numParams := ind.numParams, marked, ctors, opaqueParams }
 
+/--
+Run `x` on names of its own. What is read off a type here holds no variable, and the variables of
+the code being compiled must be numbered as they are without this feature: the order of the
+reference-count decrements that `explicitRc` emits depends on them.
+-/
+private def withOwnNames (x : MetaM α) : CoreM α := do
+  let ngen ← getNGen
+  try x.run' finally setNGen ngen
+
 def getLayout? (indName : Name) : CoreM (Option IndLayout) := do
   if let some l := (cacheExt.getState (← getEnv)).layouts.find? indName then
     return l
-  let l ← try (computeLayout indName).run' catch _ => pure none
+  let l ← try withOwnNames (computeLayout indName) catch _ => pure none
   modifyEnv (cacheExt.modifyState · fun c => { c with layouts := c.layouts.insert indName l })
   return l
 
@@ -348,7 +357,7 @@ def getContract? (declName : Name) : CoreM (Option Contract) := do
     return some c
   if let some c := (cacheExt.getState (← getEnv)).contracts.find? declName then
     return c
-  let c ← try (computeContract declName).run' catch _ => pure none
+  let c ← try withOwnNames (computeContract declName) catch _ => pure none
   modifyEnv (cacheExt.modifyState · fun s => { s with contracts := s.contracts.insert declName c })
   return c
 

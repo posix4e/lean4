@@ -128,13 +128,63 @@ private partial def stripCode (code : Code .pure) : StateRefT StripState Compile
     return code.updateAlts! alts
   | .return _ | .jmp .. | .unreach .. => return code
 
+/--
+The join points of the form `jp j y := return y` that every jump reaches with a variable. A
+result marker shared by several returns leaves one behind when it is removed.
+-/
+private partial def returnJps (code : Code .pure) (acc : Std.HashSet FVarId × Std.HashSet FVarId) :
+    Std.HashSet FVarId × Std.HashSet FVarId :=
+  match code with
+  | .let _ k => returnJps k acc
+  | .fun decl k => returnJps k (returnJps decl.value acc)
+  | .jp decl k =>
+    let acc := returnJps decl.value acc
+    let acc := match decl.params, decl.value with
+      | #[p], .return x => if x == p.fvarId then (acc.1.insert decl.fvarId, acc.2) else acc
+      | _, _ => acc
+    returnJps k acc
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => returnJps alt.getCode acc
+  | .jmp _ #[.fvar _] => acc
+  | .jmp j _ => (acc.1, acc.2.insert j)
+  | .return _ | .unreach _ => acc
+
+/--
+Turn jumps to such join points back into returns. Otherwise a call that was a tail call before
+the function got its `@*` result is not one after, and a loop becomes a recursion.
+-/
+private partial def inlineReturnJps (jps : Std.HashSet FVarId) (code : Code .pure) :
+    CompilerM (Code .pure) := do
+  match code with
+  | .let decl k => return code.updateLet! decl (← inlineReturnJps jps k)
+  | .fun decl k =>
+    let decl ← decl.updateValue (← inlineReturnJps jps decl.value)
+    return code.updateFun! decl (← inlineReturnJps jps k)
+  | .jp decl k =>
+    if jps.contains decl.fvarId then
+      eraseFunDecl decl
+      inlineReturnJps jps k
+    else
+      let decl ← decl.updateValue (← inlineReturnJps jps decl.value)
+      return code.updateFun! decl (← inlineReturnJps jps k)
+  | .cases c =>
+    let alts ← c.alts.mapM fun alt => return alt.updateCode (← inlineReturnJps jps alt.getCode)
+    return code.updateAlts! alts
+  | .jmp j #[.fvar x] => if jps.contains j then return .return x else return code
+  | .jmp .. | .return _ | .unreach _ => return code
+
 /-- Remove contract markers and claims; they have been checked and cost a call each. -/
 def stripMarkers (decl : Decl .pure) : CompilerM (Decl .pure) := do
   let .code code := decl.value | return decl
   let (code, st) ← (stripCode code).run {}
   if st.subst.isEmpty then return decl
   let code ← replaceFVars code st.subst (translator := false)
-  Decl.elimDeadVars { decl with value := .code code }
+  -- The tag strings have to be gone before a join point shows as a bare `return`.
+  let decl ← Decl.elimDeadVars { decl with value := .code code }
+  let .code code := decl.value | return decl
+  let (found, bad) := returnJps code ({}, {})
+  let jps := bad.fold (init := found) fun acc j => acc.erase j
+  if jps.isEmpty then return decl
+  return { decl with value := .code (← inlineReturnJps jps code) }
 
 /-- The check, and what follows from it, for one batch at the end of the mono phase. -/
 def checkAndStrip (sccs : Array (Array (Decl .pure))) : CompilerM (Array (Array (Decl .pure))) := do

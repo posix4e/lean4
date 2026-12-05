@@ -239,4 +239,56 @@ def canonical (s : PState) (vars : Array FVarId) : Array Nat := Id.run do
       todo := kids.toList ++ todo
   return out
 
+/-! ## What a helper returns -/
+
+/--
+The result of a compiler-made helper apart from the state it was returned in: which positions
+hold a value that nothing else holds. Used for the helper's calls to itself.
+-/
+inductive RShape where
+  | bot
+  | shared
+  | node (cond : Bool) (sites : List FVarId) (kids : Array RShape)
+  deriving Inhabited
+
+namespace RShape
+
+/-- `hs` are the shapes that hold a reference when the helper returns `sh`, `sh` among them. -/
+partial def ofShape (s : PState) (hs : Array Shape) (sh : Shape) (depth : Nat := 0) : RShape :=
+  match sh with
+  | .bot => .bot
+  | .shared => .shared
+  | .node t kids =>
+    let r := s.find t
+    let tok := s.toks[r]!
+    if depth > Merge.maxDepth || tok.escaped || hs.foldl (init := 0) (fun n h => n + s.count r h) != 1 then .shared
+    else .node tok.cond tok.sites (kids.map (ofShape s hs · (depth + 1)))
+
+partial def join : RShape → RShape → RShape
+  | .bot, x | x, .bot => x
+  | .shared, _ | _, .shared => .shared
+  | .node c1 s1 k1, .node c2 s2 k2 =>
+    let sites := s2.foldl (init := s1) fun a x => if a.contains x then a else x :: a
+    let kids := (Array.range (max k1.size k2.size)).map fun i => join (k1[i]?.getD .bot) (k2[i]?.getD .bot)
+    .node (c1 || c2) sites kids
+
+partial def same : RShape → RShape → Bool
+  | .bot, .bot | .shared, .shared => true
+  | .node c1 s1 k1, .node c2 s2 k2 =>
+    c1 == c2 && s1.length == s2.length && k1.size == k2.size && k1.size.all fun i _ => same k1[i]! k2[i]!
+  | _, _ => false
+
+end RShape
+
+/-- A value with the uniqueness `r` describes, on tokens of its own. -/
+partial def PState.adopt (s : PState) : RShape → Shape × PState
+  | .bot => (.bot, s)
+  | .shared => (.shared, s)
+  | .node cond sites kids =>
+    let (t, s) := s.fresh sites cond
+    let (kids, s) := kids.foldl (init := (#[], s)) fun (acc, s) k =>
+      let (k, s) := s.adopt k
+      (acc.push k, s)
+    (.node t kids, s)
+
 end Lean.Compiler.LCNF.Uniqueness

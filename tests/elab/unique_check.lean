@@ -398,3 +398,135 @@ def lastReadThenTake (xs : @* Array (@* Row)) (i : Nat) : Nat :=
 /-- info: 3 -/
 #guard_msgs in
 #eval lastReadThenTake (mkRowsR 2) 0
+
+/-!
+A specialised function is a helper the compiler made, and it may call itself and use the result.
+An argument that nothing else holds moves into the call, and the call returns what the helper was
+found to return.
+-/
+@[specialize] partial def halves (f : Nat → UInt8) : @* ByteArray → Nat → Nat → @* ByteArray
+  | b, lo, hi =>
+    if lo < hi then
+      let mid := (lo + hi) / 2
+      let b := put b (f mid)
+      let b := halves f b lo mid
+      halves f b (mid + 1) hi
+    else b
+
+def useHalves (n : Nat) : Nat :=
+  (put (halves (fun _ => 1) (mkB n) 0 n) 0).size
+
+/-- info: 10 -/
+#guard_msgs in
+#eval useHalves 8
+
+/-! The argument is still needed after the call. -/
+@[specialize] partial def heldAcross (f : Nat → UInt8) : @* ByteArray → Nat → @* ByteArray
+  | b, n =>
+    if n == 0 then b else
+      let r := heldAcross f b (n - 1)
+      if b.size > r.size then b else put r (f n)
+
+/--
+error: `heldAcross` needs `argument 2` unique (`@*`), but in `useHeldAcross` the value passed may have another reference
+---
+error: `put` needs `b` unique (`@*`), but in `useHeldAcross` the value passed may have another reference
+---
+error: the result of `heldAcross` is declared unique (`@*`), but in `useHeldAcross` it may have another reference
+-/
+#guard_msgs in
+def useHeldAcross (n : Nat) : Nat :=
+  (heldAcross (fun _ => 1) (mkB 4) n).size
+
+/--
+info: shared RC uniq:heldAcross/argument 2
+shared RC uniq:heldAcross/argument 2
+shared RC uniq:heldAcross/argument 2
+shared RC uniq:heldAcross/result
+shared RC uniq:put/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval useHeldAcross 2
+
+/-! The result of the inner call is handed over and then returned. -/
+@[specialize] partial def usedTwice (f : Nat → UInt8) : @* ByteArray → Nat → @* ByteArray
+  | b, n =>
+    if n == 0 then b else
+      let r := usedTwice f b (n - 1)
+      let s := put r (f n)
+      if s.size > 100 then r else s
+
+/--
+error: `put` needs `b` unique (`@*`), but in `useUsedTwice` the value passed may have another reference
+-/
+#guard_msgs in
+def useUsedTwice (n : Nat) : Nat :=
+  (usedTwice (fun _ => 1) (mkB 4) n).size
+
+/--
+info: shared RC uniq:put/b
+shared RC uniq:put/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval useUsedTwice 2
+
+/-! With no contract on the function, what it returns is found from its body. -/
+@[specialize] partial def build (f : Nat → UInt8) : Nat → ByteArray
+  | 0 => ByteArray.emptyWithCapacity 8
+  | n + 1 => (build f n).push (f n)
+
+def useBuild (n : Nat) : Nat :=
+  (put (build (fun _ => 1) n) 0).size
+
+/-- info: 6 -/
+#guard_msgs in
+#eval useBuild 5
+
+/-! One path hands back a value the caller still holds. -/
+@[specialize] partial def buildOn (f : Nat → UInt8) (g : ByteArray) : Nat → ByteArray
+  | 0 => g
+  | n + 1 =>
+    let r := buildOn f g n
+    if f n == 0 then r.push 1 else r
+
+/--
+error: `put` needs `b` unique (`@*`), but in `useBuildOn` the value passed may have another reference
+-/
+#guard_msgs in
+def useBuildOn (g : ByteArray) (n : Nat) : Nat :=
+  (put (buildOn (fun _ => 1) g n) 0).size
+
+/--
+info: shared RC uniq:put/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval let g := mkB 3; useBuildOn g 2 + g.size
+
+/-!
+One value passed for two parameters of a helper. The second is only read on the way out, so the
+compiler borrows it, and the caller still holds the value while the first is updated.
+-/
+@[specialize] partial def twoOf (f : Nat → UInt8) : ByteArray → ByteArray → Nat → ByteArray
+  | a, o, n => if n == 0 then o else (put a 0).push (f n)
+
+/--
+error: `put` needs `b` unique (`@*`), but in `useTwoOf` the value passed may have another reference
+-/
+#guard_msgs in
+def useTwoOf (n : Nat) : Nat :=
+  let b := mkB (n + 2)
+  (twoOf (fun _ => 1) b b n).size
+
+/--
+info: shared RC uniq:put/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval useTwoOf 2

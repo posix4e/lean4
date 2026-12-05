@@ -81,8 +81,9 @@ A function whose only marks are `@*` results or `@*?` does not make its callers 
 is not a demand. So annotating allocators and in-place operations in the library does not turn
 every array program into checked code.
 
-A batch that asks for nothing is compiled exactly as it is without this feature, pass for pass.
-Section 11 compares the C produced for the standard library.
+A batch that asks for nothing is compiled exactly as it is without this feature, pass for pass,
+down to the numbering of its variables. Section 11 compares the C produced for the standard
+library.
 
 For a checked batch the driver changes in one way. The per-group passes of the mono phase stop
 before `extractClosed` for every group, the check runs over the whole batch, and then each group
@@ -155,10 +156,28 @@ renumbered from 1, so a body from another batch is given fresh variables before 
 to other code. Closed terms inside such a body were hoisted when its own batch was compiled, so
 they are shared.
 
+A value passed for two parameters of a helper has two holders for the whole call, whatever the
+helper does with them. The compiler may borrow one of the parameters, and then the caller keeps
+its reference while the other is updated: counting the parameters that are still live inside the
+helper would see one holder where there are two.
+
 A helper that calls itself in tail position is treated as a loop: the parameter state is the
 merge over the entry and every back edge, iterated until it stops changing. The merge only ever
-coarsens a finite partition, so this terminates without fuel. A helper that recurses in any other
-way is treated as an unannotated function.
+coarsens a finite partition, so this terminates without fuel.
+
+A helper may also call itself and use the result, as the specialised `qsortAux` does. Two more
+things are then needed.
+
+- *The argument.* A value that nothing else holds at the call moves into the callee, which sees
+  it as the caller did. Any other argument has a holder the callee cannot see, and escapes.
+- *The result.* Each round records what the helper returns: per position of the result, whether
+  the value there is held by nothing else when the helper returns. A call to itself yields a
+  value of that description on tokens of its own. In the first round nothing is known yet, and a
+  path through such a call is taken not to return. Rounds repeat until neither the parameter
+  state nor the description changes; the description only ever loses unique positions.
+
+The description is finite because a position deeper than a fixed bound is taken as shared, the
+same bound the merge uses.
 
 ### `for` with an early return
 
@@ -220,7 +239,17 @@ returning a view of the element position.
   constants, so code without annotations is compiled as before.
 - **Contract markers.** At the first pass, a `@*` parameter is rebound through a marker and a
   `@*` result is returned through one. A marker is a demand, so a contract still binds after its
-  function has been inlined into a caller. After the check, markers are removed.
+  function has been inlined into a caller. After the check, markers are removed. A result marker
+  shared by several returns leaves behind a join point that only returns its argument; jumps to
+  it are turned back into returns, so that a call in tail position before the annotation is in
+  tail position after it. With this the specialised loops of an annotated `qsort` are the same C
+  as those of the plain one.
+
+- **Not renumbered.** What the check reads off types (contracts, layouts) is computed with a
+  name supply of its own. `explicitRc` orders the decrements it emits at a branch by an index
+  that two variables can share (`withCtorAlt` gives the scrutinee the index the next variable
+  gets), and then the order is that of a hash set keyed by their internal names. Taking fresh
+  names for a telescope reordered lines in the C of 148 library modules.
 
 Nothing was needed in `InferBorrow`: whether a `@*` parameter ends up owned or borrowed, the
 check's answer is about the caller's value, and the marker in the body is where the callee's
@@ -279,9 +308,10 @@ Everything rests on one observable: with `compiler.unique.debug` on, a contract 
   definitions with the first checker's verdict. Scored per run and not by message text: for every
   run in which a marker fires there must be a static error, either naming that marker or in a
   function the run reaches upstream of it.
-- **Four random-program generators** (`script/uniqueness/fuzz*`, driven by
+- **Five random-program generators** (`script/uniqueness/fuzz*`, driven by
   `script/uniqueness/hunt`): arrays of rows under two index variables, structures and pairs, rows
-  that are structures, closures and lending. Every program is compiled and run three times: as
+  that are structures, closures and lending, and specialised functions that call themselves and
+  use the result. Every program is compiled and run three times: as
   written, with every helper `@[inline]`, and with every function `@[noinline]`.
 - **The standard library** is compiled by the fork's own compiler (stage 2), and its C output is
   compared with that of the unmodified compiler.
@@ -376,26 +406,42 @@ stands here:
 
 ### Random programs
 
-8,000 generated programs (20 seeds of 100 for each of the four generators), each compiled and
-run as written, with every helper `@[inline]`, and with every function `@[noinline]`: 24,000
+10,000 generated programs (20 seeds of 100 for each of the five generators), each compiled and
+run as written, with every helper `@[inline]`, and with every function `@[noinline]`: 30,000
 compilations.
 
-- **Holes: 0.** A marker fired in 12,457 of them; each of those had a static error.
-- **Accepted: 9,084.**
+- **Holes: 0.** A marker fired in 16,338 of them; each of those had a static error.
+- **Accepted: 9,677.**
 - **Accepted only when inlined: 471.** Rejected by contracts alone, accepted once an `@[inline]`
   helper is expanded (section 12, first item).
-- **Rejected only when inlined: 12**, all from the generator that keeps aliases of rows
-  (section 12, second item).
+- **Rejected only when inlined: 118.** 106 are the copy of an `@[inline]` function that the
+  compiler keeps for calls it does not inline (section 12, "The kept copy of an inlined
+  function"). 12 come from the generator that keeps aliases of rows (section 12, second item).
 
-These two oracles found four defects while this was built, none of which the tests written for
-the new rules showed. The random programs found the two `floatLetIn` moves of section 5, and
-saved helper bodies whose renumbered variables collided when two were read side by side. The old
-suite found a closure reused by the compiler for a second function, whose demand the "is this
-batch checked" test did not see.
+These two oracles found five defects while this was built, none of which the tests written for
+the new rules showed. The random programs found the two `floatLetIn` moves of section 5, saved
+helper bodies whose renumbered variables collided when two were read side by side, and the value
+passed for two parameters of a helper (section 3). The last was a hole: an accepted program
+whose marker fired. It was found by the fifth generator on the day it was written. The old suite
+found a closure reused by the compiler for a second function, whose demand the "is this batch
+checked" test did not see.
 
 ### Standard library
 
-To be filled in from the stage 2 comparison.
+The library was built twice: by the unmodified compiler at the same commit, and by the fork's
+compiler (stage 2, where the compiler compiles itself and the library).
+
+- The fork's build tree has five C files the baseline's does not: the check.
+- Each library module was also compiled by the fork's compiler against the baseline's imports,
+  and its C compared with the baseline's. All 2,853 modules whose source the fork does not touch
+  give byte-identical C. The other ten are the files this change edits.
+- The comparison found one defect on the way. A first full build showed 148 unchanged modules
+  whose C had the same lines in another order; in the one traced, two reference-count decrements
+  were swapped (section 5, "Not renumbered"). The module-by-module comparison run with that
+  earlier compiler reports 153 differing modules, so it does detect the effect.
+
+No declaration in the library carries an annotation yet, so this measures the cost to code that
+does not use the feature: none in the generated code.
 
 ## 12. Open questions
 
@@ -410,6 +456,18 @@ To be filled in from the stage 2 comparison.
   to put it. If it lands before the call, `r` is dead there and the call is accepted; with `f`
   inlined it can land after `f`'s entry marker, and the same program is rejected. Both are sound.
   The source keeps `r` alive across the call, so a rule stated on source would reject both.
+- **The kept copy of an inlined function.** The compiler specialises a loop where an `@[inline]`
+  function is expanded, but not in the copy of that function it keeps for calls it does not
+  inline (as a function value, or from the interpreter). When an unused parameter is dropped the
+  copy is an ordinary function, `f._redArg`, and is checked on its own: there the loop is an
+  ordinary call, judged by its contract alone. A body that every use site accepts can so be
+  rejected in a copy that no use site runs. The verdict is right for that copy. Annotating the
+  loop's result removes it.
+- **Code the compiler deletes is not checked.** A call whose result is never used disappears
+  before the check, and so does the marker of a `@*` parameter that is only passed along to a
+  self-call and never read. `f a a` with both parameters unused but one marked `@*` is accepted.
+  No update in place can depend on such a value, so nothing goes wrong at run time, but the
+  source breaks the contract as written.
 - **Closures.** A captured unique value escapes. A closure that is called exactly once could keep
   it.
 - **Recursive types.** `List (@* T)` and trees are not tracked.
