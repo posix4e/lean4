@@ -42,6 +42,12 @@ def bump (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
 @[noinline] def pushOtherF (xs : @* Array Nat) (o : @& Array Nat) : @* Array Nat := xs.push o.size
 @[noinline] def idF (xs : Array Nat) : Array Nat := xs
 '''
+# HUNT_MARKERS=manual: the compiler's contract markers are off, as in a normal build, and the two
+# prelude functions that write to an array report a shared one themselves. The debug build is not
+# the code that ships: a marker makes its parameter owned.
+if os.environ.get('HUNT_MARKERS')=='manual':
+    HEAD=HEAD.replace('set_option compiler.unique.debug true\n','').replace(':= xs.set! i 0',':= (dbgTraceIfShared "manual" xs).set! i 0')
+    assert HEAD.count('dbgTraceIfShared')==2
 def gen(k):
     lines=['  let a0 := mk (n + 1)','  let b0 := mk (n + 2)']
     arrs=['a0','b0','s']; ks=[]; fs=[]; nats=[]; depth=0; cnt=[0]

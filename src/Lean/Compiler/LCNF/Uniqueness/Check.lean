@@ -10,6 +10,7 @@ public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.Uniqueness.State
 public import Lean.Compiler.LCNF.Uniqueness.Lend
 public import Lean.Compiler.LCNF.Uniqueness.Tag
+public import Lean.Compiler.LCNF.Uniqueness.Owned
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.Internalize
 import Init.While
@@ -123,6 +124,8 @@ structure St where
   asked : NameSet := {}
   errors : Array String := #[]
   relied : FVarIdSet := {}
+  /-- Parameters taken to be released at their last use (`ownedExt`). -/
+  owned : Array (Name × Nat) := #[]
   strs : FVarIdMap String := {}
   closed : FVarIdSet := {}
   acodes : NameMap ACode := {}
@@ -147,6 +150,9 @@ private def escapeArgs (args : Array (Arg .pure)) : M Unit :=
 
 private def addError (msg : String) : M Unit :=
   modify fun s => if s.errors.contains msg then s else { s with errors := s.errors.push msg }
+
+private def needOwned (declName : Name) (idx : Nat) : M Unit :=
+  modify fun s => if s.owned.contains (declName, idx) then s else { s with owned := s.owned.push (declName, idx) }
 
 /-- Every shape that holds a reference once the current call has taken its arguments. -/
 private def holders (live : FVarIdSet) (args : Array (Arg .pure)) : M (Array Shape) := do
@@ -492,7 +498,8 @@ partial def lambdaFrame (name? : Option Name) (params : Array (Param .pure)) (bo
       kind := .lambda, outerLive := {}
       lamStack := match name? with | some n => n :: c.lamStack | none => c.lamStack }) do
     run body
-  modify fun s => { saved with errors := s.errors, relied := s.relied, strs := s.strs, acodes := s.acodes, jpParams := s.jpParams }
+  modify fun s => { saved with
+    errors := s.errors, relied := s.relied, owned := s.owned, strs := s.strs, acodes := s.acodes, jpParams := s.jpParams }
 
 partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args : Array (Arg .pure))
     (live : FVarIdSet) (tail : Bool) : M (Option Shape) := do
@@ -504,13 +511,20 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
     withReader (fun c => { c with foreign := c.foreign || foreign }) do
       lambdaFrame (some h) decl.params body
     return some .shared
-  -- A value passed for two parameters is held twice for the whole call: `inferBorrow` may make
-  -- one of them borrowed, and then the caller keeps its reference after that parameter is dead.
   let bindParams (s : PState) : PState :=
     let shs := args.map s.argShape
-    let hs := shs.filter (· matches .node ..)
-    let s := shs.foldl (escapeUnlessSole · hs) s
     decl.params.size.fold (init := s) fun i _ s => { s with shapes := s.shapes.insert decl.params[i]!.fvarId shs[i]! }
+  -- A borrowed parameter is held by the caller until the call returns. A helper of this batch is
+  -- made to own a value that moves into it; one already compiled is as its signature says.
+  let mut held : Array FVarId := #[]
+  let sig? ← if foreign then getImpureSignature? h else pure none
+  for hp : i in *...decl.params.size do
+    let .fvar a := args[i]! | continue
+    unless (← shapeOf a) matches .node .. do continue
+    if hasVar live a || hasVar ctx.outerLive a then continue
+    let borrowed := if foreign then (sig?.bind (·.params[i]?)).all (·.borrow) else decl.params[i].borrow
+    if borrowed then held := held.push a
+    else if !foreign then needOwned h i
   if ctx.stack.contains h then
     let innermost := match ctx.kind with
       | .helper n => n == h
@@ -521,12 +535,13 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
     -- The call's result is used. An argument that nothing else holds moves into the callee, so
     -- the callee sees it as its caller did; any other has a holder the callee cannot see.
     let hs ← holders live args
+    modifyCur fun s => held.foldl (init := s) fun s a => s.escape (s.shape a)
     modifyCur fun s => args.foldl (init := s) fun s a => escapeUnlessSole s hs (s.argShape a)
     modify fun s => { s with backs := s.backs.push (h, bindParams s.cur), asked := s.asked.insert h }
     -- Until a path that returns has been followed, this call does not come back.
     let some r := (← get).results.find? h | return none
     return some (← modifyGetCur (·.adopt r))
-  let outer := ctx.outerLive.union live
+  let outer := held.foldl (·.insert ·) (ctx.outerLive.union live)
   let vars := decl.params.map (·.fvarId) ++ outer.toArray
   let saved ← get
   let mut entry := bindParams saved.cur
@@ -650,6 +665,9 @@ private def checkDecl (decl : Decl .pure) : M Unit := do
   for h : i in *...decl.params.size do
     let ts := if aligned then contract?.bind (·.params[i]?) |>.getD .plain else .plain
     let sh ← instantiate ts #[] .shared (condOk := true) (condFlag := true) []
+    -- Nothing is claimed of a `@&` parameter or its parts: the caller holds it throughout.
+    let sh := if decl.params[i].borrow then .shared else sh
+    if sh matches .node .. then needOwned decl.name i
     modifyCur fun s => { s with shapes := s.shapes.insert decl.params[i].fvarId sh }
   let result := if aligned then contract?.map (·.result) else none
   let (body, _) := annotate {} code
@@ -679,6 +697,7 @@ batch is compiled exactly as it would be without this feature.
 -/
 def needsCheck (sccs : Array (Array (Decl .pure))) : CompilerM Bool := do
   modifyEnv (reliedExt.setState · {})
+  modifyEnv (ownedExt.setState · {})
   sccs.anyM (·.anyM (declDemands ·))
 
 builtin_initialize registerTraceClass `Compiler.unique.count
@@ -764,6 +783,7 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
           modifyEnv (demandExt.tag · decl.name)
   let mut errors := #[]
   let mut relied : FVarIdSet := {}
+  let mut owned : NameMap (Array Nat) := {}
   for decl in batch do
     unless (← isRoot decl) do continue
     let ctx : Ctx := { root := decl.name, batch, kind := .top none }
@@ -771,9 +791,12 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
     for e in s.errors do
       unless errors.contains e do errors := errors.push e
     relied := relied.union s.relied
+    for (n, i) in s.owned do
+      owned := owned.insert n (((owned.find? n).getD #[]).push i)
   for e in errors do
     logError e
   modifyEnv (reliedExt.setState · relied)
+  modifyEnv (ownedExt.setState · owned)
 
 builtin_initialize
   registerTraceClass `Compiler.unique (inherited := true)

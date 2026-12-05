@@ -509,27 +509,40 @@ info: 3
 #eval let g := mkB 3; useBuildOn g 2 + g.size
 
 /-!
-One value passed for two parameters of a helper. The second is only read on the way out, so the
-compiler borrows it, and the caller still holds the value while the first is updated.
+One value passed for two parameters of a helper is held by both. A value that moves into a helper
+is the helper's to release, so the second parameter stops holding it at its last use: here, on
+entering the branch that updates the first.
 -/
 @[specialize] partial def twoOf (f : Nat → UInt8) : ByteArray → ByteArray → Nat → ByteArray
   | a, o, n => if n == 0 then o else (put a 0).push (f n)
 
-/--
-error: `put` needs `b` unique (`@*`), but in `useTwoOf` the value passed may have another reference
--/
-#guard_msgs in
 def useTwoOf (n : Nat) : Nat :=
   let b := mkB (n + 2)
   (twoOf (fun _ => 1) b b n).size
 
+/-- info: 3 -/
+#guard_msgs in
+#eval useTwoOf 2
+
+/-! Where the second parameter is still in use, the first is not unique. -/
+@[specialize] partial def twoBoth (f : Nat → UInt8) : ByteArray → ByteArray → Nat → Nat
+  | a, o, n => if n == 0 then o.size else ((put a 0).push (f n)).size + o.size
+
+/--
+error: `put` needs `b` unique (`@*`), but in `useTwoBoth` the value passed may have another reference
+-/
+#guard_msgs in
+def useTwoBoth (n : Nat) : Nat :=
+  let b := mkB (n + 2)
+  twoBoth (fun _ => 1) b b n
+
 /--
 info: shared RC uniq:put/b
 ---
-info: 3
+info: 4
 -/
 #guard_msgs in
-#eval useTwoOf 2
+#eval useTwoBoth 2
 
 /-!
 A unique state. The mark is the state argument of a state monad, and the function is checked as it
@@ -630,3 +643,114 @@ info: 3
 -/
 #guard_msgs in
 #eval earlyGiven #[1, 2]
+
+/-!
+## Without the markers
+
+A marker returns its argument, which makes the parameter it sits on owned. Without markers the
+compiler would borrow a parameter that is only read, and the caller would hold the value for the
+whole call: an element read out of a borrowed array is never the only reference to it. So a
+parameter the check takes to be released at its last use is compiled as owned, and these functions
+behave as above. The marker here is written by hand and reports to the same place.
+-/
+
+set_option compiler.unique.debug false
+
+@[noinline] def putM (b : @* ByteArray) (x : UInt8) : @* ByteArray :=
+  (dbgTraceIfShared "by hand" b).push x
+
+def readAtM (xs : @* Array (@* ByteArray)) (i : Nat) (h : i < xs.size) : @* ByteArray :=
+  putM xs[i] 7
+
+/-- info: 2 -/
+#guard_msgs in
+#eval (readAtM (mkRows 2) 1 (by decide)).size
+
+@[noinline] def Row.takeM (r : @* Row) : @* ByteArray :=
+  r.buf
+
+def takeThenPutM (n : Nat) : Nat :=
+  let r : Row := { buf := mkB n, tag := 0 }
+  (putM r.takeM 1).size
+
+/-- info: 2 -/
+#guard_msgs in
+#eval takeThenPutM 4
+
+/-! The same for a value that moves into a helper the compiler made. -/
+@[specialize] def readVia (f : Nat → UInt8) (xs : Array ByteArray) (i : Nat) : ByteArray :=
+  if h : i < xs.size then putM xs[i] (f i) else ByteArray.empty
+
+def useReadVia (n : Nat) : Nat :=
+  (readVia (fun _ => 1) (mkRows n) 1).size
+
+/-- info: 2 -/
+#guard_msgs in
+#eval useReadVia 2
+
+/-! A caller that still uses the array holds it, and the element is not unique. -/
+/--
+error: `putM` needs `b` unique (`@*`), but in `useReadViaKeep` the value passed may have another reference
+-/
+#guard_msgs in
+def useReadViaKeep (n : Nat) : Nat :=
+  let xs := mkRows n
+  (readVia (fun _ => 1) xs 1).size + xs.size
+
+/--
+info: shared RC by hand
+---
+info: 4
+-/
+#guard_msgs in
+#eval useReadViaKeep 2
+
+/-!
+A claim is the one thing the check takes on trust, so its test stays in every build. This one is
+false for `n = 0`: nothing is pushed, and the result is the literal, which every use of it shares.
+-/
+@[noinline] def claimed (n : Nat) : @* String := claim% "a new string" ("".pushn 'a' n)
+
+/-- info: 2 -/
+#guard_msgs in
+#eval (claimed 2).length
+
+/--
+info: shared RC claim:a new string
+---
+info: 0
+-/
+#guard_msgs in
+#eval (claimed 0).length
+
+/-!
+A helper is compiled once and reused. `readVia2` is first specialised for a caller that keeps the
+array, so its parameter is borrowed. A later caller that gives the array away gets that same
+helper, in which the caller holds the array for the whole call: rejected, and the marker fires.
+Declared in the other order, the second function is accepted.
+-/
+@[specialize] def readVia2 (f : Nat → UInt8) (xs : Array ByteArray) (i : Nat) : ByteArray :=
+  if h : i < xs.size then putM xs[i] (f i) else ByteArray.empty
+
+/--
+error: `putM` needs `b` unique (`@*`), but in `keepFirst` the value passed may have another reference
+-/
+#guard_msgs in
+def keepFirst (n : Nat) : Nat :=
+  let xs := mkRows n
+  (readVia2 (fun _ => 1) xs 1).size + xs.size
+
+/--
+error: `putM` needs `b` unique (`@*`), but in `moveSecond` the value passed may have another reference
+-/
+#guard_msgs in
+def moveSecond (n : Nat) : Nat :=
+  (readVia2 (fun _ => 1) (mkRows n) 1).size
+
+/--
+info: shared RC by hand
+---
+info: 2
+-/
+#guard_msgs in
+#eval moveSecond 2

@@ -99,7 +99,7 @@ private partial def stripCode (code : Code .pure) : StateRefT StripState Compile
       modify fun st => { st with strs := st.strs.insert decl.fvarId s }
     if let .const ``dbgTraceIfShared _ #[_, .fvar tagVar, .fvar y] := decl.value then
       if let some tag := (← get).strs.get? tagVar then
-        if tag.startsWith "uniq:" || tag.startsWith "claim:" then
+        if tag.startsWith "uniq:" then
           eraseLetDecl decl
           modify fun st =>
             let y' : Arg .pure := (st.subst[y]?).getD (.fvar y)
@@ -161,7 +161,10 @@ private partial def inlineReturnJps (jps : Std.HashSet FVarId) (code : Code .pur
   | .jmp j #[.fvar x] => if jps.contains j then return .return x else return code
   | .jmp .. | .return _ | .unreach _ => return code
 
-/-- Remove contract markers and claims; they have been checked and cost a call each. -/
+/--
+Remove contract markers: they have been checked and cost a call each. A claim keeps its marker.
+Nothing checked it, so it is tested when the program runs.
+-/
 def stripMarkers (decl : Decl .pure) : CompilerM (Decl .pure) := do
   let .code code := decl.value | return decl
   let (code, st) ← (stripCode code).run {}

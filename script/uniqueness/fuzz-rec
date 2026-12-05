@@ -32,6 +32,12 @@ HEAD='''set_option compiler.unique.debug true
 def bump (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
 @[noinline] def bumpCall (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
 '''
+# HUNT_MARKERS=manual: the compiler's contract markers are off, as in a normal build, and the two
+# prelude functions that write to an array report a shared one themselves. The debug build is not
+# the code that ships: a marker makes its parameter owned.
+if os.environ.get('HUNT_MARKERS')=='manual':
+    HEAD=HEAD.replace('set_option compiler.unique.debug true\n','').replace(':= xs.set! i 0',':= (dbgTraceIfShared "manual" xs).set! i 0')
+    assert HEAD.count('dbgTraceIfShared')==2
 def gen(k):
     marked=random.random()<0.6
     pa='@* ' if marked and random.random()<0.8 else ''

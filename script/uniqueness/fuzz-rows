@@ -40,6 +40,12 @@ instance : Inhabited RowF := ⟨{ buf := #[], other := #[] }⟩
 @[noinline] def mkRowF (n : Nat) : @* RowF := { buf := mk (n + 1), other := mk (n + 2) }
 @[noinline] def rowsF (n : Nat) : @* Array (@* RowF) := ((Array.mkEmpty 3).push (mkRowF n)).push (mkRowF (n + 1)) |>.push (mkRowF (n + 2))
 '''
+# HUNT_MARKERS=manual: the compiler's contract markers are off, as in a normal build, and the two
+# prelude functions that write to an array report a shared one themselves. The debug build is not
+# the code that ships: a marker makes its parameter owned.
+if os.environ.get('HUNT_MARKERS')=='manual':
+    HEAD=HEAD.replace('set_option compiler.unique.debug true\n','').replace(':= xs.set! i 0',':= (dbgTraceIfShared "manual" xs).set! i 0')
+    assert HEAD.count('dbgTraceIfShared')==2
 def gen(k):
     lines=[]; rows=[]; arrs=['s']; depth=0; cnt=[0]
     idx=lambda: random.choice(['i','j'])

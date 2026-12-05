@@ -75,7 +75,9 @@ each tested by running programs (section 9):
    is released before any later use of that field if the holder itself is not used again.
 2. An argument passed to a parameter the callee owns is not incremented when the argument is dead
    after the call.
-3. A parameter from which a part is taken and consumed is owned.
+3. A parameter the check takes to be released at its last use is owned. The compiler does not
+   arrive at that by itself: it borrows a parameter that is only read from, also when a part read
+   out of it is then consumed. The check says which parameters these are (section 5, "Owned").
 
 The check adds nothing to `Param`, `LetDecl` or `Signature`. Contracts are read from the declared
 types in the environment, which already carry the annotation as metadata, as `@&` does.
@@ -170,10 +172,17 @@ renumbered from 1, so a body from another batch is given fresh variables before 
 to other code. Closed terms inside such a body were hoisted when its own batch was compiled, so
 they are shared.
 
-A value passed for two parameters of a helper has two holders for the whole call, whatever the
-helper does with them. The compiler may borrow one of the parameters, and then the caller keeps
-its reference while the other is updated: counting the parameters that are still live inside the
-helper would see one holder where there are two.
+A helper's parameter is a variable like any other: it holds the value until its last use. That
+describes the compiled code only if the parameter is owned. A borrowed parameter is held by the
+caller until the call returns, however early its last use inside is.
+
+- A value that moves into a helper of the same batch (nothing in the caller uses it after the
+  call) makes that parameter owned (section 5).
+- A helper compiled earlier is taken as its signature says. For a borrowed parameter the caller's
+  variable counts as a holder for the whole body, and likewise for a parameter written `@&`.
+
+A value passed for two parameters is then held by both for as long as both are in use, by the
+ordinary count.
 
 A helper that calls itself in tail position is treated as a loop: the parameter state is the
 merge over the entry and every back edge, iterated until it stops changing. The merge only ever
@@ -275,9 +284,21 @@ returning a view of the element position.
   gets), and then the order is that of a hash set keyed by their internal names. Taking fresh
   names for a telescope reordered lines in the C of 148 library modules.
 
-Nothing was needed in `InferBorrow`: whether a `@*` parameter ends up owned or borrowed, the
-check's answer is about the caller's value, and the marker in the body is where the callee's
-side is tested.
+- **Owned.** `inferBorrow` keeps owned every parameter the check took to be released at its last
+  use (`Uniqueness/Owned.lean`): a parameter with a mark in the declaration being checked, and a
+  helper's parameter that a tracked value moves into. Left to itself it borrows a parameter that
+  is only read from. In
+
+  ```lean
+  def readAt (xs : @* Array (@* ByteArray)) (i : Nat) (h : i < xs.size) : @* ByteArray :=
+    put xs[i] 7
+  ```
+
+  `xs` was borrowed, so the caller held the array for the whole call and `put` was handed an
+  element with two references. The check had accepted it, counting `xs` as gone after the read.
+  The debug build did not show it: a marker returns its argument, and that alone makes the
+  parameter owned (section 6). A parameter written `@&` stays borrowed, and nothing is claimed of
+  it or of its parts.
 
 Not done: two *constructor* applications with equal arguments are still merged, so the merged
 value has two holders and a demand on either fails. That is sound and loses precision. The check
@@ -286,9 +307,17 @@ could split such a value again when both uses demand it, since allocation is pur
 ## 6. A run-time reading
 
 With `set_option compiler.unique.debug true` the markers are kept (`dbgTraceIfShared`, so a
-violated contract prints `shared RC uniq:<decl>/<binder>`), and `claim%` always keeps its own.
+violated contract prints `shared RC uniq:<decl>/<binder>`). `claim%` keeps its marker in every
+build: a claim is the one thing nothing checked, so it is tested when the program runs and a
+false one prints `shared RC claim:<name>`.
 
 This is how the design is tested: no accepted program may trip a marker.
+
+The debug build is not quite the code that ships. A marker is a call that returns its argument,
+so it makes the parameter it sits on owned, and it stands in the optimiser's way. The first is
+now true of the normal build as well (section 5, "Owned"). Because a difference of this kind hid
+a hole, the random programs are also run as a normal build, with a `dbgTraceIfShared` written by
+hand in the two prelude functions that write to an array (section 9).
 
 `markLinear` is not applied automatically. Its mark stays on the object for good, and a value
 that was `@*` for part of its life may later be shared legitimately (returned through an
@@ -301,7 +330,10 @@ stay unique for its whole life, `@*` on the signatures it passes through.
 Until `@*?` is written in `Init`, the contracts of the array primitives are a table inside the
 checker (`primTable` in `Uniqueness/Contract.lean`): which argument is the container, whether the result is fresh,
 conditional, or a view of the element position, and which argument is stored into it. The table
-is trusted, as an `extern` is.
+is trusted, as an `extern` is. `tests/compile/unique_prims.lean` uses each entry on its in-range
+and its out-of-range path (an index past the end, a `set!` that panics, an empty array, a copy
+with ranges outside both arrays, growth past the capacity) in accepted functions, compiled as a
+normal build, with consumers that report a shared value: none is reported.
 
 Type variables of any other polymorphic function are instantiated without marks. A function such
 as `fun x => (x, x)` is not parametric in uniqueness, and nothing here checks that one is.
@@ -328,9 +360,9 @@ Numbers are in section 11.
 
 ## 9. How it is tested
 
-Everything rests on one observable: with `compiler.unique.debug` on, a contract marker prints
-`shared RC` when the value it guards is not unique. An accepted program whose run prints it is a
-*hole*.
+Everything rests on one observable: `dbgTraceIfShared` prints `shared RC` when the value it is
+given is not unique. With `compiler.unique.debug` on, every contract has such a marker. An
+accepted program whose run prints it is a *hole*.
 
 - `tests/elab/unique_check.lean`: each rule, accepted and rejected, with the run that shows the
   rejection was right.
@@ -342,12 +374,15 @@ Everything rests on one observable: with `compiler.unique.debug` on, a contract 
   `script/uniqueness/hunt`): arrays of rows under two index variables, structures and pairs, rows
   that are structures, closures and lending, and specialised functions that call themselves and
   use the result. Every program is compiled and run three times: as
-  written, with every helper `@[inline]`, and with every function `@[noinline]`.
+  written, with every helper `@[inline]`, and with every function `@[noinline]`. The whole run is
+  done twice: in the debug build, and as a normal build with hand-written markers
+  (`HUNT_MARKERS=manual`).
 - **The standard library** is compiled by the fork's own compiler (stage 2), and its C output is
   compared with that of the unmodified compiler.
-- A machine-checked soundness proof exists for a model of the first checker over
-  reference-counted code. Running its gate as a second opinion on what this check accepts is
-  planned.
+- **The proved checker of the first prototype** as a second opinion. It has a machine-checked
+  soundness proof for a model of reference-counted code, and it reads the code after `explicitRc`,
+  as a normal build produces it. It shares no code and no viewpoint with this check. It is run as
+  a compiler pass from a package, over the test file and over generated programs (section 11).
 
 ## 10. What the first prototype taught
 
@@ -480,12 +515,12 @@ modules) and 2,953 and 3,001 s with this one (2,855: the eight that import the n
 not be built in that set-up), alternating, on a machine that was not idle. No difference shows
 above a noise of about 1%, and the comparison cannot show a smaller one.
 
-*Annotated code.* CPU seconds, median of 7 to 9 alternating runs at the benchmark sizes:
+*Annotated code.* CPU seconds, median of 9 to 11 alternating runs at the benchmark sizes:
 
 | | plain | annotated |
 |---|---|---|
-| `qsort 400` | 2.52 | 2.53 |
-| `unionfind 3000000` | 2.16 | 2.16 |
+| `qsort 400` | 2.54 | 2.52 |
+| `unionfind 3000000` | 2.16 | 2.18 |
 | `unionfind`, before markers stopped hiding constructors | 2.17 | 3.84 |
 
 The last row is the finding. Every operation of the benchmark's monad is `@[inline]` and carries
@@ -550,35 +585,97 @@ compiler at this commit (nothing was built):
 
 10,000 generated programs (20 seeds of 100 for each of the five generators), each compiled and
 run as written, with every helper `@[inline]`, and with every function `@[noinline]`: 30,000
-compilations.
+compilations, done in the debug build and again as a normal build.
 
-- **Holes: 0.** A marker fired in 16,322 of them; each of those had a static error.
-- **Accepted: 9,813.**
-- **Accepted only when inlined: 607.** Rejected by contracts alone, accepted once an `@[inline]`
+| | debug build | normal build |
+|---|---|---|
+| holes | 0 | 0 |
+| a marker fired (each with a static error) | 16,268 | 14,876 |
+| accepted | 9,866 | 9,861 |
+| accepted only when inlined | 601 | 601 |
+| rejected only when inlined | 128 | 133 |
+
+- **Accepted only when inlined.** Rejected by contracts alone, accepted once an `@[inline]`
   helper is expanded (section 12, first item). It was 471 before markers moved through
-  constructors: the other 136 pass a cell that something else still holds to an inlined
+  constructors: most of the rest pass a cell that something else still holds to an inlined
   function, which now gets a new cell (section 12, "A shared cell is rebuilt").
-- **Rejected only when inlined: 118.** 106 are the copy of an `@[inline]` function that the
-  compiler keeps for calls it does not inline (section 12, "The kept copy of an inlined
-  function"). 12 come from the generator that keeps aliases of rows (section 12, second item).
+- **Rejected only when inlined.** In the debug build, 115 are the copy of an `@[inline]` function
+  that the compiler keeps for calls it does not inline (section 12, "The kept copy of an inlined
+  function"); each was read by script, and none prints a marker. 13 come from the generator that
+  keeps aliases of rows (section 12, second item).
+- The normal build has fewer markers, so it sees fewer of the rejected programs fire, and the
+  hand-written marker is itself a call the optimiser cannot see through, which moves a few
+  verdicts. What it adds is that the accepted programs are run as they would ship.
 
-These two oracles found five defects while this was built, none of which the tests written for
-the new rules showed. The random programs found the two `floatLetIn` moves of section 5, saved
-helper bodies whose renumbered variables collided when two were read side by side, and the value
-passed for two parameters of a helper (section 3). The last was a hole: an accepted program
-whose marker fired. It was found by the fifth generator on the day it was written. The old suite
-found a closure reused by the compiler for a second function, whose demand the "is this batch
-checked" test did not see.
+Four kinds of check found seven defects while this was built, none of which the tests written
+for the new rules showed.
+
+- The random programs found the two `floatLetIn` moves of section 5, and saved helper bodies
+  whose renumbered variables collided when two were read side by side.
+- The fifth generator found a hole on the day it was written: one value passed for two parameters
+  of a helper, accepted, with a marker firing. It was closed with a rule of its own (such a value
+  has two holders for the whole call). Its cause was the borrowed parameter of the last item
+  here, and the rule is gone.
+- The old suite found a closure reused by the compiler for a second function, whose demand the
+  "is this batch checked" test did not see.
+- Timing the annotated benchmark found the markers that hid constructors (section 5).
+- The proved checker found the borrowed parameter (section 5, "Owned"), a hole in the normal
+  build that no run of the debug build could show. Run as a normal build against a compiler from
+  before the fix, the random programs find it too: 20 of 60 files have an accepted program that
+  prints `shared RC`. On the same 100 programs the two compilers give the same verdicts, and
+  only the older one's code copies.
+
+An eighth was found by writing the test of section 7: claims were stripped together with the
+contract markers, so a false `claim%` was silent in a normal build.
+
+### The proved checker as a second opinion
+
+Both checks on the same declarations, compiled as a normal build. A group is a source
+declaration with the helpers the compiler made for it; for generated programs, a program.
+
+| | test file | 1,500 generated programs and their prelude |
+|---|---|---|
+| both accept | 24 | 530 |
+| both reject | 18 | 921 |
+| this check accepts, the proved one refuses | 10 | 70 |
+| this check rejects, the proved one accepts | 7 | 19 |
+| the proved one has no answer | 16 | 104 |
+
+Only the third row can show a fault in this check, and on its first run it did: `readAt`
+(section 5, "Owned"). After the fix, none of the programs in that row prints `shared RC` as a
+normal build with hand-written markers in the functions that consume the value: the generated
+ones are part of the normal-build hunt above, and the test file's are the ones its `#eval`s run
+(two of the ten, `putAll` and `Row.take`, are only ever used inlined). What is left there is what
+the model or its reader cannot express:
+
+- arrays whose elements are structures or arrays, passed through `set!`, `pop`,
+  `swapIfInBounds` or a compiler-made `map` loop (36 of the 70);
+- helpers that call themselves and use the result (31);
+- a `for` loop with an early return that carries a structure (3);
+- in the test file also: marks on the type arguments of a pair that has none, a contract written
+  through a state monad, an element read after the array was lent, an element read out of an
+  owned array that is released before the element is used (`readAtM`, the repaired case: the
+  model does not know that releasing a unique array releases its hold on the element), one value
+  passed for two parameters of a specialised helper, and the kept copy of an `@[inline]`
+  function, which this check does not judge on its own.
+
+The classes of the 70 are read from the reason the proved side gives and from four programs read
+in full, not from reading all 70.
+
+The fourth row says nothing against this check. The proved side searches for a summary, where
+this check infers nothing across a declaration; and where it cannot read a contract (one written
+through a definition, or a function with a hand-written marker) it takes that callee on trust,
+so it accepts four functions of the test file whose run prints a marker.
 
 ### Standard library
 
 The library was built twice: by the unmodified compiler at the same commit, and by the fork's
 compiler (stage 2, where the compiler compiles itself and the library).
 
-- The fork adds six modules under `Uniqueness/`: the check. (The full stage 2 build was made when there were five.)
+- The fork adds seven modules under `Uniqueness/`: the check. (The full stage 2 build was made when there were five.)
 - Each library module was also compiled by the fork's compiler against the baseline's imports,
-  and its C compared with the baseline's. All 2,850 modules whose source the fork does not touch
-  give byte-identical C. The other thirteen are the files this change edits.
+  and its C compared with the baseline's. All 2,849 modules whose source the fork does not touch
+  give byte-identical C. The other fourteen are the files this change edits.
 - The comparison found one defect on the way. A first full build showed 148 unchanged modules
   whose C had the same lines in another order; in the one traced, two reference-count decrements
   were swapped (section 5, "Not renumbered"). The module-by-module comparison run with that
@@ -606,6 +703,15 @@ does not use the feature: none in the generated code.
   written was broken. Fields are still reported. Without inlining the same program is rejected
   at the call. The alternative, leaving the marker on the cell, made annotated monadic code 75%
   slower.
+- **A helper compiled earlier decides.** A specialised helper is compiled once and reused. If the
+  first declaration that needs it keeps the array it passes, the helper's parameter is borrowed;
+  a later declaration that gives its array away gets the same helper, in which the caller holds
+  the array throughout, and is rejected. Declared in the other order it is accepted
+  (`keepFirst` and `moveSecond` in the tests). Both verdicts are right for the code that runs.
+  Making ownership part of what identifies a specialisation would remove the dependence.
+- **A `@*` parameter is owned, also where it is only read.** A function that only reads a unique
+  value should take it `@&`; with `@*` the caller gives it up. That is what the annotation says,
+  but it is a change from what the compiler would have inferred for the same function without it.
 - **The kept copy of an inlined function.** The compiler specialises a loop where an `@[inline]`
   function is expanded, but not in the copy of that function it keeps for calls it does not
   inline (as a function value, or from the interpreter). When an unused parameter is dropped the

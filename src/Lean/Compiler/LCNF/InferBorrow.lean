@@ -13,6 +13,7 @@ import Lean.Compiler.LCNF.MonadScope
 import Lean.Compiler.LCNF.FVarUtil
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.PrettyPrinter
+import Lean.Compiler.LCNF.Uniqueness.Owned
 import Std.Data.Iterators.Producers.Monadic.Array
 import Std.Data.Iterators.Combinators.Monadic.Zip
 
@@ -92,9 +93,12 @@ where
       match decl.value with
       | .code code =>
         let exported := isExport (← getEnv) decl.name
+        let owned := Uniqueness.ownedParams (← getEnv) decl.name
+        let params := (initParamsIfNotExported exported decl.params).mapIdx fun i p =>
+          if owned.contains i then { p with borrow := false } else p
         modify fun m =>
           { m with
-            map := m.map.insert (.decl decl.name) (initParamsIfNotExported exported decl.params),
+            map := m.map.insert (.decl decl.name) params,
             annotatedBorrows := decl.params.foldl (init := m.annotatedBorrows) fun acc p =>
               if p.borrow then acc.insert p.fvarId else acc
           }
