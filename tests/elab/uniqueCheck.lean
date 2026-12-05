@@ -37,3 +37,30 @@ structure Counter where
 #guard_msgs in
 def Counter.push (c : @* Counter) (v : Nat) : @* Counter :=
   { c with buf := c.buf.push v, n := c.n + 1 }
+
+/-! Two holes found late: an out-of-range `xs[i]!`, and a distrusted row still held. -/
+
+/--
+error: `firstRowBang` promises a unique result, but it is an element of `xss`, and a read with `[i]!` returns a shared default value when the index is out of range
+-/
+#guard_msgs in
+def firstRowBang (xss : @* Array (@* Array Nat)) : @* Array Nat := xss[0]!
+
+#guard_msgs in
+def firstRowProved (xss : @* Array (@* Array Nat)) (h : 0 < xss.size) : @* Array Nat := xss[0]
+
+@[noinline] def bumpRows (xss : @* Array (@* Array Nat)) : @* Array (@* Array Nat) := xss.map (bump · 0)
+
+/--
+error: `bumpRows` needs `xss` to be unique, but `a` still refers to an element of `xss`
+---
+error: `bump` needs `xs` to be unique, which here is an element of `xss`, but `a` still refers to an element of `xss`
+-/
+#guard_msgs in
+def heldTwo (xss : @* Array (@* Array Nat)) (i j : Nat) (hi : i < xss.size) (hj : j < xss.size) :
+    Nat :=
+  let a := xss[i]
+  let b := xss[j]
+  let k := b.size
+  let ys := bumpRows xss
+  ys.size + a.size + k
