@@ -45,7 +45,7 @@ with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
     for task, code, result, summary, out in pool.map(run, tasks):
         if result is None:
             broken += 1
-            print('BROKEN', task, out[-400:])
+            print('BROKEN', task, out[-2000:])
             continue
         results[task] = set(result['rejected'])
         total += count

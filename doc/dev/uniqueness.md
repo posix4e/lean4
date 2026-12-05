@@ -66,6 +66,37 @@ each tested by running programs (section 9):
 The check adds nothing to `Param`, `LetDecl` or `Signature`. Contracts are read from the declared
 types in the environment, which already carry the annotation as metadata, as `@&` does.
 
+### Which code is checked
+
+Declarations are compiled in batches (a declaration or a mutual block, with the helpers made for
+it). A batch is checked only if something in it *asks* for a unique value:
+
+- a declaration of the batch has a mark in its own type;
+- its code calls a function with `@*` in a parameter type, or holds a contract marker
+  (section 5) or a `claim%`;
+- its code calls a declaration recorded as asking. Every declaration whose compiled code asks
+  is recorded, so the property follows calls and survives inlining across modules.
+
+A function whose only marks are `@*` results or `@*?` does not make its callers ask: a promise
+is not a demand. So annotating allocators and in-place operations in the library does not turn
+every array program into checked code.
+
+A batch that asks for nothing is compiled exactly as it is without this feature, pass for pass.
+Section 11 compares the C produced for the standard library.
+
+For a checked batch the driver changes in one way. The per-group passes of the mono phase stop
+before `extractClosed` for every group, the check runs over the whole batch, and then each group
+continues. The check needs a declaration together with its helpers before constants are hoisted
+out of any of them.
+
+### Functions that are always inlined
+
+An `@[inline]` or specialisable function has no compiled form that its callers use, so it is not
+checked on its own. Its contract markers travel with its body and are checked where the body ends
+up. A wrong contract on such a function is reported at its uses, not at its definition. Where a
+call of one survives, its saved body is followed like that of a helper; if the body is not
+available, its `@*` parameters are still demanded and its result is not trusted.
+
 Consequence for error messages: LCNF has no source positions, so an error names the declaration
 and the binder. Under `compiler.postponeCompile` the check runs in `leanir`, and the message goes
 to its standard error with no position at all. A design that wants editor diagnostics under
@@ -116,6 +147,14 @@ Specialised loop bodies, lifted lambdas and `_redArg` wrappers have no declared 
 checked declaration calls one, its body (as saved by `saveMono`) is analysed in the caller's
 state, with the parameters bound to the caller's trees. Nothing is stored about them.
 
+The compiler reuses such helpers: an identical lambda or loop specialisation made for an earlier
+declaration is called by a later one. Two consequences were found by testing. The helper's body
+has to be read where it is called, since nothing in the caller's own code shows the demand inside
+it (hence the record of declarations that ask, section 2). And saved code has its variables
+renumbered from 1, so a body from another batch is given fresh variables before it is read next
+to other code. Closed terms inside such a body were hoisted when its own batch was compiled, so
+they are shared.
+
 A helper that calls itself in tail position is treated as a loop: the parameter state is the
 merge over the entry and every back edge, iterated until it stops changing. The merge only ever
 coarsens a finite partition, so this terminates without fuel. A helper that recurses in any other
@@ -164,10 +203,14 @@ returning a view of the element position.
 
 ## 5. What the compiler does so that the annotation holds
 
-- **Owned.** `@*` and `@*?` parameters start owned in `InferBorrow`.
-- **Not merged.** `cse` and the `toLCNF` cache do not merge two calls of a function whose result
-  is `@*` or `@*?`. Merging two allocations is never a gain, and it would make
-  `let a := mkEmpty n; let b := mkEmpty n` one array.
+- **Not merged.** In a batch that asks for a unique value, `cse` and the `toLCNF` cache do not
+  merge two calls of a function whose result is `@*`, nor two calls of an array allocator.
+  Otherwise `let a := mkEmpty n; let b := mkEmpty n` is one array. Elsewhere merging is as before.
+- **Not reordered.** `floatLetIn` does not move a consuming call past a contract marker. With the
+  marker of an inlined function in the way, it would otherwise push the slot overwrite of
+  `Array.map` below the use of the element, and the element would have two holders at the marker.
+- **Not narrowed.** `reduceArity` leaves a declaration with marks in its type alone, so its
+  parameters still line up with its contract.
 - **Not hoisted, on demand.** The check records which `let`-bound values a successful demand
   relied on. `extractClosed` leaves those alone. Array literals that nobody needs unique stay
   constants, so code without annotations is compiled as before.
@@ -175,23 +218,31 @@ returning a view of the element position.
   `@*` result is returned through one. A marker is a demand, so a contract still binds after its
   function has been inlined into a caller. After the check, markers are removed.
 
-Not done yet: two *constructor* applications with equal arguments are still merged. A fix that
-needs no new compiler state is for the check to split such a value again when both uses demand
-it, since allocation is pure.
+Nothing was needed in `InferBorrow`: whether a `@*` parameter ends up owned or borrowed, the
+check's answer is about the caller's value, and the marker in the body is where the callee's
+side is tested.
+
+Not done: two *constructor* applications with equal arguments are still merged, so the merged
+value has two holders and a demand on either fails. That is sound and loses precision. The check
+could split such a value again when both uses demand it, since allocation is pure.
 
 ## 6. A run-time reading
 
 With `set_option compiler.unique.debug true` the markers are kept (`dbgTraceIfShared`, so a
 violated contract prints `shared RC uniq:<decl>/<binder>`), and `claim%` always keeps its own.
-The intended second half is to apply `markLinear` to arrays proved unique, so that a forced copy
-aborts with the existing backtrace under `LEAN_ABORT_ON_NONLINEAR`.
 
 This is how the design is tested: no accepted program may trip a marker.
+
+`markLinear` is not applied automatically. Its mark stays on the object for good, and a value
+that was `@*` for part of its life may later be shared legitimately (returned through an
+unannotated result, stored in a table). Marking every `@*` binder would abort such programs under
+`LEAN_ABORT_ON_NONLINEAR`. The two fit together by hand: `markLinear` on a value that is meant to
+stay unique for its whole life, `@*` on the signatures it passes through.
 
 ## 7. Library contracts
 
 Until `@*?` is written in `Init`, the contracts of the array primitives are a table inside the
-checker (`Uniqueness/Prims.lean`): which argument is the container, whether the result is fresh,
+checker (`primTable` in `Uniqueness/Contract.lean`): which argument is the container, whether the result is fresh,
 conditional, or a view of the element position, and which argument is stored into it. The table
 is trusted, as an `extern` is.
 

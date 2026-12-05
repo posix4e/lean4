@@ -307,7 +307,16 @@ def primTable : List (Name × Contract) := [
   (``ByteArray.copySlice,
     prim #[bytes .none, .plain, bytes .cond, .plain, .plain, .plain] (bytes .cond) (borrowed := #[0])),
   (``String.push, prim #[bytes .cond, .plain] (bytes .cond)),
-  (``String.append, prim #[bytes .cond, bytes .none] (bytes .cond) (borrowed := #[1]))
+  (``String.append, prim #[bytes .cond, bytes .none] (bytes .cond) (borrowed := #[1])),
+  -- The run-time linearity marks are the identity here. `markLinear` copies a shared array, and
+  -- the copy shares its elements with the original, so its result is unique only if its argument was.
+  (``Array.markLinear, prim #[.plain, arr .cond] (arr .cond)),
+  (``Array.propagateMark,
+    prim #[.plain, .plain, arr .none, .node .cond #[.tvar 1]] (.node .cond #[.tvar 1]) (borrowed := #[2])),
+  (``ByteArray.markLinear, prim #[bytes .cond] (bytes .cond)),
+  (``ByteArray.propagateMark, prim #[bytes .none, bytes .cond] (bytes .cond) (borrowed := #[0])),
+  (``String.markLinear, prim #[bytes .cond] (bytes .cond)),
+  (``String.propagateMark, prim #[bytes .none, bytes .cond] (bytes .cond) (borrowed := #[0]))
 ]
 
 def primContract? (declName : Name) : Option Contract :=
@@ -346,7 +355,7 @@ def getContract? (declName : Name) : CoreM (Option Contract) := do
 /-- Allocators of the built-in table: each call returns a new value. -/
 def isPrimAllocator (declName : Name) : Bool :=
   declName == ``Array.mkEmpty || declName == ``Array.emptyWithCapacity ||
-  declName == ``ByteArray.emptyWithCapacity
+  declName == ``Array.replicate || declName == ``ByteArray.emptyWithCapacity
 
 /--
 Whether each call of `declName` returns a value of its own, so that two identical calls must stay

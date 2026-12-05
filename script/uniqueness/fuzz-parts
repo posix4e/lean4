@@ -137,6 +137,12 @@ path=os.path.join(work, f'P{seed}{MODE}.lean')
 open(path,'w').write(src)
 p=subprocess.run([LEAN,'-DElab.inServer=true','-Dcompiler.postponeCompile=false',path],capture_output=True,text=True)
 out=p.stdout+p.stderr
+ran=len(set(re.findall(r'^== (\d+)',out,re.M)))
+if ran<N:
+    # The compiler stopped early; without this every program after that would count as accepted.
+    print(f'BROKEN seed {seed} {MODE}: exit status {p.returncode}, {ran} of {N} programs ran')
+    print(out[-1500:])
+    sys.exit(2)
 errlines={int(m.group(1)) for m in re.finditer(r'\.lean:(\d+):\d+: error: ',out)}
 rejected={k for k,(a,b) in spans.items() if any(a<=l<=b for l in errlines)}
 grej={k for k,(a,b) in gspans.items() if any(a<=l<=b for l in errlines)}
