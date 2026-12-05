@@ -115,9 +115,9 @@ structure CounterP where
 @[noinline] def bumpCs (cs : @* Array (@* CounterP)) : @* Array (@* CounterP) := cs.map (·.bumpBuf)
 
 /--
-error: `bumpCs` needs `cs` to be unique, but `buf` still refers to a field of an intermediate value
+error: `bumpCs` needs `cs` to be unique, but `buf` still refers to field `buf` of an intermediate value
 ---
-error: `CounterP.bumpBuf` needs `c` to be unique, which here is an element of `cs`, but `buf` still refers to a field of an intermediate value
+error: `CounterP.bumpBuf` needs `c` to be unique, which here is an element of `cs`, but `buf` still refers to field `buf` of an intermediate value
 -/
 #guard_msgs in
 def heldOne (cs : @* Array (@* CounterP)) (i : Nat) (hi : i < cs.size) : Nat :=
