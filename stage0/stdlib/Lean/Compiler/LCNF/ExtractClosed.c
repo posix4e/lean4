@@ -9690,7 +9690,7 @@ goto v_resetjp_2447_;
 v_resetjp_2447_:
 {
 uint8_t v_extractClosed_2450_; 
-v_extractClosed_2450_ = lean_ctor_get_uint8(v_a_2446_, sizeof(void*)*4 + 1);
+v_extractClosed_2450_ = lean_ctor_get_uint8(v_a_2446_, sizeof(void*)*4 + 2);
 lean_dec(v_a_2446_);
 if (v_extractClosed_2450_ == 0)
 {

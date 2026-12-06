@@ -11051,7 +11051,7 @@ goto v_resetjp_2996_;
 v_resetjp_2996_:
 {
 uint8_t v_resetReuse_2999_; 
-v_resetReuse_2999_ = lean_ctor_get_uint8(v_a_2995_, sizeof(void*)*4 + 2);
+v_resetReuse_2999_ = lean_ctor_get_uint8(v_a_2995_, sizeof(void*)*4 + 3);
 lean_dec(v_a_2995_);
 if (v_resetReuse_2999_ == 0)
 {

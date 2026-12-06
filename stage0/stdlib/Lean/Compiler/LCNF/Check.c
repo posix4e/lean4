@@ -535,7 +535,7 @@ goto v_resetjp_5_;
 v_resetjp_5_:
 {
 uint8_t v_checkTypes_8_; lean_object* v___x_9_; lean_object* v___x_11_; 
-v_checkTypes_8_ = lean_ctor_get_uint8(v_a_4_, sizeof(void*)*4);
+v_checkTypes_8_ = lean_ctor_get_uint8(v_a_4_, sizeof(void*)*4 + 1);
 lean_dec(v_a_4_);
 v___x_9_ = lean_box(v_checkTypes_8_);
 if (v_isShared_7_ == 0)

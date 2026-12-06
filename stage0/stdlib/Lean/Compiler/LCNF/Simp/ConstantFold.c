@@ -64346,8 +64346,8 @@ goto v___jp_21712_;
 }
 else
 {
-lean_dec(v_pre_21732_);
 lean_dec_ref_known(v_declName_21731_, 2);
+lean_dec(v_pre_21732_);
 lean_dec_ref_known(v_val_21727_, 3);
 lean_del_object(v___x_21729_);
 lean_del_object(v___x_21725_);
@@ -64356,8 +64356,8 @@ goto v___jp_21712_;
 }
 else
 {
-lean_dec_ref_known(v_val_21727_, 3);
 lean_dec(v_declName_21731_);
+lean_dec_ref_known(v_val_21727_, 3);
 lean_del_object(v___x_21729_);
 lean_del_object(v___x_21725_);
 goto v___jp_21712_;
