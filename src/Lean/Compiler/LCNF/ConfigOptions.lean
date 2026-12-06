@@ -22,6 +22,11 @@ structure ConfigOptions where
   -/
   smallThreshold : Nat := 1
   /--
+  Whether the batch being compiled asks for a unique value (`@*`), so that its uniqueness contracts
+  are checked. Not a user option: the driver sets it per batch.
+  -/
+  uniqueChecked : Bool := false
+  /--
   Maximum number of times a recursive definition tagged with `[inline]` can be recursively inlined before generating an
   error during compilation.
   -/
@@ -89,6 +94,7 @@ register_builtin_option compiler.reuse : Bool := {
 def ConfigOptions.pinned (cfg : ConfigOptions) : ConfigOptions :=
   let d : ConfigOptions := {}
   { cfg with
+    uniqueChecked := true
     smallThreshold := d.smallThreshold, maxRecInline := d.maxRecInline
     maxRecInlineIfReduce := d.maxRecInlineIfReduce, maxRecSpecialize := d.maxRecSpecialize }
 

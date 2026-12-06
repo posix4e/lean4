@@ -145,14 +145,14 @@ structure Cache where
   batchDemands? : Option Bool := none
   /-- Type definitions, by whether a mark is written in them or in the types they name. -/
   markedDefs : PHashMap Name Bool := {}
-  /-- Constants, by whether their type asks for a unique value. -/
-  typeDemands : PHashMap Name Bool := {}
   /-- Constants, by whether their type promises a unique value. -/
   uniqueResults : PHashMap Name Bool := {}
   deriving Inhabited
 
+-- `sync`: each batch is compiled on an environment branch of its own, and what one batch worked
+-- out about a declaration holds for the next. What a realization worked out is dropped.
 builtin_initialize cacheExt : EnvExtension Cache ←
-  registerEnvExtension (pure {}) (asyncMode := .local)
+  registerEnvExtension (pure {}) (asyncMode := .sync) (replay? := some fun _ _ _ s => s)
 
 mutual
 
@@ -451,16 +451,63 @@ partial def demandsUnique (type : Expr) : CoreM Bool := do
       if ((← getEnv).find? n).any (· matches .defnInfo ..) then mentionsMarkDeep type else return false
     | _ => return false
 
-/-- Whether a call of `declName` is a reason to check the code around it. -/
-def constDemands (declName : Name) : CoreM Bool := do
+/--
+The imported declarations that ask for a unique value: those recorded as asking where they were
+compiled (`demandExt`) and those whose recorded signature (`uniqueSigExt`) asks. Worked out once,
+when the imports are loaded, because the question is put for every call in every batch.
+-/
+builtin_initialize importedAskExt : PersistentEnvExtension Unit Unit NameSet ←
+  registerPersistentEnvExtension {
+    mkInitial := pure {}
+    addImportedFn := fun _ => ImportM.runCoreM do
+      let env ← getEnv
+      let mut s : NameSet := {}
+      for entries in (demandExt.toEnvExtension.getState env).importedEntries do
+        for n in entries do
+          s := s.insert n
+      for entries in (uniqueSigExt.toEnvExtension.getState env).importedEntries do
+        for (n, type) in entries do
+          if (← demandsUnique type) then s := s.insert n
+      return s
+    addEntryFn := fun s _ => s
+    exportEntriesFn := fun _ => #[]
+    asyncMode := .local
+  }
+
+/-- The declarations that ask for a unique value, as far as they are known when a batch is compiled. -/
+structure Asking where
+  imported : NameSet
+  /-- Declarations of this module recorded as asking. -/
+  tags : NameSet
+  /-- The recorded signatures of this module. -/
+  sigs : NameMap Expr
+
+def getAsking : CoreM Asking := do
   let env ← getEnv
-  if declName == ``dbgTraceIfShared || demandExt.isTagged env declName then return true
-  if let some b := (cacheExt.getState env).typeDemands.find? declName then return b
-  let b ← match env.find? declName with
-    | some info => demandsUnique (markedType env info)
-    | none => pure false
-  modifyEnv (cacheExt.modifyState · fun s => { s with typeDemands := s.typeDemands.insert declName b })
-  return b
+  return {
+    imported := importedAskExt.getState env
+    tags := demandExt.getState env
+    sigs := uniqueSigExt.getState (asyncMode := .sync) env }
+
+/-- `asks`, for all but the declarations of this module that have a recorded signature. -/
+def Asking.asksPlain (a : Asking) (declName : Name) : Bool :=
+  declName == ``dbgTraceIfShared || a.imported.contains declName || a.tags.contains declName
+
+/-- Whether a call of `declName` is a reason to check the code around it. -/
+def Asking.asks (a : Asking) (declName : Name) : CoreM Bool := do
+  if a.asksPlain declName then return true
+  match a.sigs.find? declName with
+  | some type => demandsUnique type
+  | none => return false
+
+/-- Whether `e` names a declaration that asks. -/
+def Asking.asksIn (a : Asking) (e : Expr) : CoreM Bool := do
+  let plain := e.find? fun
+    | .const n _ => a.asksPlain n
+    | _ => false
+  if plain.isSome then return true
+  if a.sigs.isEmpty then return false
+  e.getUsedConstants.anyM a.asks
 
 def setBatch (declNames : Array Name) : CoreM Unit :=
   modifyEnv (cacheExt.modifyState · fun s => { s with batch := declNames, batchDemands? := none })
@@ -474,6 +521,7 @@ def batchDemands : CoreM Bool := do
   let env ← getEnv
   let cache := cacheExt.getState env
   if let some b := cache.batchDemands? then return b
+  let asking ← getAsking
   let mut b := false
   for n in cache.batch do
     let some info := env.find? (Compiler.mkUnsafeRecName n) <|> env.find? n | continue
@@ -481,7 +529,7 @@ def batchDemands : CoreM Bool := do
       b := true
       break
     if let some value := info.value? (allowOpaque := true) then
-      if (← value.getUsedConstants.anyM constDemands) then
+      if (← asking.asksIn value) then
         b := true
         break
   modifyEnv (cacheExt.modifyState · fun s => { s with batchDemands? := some b })

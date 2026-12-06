@@ -109,6 +109,12 @@ def Declaration.takeUniqueMarks (decl : Declaration) : Declaration × Array (Nam
     if val.type.hasUniqueMarks then (.thmDecl { val with type := val.type.eraseUniqueMarks }, #[]) else (decl, #[])
   | .axiomDecl val =>
     if val.type.hasUniqueMarks then (.axiomDecl { val with type := val.type.eraseUniqueMarks }, #[]) else (decl, #[])
+  | .inductDecl _ _ types _ =>
+    -- A constructor keeps the marks of its fields in its type. It is recorded as well, so that
+    -- everything with a mark can be found without reading types.
+    (decl, types.foldl (init := #[]) fun acc type =>
+      type.ctors.foldl (init := acc) fun acc ctor =>
+        if ctor.type.hasUniqueMarks then acc.push (ctor.name, ctor.type) else acc)
   | _ => (decl, #[])
 
 end Lean

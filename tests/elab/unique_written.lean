@@ -169,3 +169,17 @@ info: [Array.emptyWithCapacity,
   let names := env.constants.map₁.fold (init := #[]) fun acc n _ =>
     if (uniqueSigExt.find? env n).isSome then acc.push n else acc
   logInfo m!"{names.qsort Name.lt}"
+
+/-!
+A mark on a structure field stays in the type of the constructor, and that type is recorded like
+a signature.
+-/
+structure Holder where
+  buf : @* ByteArray
+
+/-- info: Holder.mk : ([mdata unique:true] ByteArray) → Holder -/
+#guard_msgs in #eval sig ``Holder.mk
+
+/-- info: true -/
+#guard_msgs in
+#eval show CoreM Bool from return (uniqueSigExt.find? (← getEnv) ``Holder.mk).isSome

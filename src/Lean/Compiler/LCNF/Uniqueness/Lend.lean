@@ -67,6 +67,10 @@ structure State where
   /-- Variables that are a parameter or a tracked part of one, with the parameter's index. -/
   derived : FVarIdMap Nat := {}
   kept : Array Bool
+  /-- How many of `kept` are still false. -/
+  left : Nat
+  /-- Whether an answer that is still a guess (`lendsAt`'s `assumed`) was used. -/
+  guessed : Bool := false
   /-- Whether constructor allocations are followed too, each with an index after the parameters'. -/
   allocs : Bool := false
   /-- Values built from literals alone, which `extractClosed` turns into constants. -/
@@ -76,7 +80,8 @@ abbrev M := ReaderT (NameMap (Array Bool)) <| StateRefT State CompilerM
 
 private def keep (fvarId : FVarId) : M Unit := do
   if let some p := (← get).derived.get? fvarId then
-    modify fun s => { s with kept := s.kept.set! p true }
+    modify fun s =>
+      if s.kept[p]! then s else { s with kept := s.kept.set! p true, left := s.left - 1 }
 
 private def keepArg (arg : Arg .pure) : M Unit := do
   if let .fvar fvarId := arg then keep fvarId
@@ -101,9 +106,15 @@ private def trackAlloc (decl : LetDecl .pure) (ctor : ConstructorVal) (args : Ar
 private def visitLet (decl : LetDecl .pure) : M Unit := do
   match decl.value with
   | .const declName _ args =>
+    let s ← get
+    -- Where no argument is a parameter or a part of one, the call says nothing about them.
+    unless s.allocs || (args.any fun
+        | .fvar fvarId => s.derived.contains fvarId
+        | _ => false) do
+      return ()
     if let some (.ctorInfo ctor) := (← getEnv).find? declName then
       args.forM keepArg
-      if (← get).allocs then trackAlloc decl ctor args
+      if s.allocs then trackAlloc decl ctor args
     else if let some c ← trustedContract? declName then
       for h : i in *...args.size do
         let .fvar fvarId := args[i] | continue
@@ -114,6 +125,7 @@ private def visitLet (decl : LetDecl .pure) : M Unit := do
         else if (← get).derived.contains fvarId then
           unless c.borrowed[i]?.getD false do keep fvarId
     else
+      if (← read).contains declName then modify fun s => { s with guessed := true }
       for h : i in *...args.size do
         if let .fvar fvarId := args[i] then
           if (← get).derived.contains fvarId then
@@ -125,17 +137,22 @@ private def visitLet (decl : LetDecl .pure) : M Unit := do
 
 private partial def visit (code : Code .pure) : M Unit := do
   match code with
-  | .let decl k => visitLet decl; visit k
+  | .let decl k =>
+    let s ← get
+    -- Once every parameter is kept there is nothing left to learn.
+    if s.left == 0 && !s.allocs then return ()
+    visitLet decl; visit k
   | .fun decl k =>
     -- A local function may capture anything in scope.
-    modify fun s => { s with kept := s.kept.map fun _ => true }
+    modify fun s => { s with kept := s.kept.map fun _ => true, left := 0 }
     visit decl.value; visit k
   | .jp decl k => visit decl.value; visit k
   | .jmp _ args => args.forM keepArg
   | .return fvarId => keep fvarId
   | .unreach _ => return ()
   | .cases c =>
-    let layout? ← getLayout? c.typeName
+    -- The fields of a value that is no part of a parameter are none either.
+    let layout? ← if (← get).derived.contains c.discr then getLayout? c.typeName else pure none
     for alt in c.alts do
       match alt with
       | .alt ctorName params k =>
@@ -148,12 +165,14 @@ private partial def visit (code : Code .pure) : M Unit := do
         visit k
       | .default k => visit k
 
-def analyse (decl : Decl .pure) (assumed : NameMap (Array Bool)) : CompilerM (Array Bool) := do
-  let .code code := decl.value | return decl.params.map fun _ => false
+/-- The answer for `decl`, and whether it rests on a guess in `assumed`. -/
+def analyse (decl : Decl .pure) (assumed : NameMap (Array Bool)) : CompilerM (Array Bool × Bool) := do
+  let .code code := decl.value | return (decl.params.map fun _ => false, false)
   let derived := decl.params.size.fold (init := ({} : FVarIdMap Nat)) fun i _ m =>
     m.insert decl.params[i].fvarId i
-  let (_, s) ← (visit code).run assumed |>.run { derived, kept := decl.params.map fun _ => false }
-  return s.kept.map (!·)
+  let (_, s) ← (visit code).run assumed |>.run
+    { derived, kept := decl.params.map fun _ => false, left := decl.params.size }
+  return (s.kept.map (!·), s.guessed)
 
 /--
 The constructor allocations of `decl` that are not constants, and how many of them the function
@@ -163,7 +182,8 @@ def allocStats (decl : Decl .pure) : CompilerM (Nat × Nat) := do
   let .code code := decl.value | return (0, 0)
   let n := decl.params.size
   let derived := n.fold (init := ({} : FVarIdMap Nat)) fun i _ m => m.insert decl.params[i].fvarId i
-  let (_, s) ← (visit code).run {} |>.run { derived, kept := decl.params.map fun _ => false, allocs := true }
+  let (_, s) ← (visit code).run {} |>.run
+    { derived, kept := decl.params.map fun _ => false, left := n, allocs := true }
   let sites := s.kept.extract n s.kept.size
   return (sites.size, (sites.filter (!·)).size)
 
@@ -175,14 +195,18 @@ def computeLends (decls : Array (Decl .pure)) : CompilerM Unit := do
   let mut assumed : NameMap (Array Bool) := {}
   for decl in decls do
     assumed := assumed.insert decl.name (decl.params.map fun _ => true)
-  let mut changed := true
-  while changed do
-    changed := false
+  let mut again := true
+  while again do
+    let mut changed := false
+    let mut guessed := false
     for decl in decls do
-      let bits ← Lend.analyse decl assumed
+      let (bits, g) ← Lend.analyse decl assumed
+      guessed := guessed || g
       if assumed.find? decl.name != some bits then
         assumed := assumed.insert decl.name bits
         changed := true
+    -- An answer that used no guess does not move when the guesses do.
+    again := changed && guessed
   for decl in decls do
     unless decl.value matches .code .. do continue
     if let some bits := assumed.find? decl.name then

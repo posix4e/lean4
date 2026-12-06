@@ -95,8 +95,8 @@ def inlineCandidate? (e : LetValue .pure) : SimpM (Option InlineCandidateInfo) :
       if decl.noinlineAttr then return false
       -- Where uniqueness is checked, a verdict must not turn on a size threshold: a function is
       -- expanded there only if its declaration says so.
-      if (← getEnv).contains decl.name && (← Uniqueness.batchDemands) then return false
-      isSmall code
+      unless (← isSmall code) do return false
+      return !((← getConfig).uniqueChecked && (← getEnv).contains decl.name)
     unless (← shouldInline) do return none
     /- check arity -/
     let arity := decl.getArity
