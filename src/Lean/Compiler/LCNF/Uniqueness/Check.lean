@@ -350,6 +350,29 @@ where
     | .return y => return hasVar scalars y
     | _ => return false
 
+/--
+A bound on how many tracked values can be nested in a value of this type: one for the value, the
+deepest of its type arguments, and the deepest of its fields declared `@*`. A type inside itself
+counts once, as it does where a contract is read.
+-/
+private partial def typeDepth (type : Expr) (stack : List Name := []) : CoreM Nat := do
+  let type := type.consumeMData
+  let .const n _ := type.getAppFn | return 0
+  let mut d := 0
+  for a in type.getAppArgs do
+    d := max d (← typeDepth a stack)
+  if stack.contains n then return 1 + d
+  let some layout ← getLayout? n | return 1 + d
+  let mut own := 0
+  for (ctorName, fieldIdx) in layout.marked do
+    let some (.ctorInfo ctor) := (← getEnv).find? ctorName | continue
+    let mut t := ctor.type
+    for _ in *...(ctor.numParams + fieldIdx) do
+      t := t.bindingBody!
+    if t.isForall then
+      own := max own (← typeDepth t.bindingDomain! (n :: stack))
+  return 1 + d + own
+
 private def kidAt (sh : Shape) (i : Nat) : Shape :=
   match sh with
   | .node _ kids => kids[i]?.getD .shared
@@ -610,6 +633,13 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
   let saved ← get
   let mut entry := bindParams saved.cur
   let mut result? : Option RShape := none
+  -- A loop may not nest tracked values deeper than its types say or than what it was entered
+  -- with. That is what makes the states it can reach finitely many.
+  let mut limits := #[]
+  for p in decl.params do
+    limits := limits.push (max (← typeDepth p.type) (entry.shape p.fvarId).depth)
+  let resultDepth ← typeDepth decl.type.getForallBody
+  let mut resultLimit? : Option Nat := none
   repeat
     modify fun s => { s with
       cur := entry, errors := saved.errors, relied := saved.relied, exits := #[], backs := saved.backs
@@ -621,13 +651,20 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
     let st ← get
     let backs := st.backs.filterMap fun (n, s) => if n == h then some s else none
     if backs.isEmpty then break
-    let entry' := mergeStates (#[entry] ++ backs) vars
-    let result' := if !st.asked.contains h then result? else
-      st.exits.foldl (init := result?) fun acc (s, r) =>
+    let mut entry' := mergeStates (#[entry] ++ backs) vars
+    for hp : i in *...decl.params.size do
+      let (sh, s) := entry'.cut (entry'.shape decl.params[i].fvarId) limits[i]!
+      entry' := { s with shapes := s.shapes.insert decl.params[i].fvarId sh }
+    let mut result' := result?
+    if st.asked.contains h then
+      for (s, r) in st.exits do
         let sh := s.shape r
         let hs := (outer.toArray.map s.shape).push sh |>.filter (· matches .node ..)
         let new := RShape.ofShape s hs sh
-        some (match acc with | some old => old.join new | none => new)
+        let limit := resultLimit?.getD (max resultDepth new.depth)
+        resultLimit? := some limit
+        let new := new.cut limit
+        result' := some (match result' with | some old => old.join new | none => new)
     let sameResult := match result?, result' with
       | none, none => true
       | some a, some b => a.same b

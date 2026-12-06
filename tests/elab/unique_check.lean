@@ -846,3 +846,52 @@ info: 3
 -/
 #guard_msgs in
 #eval useKeepI 2
+
+/-!
+## Loops that nest a value deeper at every turn
+
+A loop may not nest tracked values deeper than its types say or than what it was entered with, so
+the check comes to an end without a bound of its own. A type inside itself counts once.
+-/
+inductive Chain where
+  | nil
+  | cons (head : @* ByteArray) (tail : @* Chain)
+
+@[noinline] def Chain.len : (c : @& Chain) → Nat
+  | .nil => 0
+  | .cons _ t => t.len + 1
+
+@[noinline] def Chain.first (c : @* Chain) : @* ByteArray :=
+  match c with
+  | .nil => mkB 0
+  | .cons h _ => put h 9
+
+@[specialize] partial def buildChain (f : Nat → UInt8) (c : Chain) (n : Nat) : Chain :=
+  if n == 0 then c else buildChain f (.cons ((mkB n).push (f n)) c) (n - 1)
+
+def useChain (n : Nat) : Nat :=
+  (buildChain (fun _ => 1) .nil n).first.size
+
+/-- info: 3 -/
+#guard_msgs in
+#eval useChain 20
+
+/-! The loop keeps the chain it was given, so what comes back is not the only holder of it. -/
+/--
+error: `Chain.first` needs `c` unique (`@*`), but in `keepChain` the value passed may have another reference
+-/
+#guard_msgs in
+def keepChain (n : Nat) : Nat :=
+  let c := Chain.cons (mkB n) .nil
+  (buildChain (fun _ => 1) c n).first.size + c.len
+
+/-! A type that changes at every turn: the pair of the pair of the pair. -/
+@[specialize] partial def nest {α : Type} (f : Nat → UInt8) (b : ByteArray) (x : α) (n : Nat) : ByteArray :=
+  if n == 0 then put b (f 0) else nest f b (x, x) (n - 1)
+
+def useNest (n : Nat) : Nat :=
+  (nest (fun _ => 1) (mkB n) (mkB n) n).size
+
+/-- info: 2 -/
+#guard_msgs in
+#eval useNest 20

@@ -141,12 +141,28 @@ where
 
 end PState
 
+/-- How many tracked values are nested in `sh`. -/
+partial def Shape.depth : Shape → Nat
+  | .node _ kids => 1 + kids.foldl (fun d k => max d k.depth) 0
+  | _ => 0
+
+/--
+`sh` with nothing tracked below `limit` levels. What was there has a holder the state no longer
+describes, so it counts as escaped.
+-/
+partial def PState.cut (s : PState) (sh : Shape) (limit : Nat) : Shape × PState :=
+  match sh with
+  | .node t kids =>
+    if limit == 0 then (.shared, s.escape sh) else
+      let (kids, s) := kids.foldl (init := (#[], s)) fun (acc, s) k =>
+        let (k, s) := s.cut k (limit - 1)
+        (acc.push k, s)
+      (.node t kids, s)
+  | sh => (sh, s)
+
 /-! ## Merging the states that reach one program point -/
 
 namespace Merge
-
-/-- Shapes deeper than this are forgotten at a merge, so a loop cannot grow one for ever. -/
-def maxDepth : Nat := 12
 
 structure St where
   out : PState := {}
@@ -165,10 +181,10 @@ private partial def lose (states : Array PState) (i : Nat) : Shape → M Unit
   | _ => return ()
 
 /-- One position, as each incoming state sees it. -/
-partial def position (states : Array PState) (shs : Array Shape) (depth : Nat) : M Shape := do
+partial def position (states : Array PState) (shs : Array Shape) : M Shape := do
   if shs.all (· matches .bot) then
     return .bot
-  if depth > maxDepth || shs.any (· matches .shared) then
+  if shs.any (· matches .shared) then
     for h : i in *...shs.size do lose states i shs[i]
     return .shared
   let t ← modifyGet fun s => let (t, out) := s.out.fresh; (t, { s with out })
@@ -190,7 +206,7 @@ partial def position (states : Array PState) (shs : Array Shape) (depth : Nat) :
     let col := shs.map fun
       | .node _ ks => ks[j]?.getD .bot
       | sh => sh
-    kids := kids.push (← position states col (depth + 1))
+    kids := kids.push (← position states col)
   return .node t kids
 
 end Merge
@@ -204,7 +220,7 @@ def mergeStates (states : Array PState) (vars : Array FVarId) : PState :=
   let go : Merge.M Unit := do
     for x in vars do
       if (← get).out.shapes.contains x then continue
-      let sh ← Merge.position states (states.map (·.shape x)) 0
+      let sh ← Merge.position states (states.map (·.shape x))
       modify fun s => { s with out.shapes := s.out.shapes.insert x sh }
   let ((), s) := go.run { seen := states.map fun _ => {}, lost := states.map fun _ => #[] }
   let out := states.size.fold (init := s.out) fun i _ out =>
@@ -254,15 +270,25 @@ inductive RShape where
 namespace RShape
 
 /-- `hs` are the shapes that hold a reference when the helper returns `sh`, `sh` among them. -/
-partial def ofShape (s : PState) (hs : Array Shape) (sh : Shape) (depth : Nat := 0) : RShape :=
+partial def ofShape (s : PState) (hs : Array Shape) (sh : Shape) : RShape :=
   match sh with
   | .bot => .bot
   | .shared => .shared
   | .node t kids =>
     let r := s.find t
     let tok := s.toks[r]!
-    if depth > Merge.maxDepth || tok.escaped || hs.foldl (init := 0) (fun n h => n + s.count r h) != 1 then .shared
-    else .node tok.cond tok.sites (kids.map (ofShape s hs · (depth + 1)))
+    if tok.escaped || hs.foldl (init := 0) (fun n h => n + s.count r h) != 1 then .shared
+    else .node tok.cond tok.sites (kids.map (ofShape s hs ·))
+
+partial def depth : RShape → Nat
+  | .node _ _ kids => 1 + kids.foldl (fun d k => max d k.depth) 0
+  | _ => 0
+
+/-- `r` with nothing tracked below `limit` levels. -/
+partial def cut (r : RShape) (limit : Nat) : RShape :=
+  match r with
+  | .node c sites kids => if limit == 0 then .shared else .node c sites (kids.map (·.cut (limit - 1)))
+  | r => r
 
 partial def join : RShape → RShape → RShape
   | .bot, x | x, .bot => x
