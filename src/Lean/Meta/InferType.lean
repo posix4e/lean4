@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Data.LBool
 public import Lean.Meta.Basic
+public import Lean.Compiler.BorrowedAnnotation
 import Init.Data.Range.Polymorphic.Iterators
 
 public section
@@ -113,6 +114,11 @@ def inferAppType (f : Expr) (args : Array Expr) : MetaM Expr := do
       match (← whnf <| fType.instantiateBetaRevRange j i args) with
       | Expr.forallE _ _ b _ => j := i; fType := b
       | _ => throwFunctionExpected <| mkAppRange f 0 (i+1) args
+  if fType.isMData then
+    fType := fType.dropInferredUniqueMarks
+  else if fType.isForall && f.isConst then
+    -- A partial application: what is left of the signature is the type of a function value.
+    fType := fType.eraseUniqueMarks
   return fType.instantiateBetaRevRange j args.size args
 
 def throwIncorrectNumberOfLevels {α} (constName : Name) (us : List Level) : MetaM α :=
@@ -173,7 +179,7 @@ def inferProjType (structName : Name) (idx : Nat) (e : Expr): MetaM Expr := do
       | _ => failed ()
     ctorType ← whnf ctorType
     match ctorType with
-    | .forallE _ d _ _ => return d.consumeTypeAnnotations
+    | .forallE _ d _ _ => return d.consumeTypeAnnotations.dropInferredUniqueMarks
     | _                => failed ()
 
 def throwTypeExpected {α} (type : Expr) : MetaM α :=

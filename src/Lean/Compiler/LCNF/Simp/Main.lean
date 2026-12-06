@@ -12,6 +12,7 @@ public import Lean.Compiler.LCNF.Simp.Used
 public import Lean.Compiler.LCNF.Simp.DefaultAlt
 public import Lean.Compiler.LCNF.Simp.SimpValue
 public import Lean.Compiler.LCNF.Simp.ConstantFold
+import Lean.Compiler.LCNF.Uniqueness.Tag
 
 public section
 
@@ -236,6 +237,10 @@ partial def simp (code : Code .pure) : SimpM (Code .pure) := withIncRecDepth do
       eraseLetDecl decl
       simp k
     else if let some decls ← ConstantFold.foldConstants decl then
+      markSimplified
+      let k ← simp k
+      attachCodeDecls decls k
+    else if let some decls ← Uniqueness.pushMarker? decl then
       markSimplified
       let k ← simp k
       attachCodeDecls decls k

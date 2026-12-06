@@ -529,6 +529,29 @@ Please see https://lean-lang.org/doc/reference/latest/find/?domain=Verso.Genre.M
 -/
 @[builtin_term_parser] def borrowed   := leading_parser
   "@& " >> termParser leadPrec
+/--
+Indicates that a value has exactly one reference: on a parameter the caller's obligation, on a
+result the function's promise, on a structure field or a type argument a property of the part
+whenever the value that holds it is unique.
+
+From the perspective of Lean's type system, this annotation has no effect. The compiler checks it.
+-/
+@[builtin_term_parser] def unique   := leading_parser
+  "@* " >> termParser leadPrec
+/--
+The conditional form of `@*`: a function promises its `@*?` results to callers that pass a unique
+value to every `@*?` parameter, and promises nothing to the others.
+-/
+@[builtin_term_parser] def uniqueIf := leading_parser
+  "@*? " >> termParser leadPrec
+/--
+`claim% "name" x` is `x`, claimed to have exactly one reference at this point.
+
+The uniqueness check takes the claim on trust. The claim is tested when the program runs: it
+prints `shared RC claim:name` if it is false.
+-/
+@[builtin_term_parser] def claim := leading_parser:maxPrec
+  "claim% " >> strLit >> ppSpace >> termParser maxPrec
 /-- A literal of type `Name`. -/
 @[builtin_term_parser] def quotedName := leading_parser nameLit
 /--

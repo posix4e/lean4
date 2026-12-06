@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.FVarUtil
 public import Lean.Compiler.LCNF.PassManager
 import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.Uniqueness.Contract
 
 public section
 
@@ -127,21 +128,43 @@ def initialDecisions (cs : Cases .pure) : BaseFloatM (Std.HashMap FVarId Decisio
   let typeName := cs.typeName
   if typeName == ``EST.Out || typeName == ``ST.Out then
     return Std.HashMap.ofList <| (← read).decls.map fun decl => (decl.fvarId, .dont)
-  (map, _) ← (← read).decls.foldlM (init := (map, owned)) fun (acc, owned) val => do
+  -- The declarations are visited last to first. `afterMarker` says that a contract marker of a
+  -- `@*` binder (`dbgTraceIfShared`) comes later in the block.
+  (map, _, _) ← (← read).decls.foldlM (init := (map, owned, false)) fun (acc, owned, afterMarker) val => do
     if let .let decl := val then
       if (← ignore? decl) then
-        return (acc.insert decl.fvarId .dont, owned)
+        return (acc.insert decl.fvarId .dont, owned, afterMarker)
+      if decl.value matches .const ``dbgTraceIfShared .. then
+        let (_, owned) ← (visitDecl (← getEnv) val).run owned
+        return (acc.insert decl.fvarId .unknown, owned, true)
+      -- A value is unique at a marker only if every use written before the marker has happened
+      -- by then: overwriting an array slot is what leaves the element read from it with one
+      -- reference, and the last read of an array is what lets it be released.
+      if afterMarker && (← readsRef decl.value) then
+        let (_, owned) ← (visitDecl (← getEnv) val).run owned
+        return (acc.insert decl.fvarId .dont, owned, afterMarker)
     let (dont, owned) ← (visitDecl (← getEnv) val).run owned
     if dont then
-      return (acc.insert val.fvarId .dont, owned)
+      return (acc.insert val.fvarId .dont, owned, afterMarker)
     else
-      return (acc.insert val.fvarId .unknown, owned)
+      return (acc.insert val.fvarId .unknown, owned, afterMarker)
 
   if map.contains cs.discr then
     map := map.insert cs.discr .dont
   (_, map) ← goCases cs |>.run map
   return map
 where
+  readsRef (value : LetValue .pure) : CompilerM Bool := do
+    let ofArgs (args : Array (Arg .pure)) := args.filterMap fun
+      | .fvar x => some x
+      | _ => none
+    let vars := match value with
+      | .const _ _ args => ofArgs args
+      | .fvar f args => (ofArgs args).push f
+      | .proj _ _ x => #[x]
+      | .lit _ | .erased => #[]
+    vars.anyM fun x => return !Uniqueness.isScalarType (← getType x)
+
   visitDecl (env : Environment) (value : CodeDecl .pure) : StateRefT (Std.HashSet FVarId) CompilerM Bool := do
     match value with
     | .let decl => visitLetValue env decl.value

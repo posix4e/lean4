@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.ToExpr
 public import Lean.Compiler.LCNF.PassManager
 public import Lean.Compiler.NeverExtractAttr
+import Lean.Compiler.LCNF.Uniqueness.Contract
 
 public section
 
@@ -50,8 +51,11 @@ def replaceFun (decl : FunDecl .pure) (fvarId : FVarId) : M Unit := do
 
 def hasNeverExtract (v : LetValue .pure) : CompilerM Bool :=
   match v with
-  | .const declName .. =>
-    return hasNeverExtractAttribute (← getEnv) declName
+  | .const declName .. => do
+    let env ← getEnv
+    if hasNeverExtractAttribute env declName then return true
+    -- Two calls with a unique result are two values, even when the calls are identical.
+    Uniqueness.batchDemands <&&> Uniqueness.hasUniqueResult declName
   | .lit _ | .erased | .proj .. | .fvar .. =>
     return false
 
@@ -70,6 +74,11 @@ where
     | .let decl k =>
       let decl ← normLetDecl decl
       if (← hasNeverExtract decl.value) then
+        if (← isTracingEnabledFor `Compiler.unique.count) then
+          if let .const declName .. := decl.value then
+            if !hasNeverExtractAttribute (← getEnv) declName then
+              -- Two lines with the same key are two calls that stay apart only for uniqueness.
+              addTrace `Compiler.unique.count m!"apart {decl.value.toExpr.hash} {declName}"
         return code.updateLet! decl (← go k)
       else
         -- We only apply CSE to pure code

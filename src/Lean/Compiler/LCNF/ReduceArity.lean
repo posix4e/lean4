@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.Internalize
+import Lean.Compiler.LCNF.Uniqueness.Contract
 
 public section
 
@@ -159,6 +160,10 @@ def Decl.reduceArity (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := do
   | .code code =>
     if decl.params.isEmpty then
       return #[decl]
+    -- A `@*` contract speaks of the parameters by position, so they all stay.
+    if let some info := (← getEnv).find? decl.name then
+      if (← Uniqueness.mentionsMarkDeep (markedType (← getEnv) info)) then
+        return #[decl]
     let used ← collectUsedParams decl
     if used.size == decl.params.size then
       -- Do nothing if all params were used

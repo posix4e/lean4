@@ -30,6 +30,7 @@ public import Lean.Compiler.LCNF.CoalesceRC
 public import Lean.Compiler.LCNF.Toposort
 public import Lean.Compiler.LCNF.ExpandResetReuse
 public import Lean.Compiler.LCNF.SimpleGroundExpr
+public import Lean.Compiler.LCNF.Uniqueness.Instrument
 
 public section
 
@@ -91,6 +92,7 @@ open Pass
 
 def builtinPassManager : PassManager := {
   basePasses := #[
+    Uniqueness.instrument,
     init,
     pullInstances,
     cse (shouldElimFunDecls := false),

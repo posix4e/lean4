@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.Simp.SimpM
+import Lean.Compiler.LCNF.Uniqueness.Contract
 
 public section
 
@@ -92,6 +93,9 @@ def inlineCandidate? (e : LetValue .pure) : SimpM (Option InlineCandidateInfo) :
       -- TODO: check inlining quota
       if decl.inlineAttr || decl.inlineIfReduceAttr then return true
       if decl.noinlineAttr then return false
+      -- Where uniqueness is checked, a verdict must not turn on a size threshold: a function is
+      -- expanded there only if its declaration says so.
+      if (← getEnv).contains decl.name && (← Uniqueness.batchDemands) then return false
       isSmall code
     unless (← shouldInline) do return none
     /- check arity -/

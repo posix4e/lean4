@@ -10,6 +10,7 @@ public import Lean.Compiler.CSimpAttr
 public import Lean.Compiler.ImplementedByAttr
 public import Lean.Compiler.LCNF.Bind
 public import Lean.Compiler.NeverExtractAttr
+import Lean.Compiler.LCNF.Uniqueness.Contract
 import Lean.Meta.CasesInfo
 import Lean.Meta.WHNF
 import Lean.Compiler.NoncomputableAttr
@@ -613,7 +614,13 @@ where
       | .lit lit     => visitLit lit
       | .fvar fvarId => if (← get).toAny.contains fvarId then pure .erased else pure (.fvar fvarId)
       | .forallE .. | .mvar .. | .bvar .. | .sort ..  => unreachable!
-    modify fun s => if s.shouldCache then { s with cache := s.cache.insert key r } else s
+    -- Two calls with a unique result are two values, even when the calls are identical.
+    let uniqueResult ← match e.getAppFn with
+      | .const declName _ =>
+        liftM (m := CoreM) (Uniqueness.batchDemands <&&> Uniqueness.hasUniqueResult declName)
+      | _ => pure false
+    modify fun s =>
+      if s.shouldCache && !uniqueResult then { s with cache := s.cache.insert key r } else s
     return r
 
   visit (e : Expr) : M (Arg .pure) := withIncRecDepth do

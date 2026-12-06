@@ -34,7 +34,13 @@ def isJpCases? (decl : FunDecl .pure) : CompilerM (Option Nat) := do
     let rec go (code : Code .pure) (prefixSize : Nat) : Option Nat :=
       if prefixSize > small then none else
       match code with
-      | .let _ k => go k (prefixSize + 1) /- TODO: we should have uniform heuristics for estimating the size. -/
+      | .let decl k =>
+        -- A `@*` contract marker and its tag are removed before code generation: they have no size.
+        let free := match decl.value with
+          | .const ``dbgTraceIfShared .. => true
+          | .lit (.str s) => s.startsWith "uniq:"
+          | _ => false
+        go k (if free then prefixSize else prefixSize + 1) /- TODO: we should have uniform heuristics for estimating the size. -/
       | .cases c => decl.params.findIdx? fun param => c.discr == param.fvarId
       | _ => none
     return go decl.value 0
