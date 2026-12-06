@@ -30,8 +30,8 @@ Examples:
 * `"abc".push 'd' = "abcd"`
 * `"".push 'a' = "a"`
 -/
-@[extern "lean_string_push", expose, implicit_reducible]
-def push : String → Char → String
+@[extern "lean_string_push", unique_prim, expose, implicit_reducible]
+def push : (@*? String) → Char → @*? String
   | ⟨b, h⟩, c => ⟨b.append (List.utf8Encode [c]), ?pf⟩
 where finally
   have ⟨m, hm⟩ := h

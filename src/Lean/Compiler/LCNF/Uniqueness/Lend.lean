@@ -33,6 +33,13 @@ builtin_initialize lendExt : MapDeclarationExtension (Array Bool) ←
 def getLends? (declName : Name) : CoreM (Option (Array Bool)) :=
   return lendExt.find? (← getEnv) declName
 
+/-- Whether binder `i` of a declared type is written `@&`. -/
+private def borrowedBinder : Expr → Nat → Bool
+  | .forallE _ d _ _, 0 => (annotation? `borrowed d).isSome
+  | .forallE _ _ b _, i + 1 => borrowedBinder b i
+  | .mdata _ e, i => borrowedBinder e i
+  | _, _ => false
+
 /--
 Whether parameter `i` of `declName` keeps nothing. `assumed` holds the current guess for
 declarations whose answer is being computed.
@@ -49,8 +56,7 @@ def lendsAt (assumed : NameMap (Array Bool)) (declName : Name) (i : Nat) : CoreM
     -- code to read, so nothing recorded for it says more.
     let some info := env.find? declName | return false
     unless isScalarResult info.type do return false
-    let some c ← getContract? declName | return false
-    return c.borrowed[i]?.getD false
+    return borrowedBinder info.type i
   if let some bits ← getLends? declName then
     return bits[i]?.getD false
   return false

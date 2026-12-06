@@ -26,9 +26,9 @@ Examples:
 * `#[0, 1, 2].set 1 5 = #[0, 5, 2]`
 * `#["orange", "apple"].set 1 "grape" = #["orange", "grape"]`
 -/
-@[extern "lean_array_fset", expose]
-def Array.set (xs : Array α) (i : @& Nat) (v : α) (h : i < xs.size := by get_elem_tactic) :
-    Array α where
+@[extern "lean_array_fset", unique_prim, expose]
+def Array.set (xs : @*? Array α) (i : @& Nat) (v : α) (h : i < xs.size := by get_elem_tactic) :
+    @*? Array α where
   toList := xs.toList.set i v
 
 /--
@@ -51,6 +51,6 @@ Set an element in an array, or panic if the index is out of bounds.
 This will perform the update destructively provided that `a` has a reference
 count of 1 when called.
 -/
-@[extern "lean_array_set", expose]
-def Array.set! (xs : Array α) (i : @& Nat) (v : α) : Array α :=
+@[extern "lean_array_set", unique_prim, expose]
+def Array.set! (xs : @*? Array α) (i : @& Nat) (v : α) : @*? Array α :=
   Array.setIfInBounds xs i v

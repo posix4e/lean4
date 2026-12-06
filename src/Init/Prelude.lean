@@ -3394,15 +3394,15 @@ Constructs a new empty array with initial capacity `c`.
 
 This will be deprecated in favor of `Array.emptyWithCapacity` in the future.
 -/
-@[extern "lean_mk_empty_array_with_capacity"]
-def Array.mkEmpty {α : Type u} (c : @& Nat) : Array α where
+@[extern "lean_mk_empty_array_with_capacity", unique_prim]
+def Array.mkEmpty {α : Type u} (c : @& Nat) : @* Array α where
   toList := List.nil
 
 /--
 Constructs a new empty array with initial capacity `c`.
 -/
-@[extern "lean_mk_empty_array_with_capacity", implicit_reducible]
-def Array.emptyWithCapacity {α : Type u} (c : @& Nat) : Array α where
+@[extern "lean_mk_empty_array_with_capacity", unique_prim, implicit_reducible]
+def Array.emptyWithCapacity {α : Type u} (c : @& Nat) : @* Array α where
   toList := List.nil
 
 /--
@@ -3431,7 +3431,7 @@ Version of `Array.getInternal` that does not increment the reference count of it
 
 This is only intended for direct use by the compiler.
 -/
-@[extern "lean_array_fget_borrowed"]
+@[extern "lean_array_fget_borrowed", unique_prim]
 unsafe opaque Array.getInternalBorrowed {α : Type u} (a : @& Array α) (i : @& Nat) (h : LT.lt i a.size) : α :=
   a.toList.get ⟨i, h⟩
 
@@ -3445,7 +3445,7 @@ This function does not use `get_elem_tactic` to automatically find the proof tha
 the index is in bounds. This is because the tactic itself needs to look up values in
 arrays.
 -/
-@[extern "lean_array_fget", implicit_reducible]
+@[extern "lean_array_fget", unique_prim, implicit_reducible]
 def Array.getInternal {α : Type u} (a : @& Array α) (i : @& Nat) (h : LT.lt i a.size) : α :=
   a.toList.get ⟨i, h⟩
 
@@ -3491,8 +3491,8 @@ Examples:
 * `#[].push "apple" = #["apple"]`
 * `#["apple"].push "orange" = #["apple", "orange"]`
 -/
-@[extern "lean_array_push", implicit_reducible]
-def Array.push {α : Type u} (a : Array α) (v : α) : Array α where
+@[extern "lean_array_push", unique_prim, implicit_reducible]
+def Array.push {α : Type u} (a : @*? Array α) (v : α) : @*? Array α where
   toList := List.concat a.toList v
 
 /-- Create array `#[]` -/
@@ -3594,8 +3594,8 @@ attribute [extern "lean_byte_array_data"] ByteArray.data
 /--
 Constructs a new empty byte array with initial capacity `c`.
 -/
-@[extern "lean_mk_empty_byte_array", implicit_reducible]
-def ByteArray.emptyWithCapacity (c : @& Nat) : ByteArray :=
+@[extern "lean_mk_empty_byte_array", unique_prim, implicit_reducible]
+def ByteArray.emptyWithCapacity (c : @& Nat) : @* ByteArray :=
   { data := Array.empty }
 
 /--
@@ -3612,8 +3612,8 @@ array. If there are no other references to the array, then it is modified in-pla
 
 This takes amortized `O(1)` time because `ByteArray` is represented by a dynamic array.
 -/
-@[extern "lean_byte_array_push", implicit_reducible]
-def ByteArray.push : ByteArray → UInt8 → ByteArray
+@[extern "lean_byte_array_push", unique_prim, implicit_reducible]
+def ByteArray.push : (@*? ByteArray) → UInt8 → @*? ByteArray
   | ⟨bs⟩, b => ⟨bs.push b⟩
 
 /--
