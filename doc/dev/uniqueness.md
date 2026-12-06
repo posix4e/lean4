@@ -700,6 +700,12 @@ merge is refused in them that would have happened. In code without annotations n
 refused, since such code is not checked.
 
 *Size-based inlining off in checked code* (section 2) is part of the annotated numbers above.
+On the two benchmarks it costs nothing. On a real program it does: the decoder benchmark of
+silo-os (`bench 2000`), the package as annotated against the same source with every mark and
+`claim%` removed, both built by this compiler, runs 758.2 M instructions against 742.8 M, 2.1%
+more. The three cases with one large frame take the same time, and the two with 256 small frames
+take 4 to 5% longer. Part of it was traced: `instDecidableEqUSize` is a call in the benchmark's
+loop, where the build without marks inlined it for its size.
 
 ### Allocations that stay inside their function
 
@@ -906,6 +912,9 @@ and the build system's way of clearing them was not available.
   a contract that can be judged alone (section 2). An unmarked one that asks for a unique value
   inside and is run by name through `evalConst`, which is `unsafe`, has not been judged against
   that caller.
+- **Run time in checked code.** Small functions are not inlined for their size there, so that
+  no threshold decides a verdict, and that cost 2% on silo-os's decoder benchmark (section 11).
+  A function that takes and returns only scalars is a candidate for inlining by size again.
 - **Compile time for everyone.** Half a percent to one and a third on modules that write no
   annotation (section 11). The largest piece left is the "keeps nothing" analysis, which runs
   on every function because a caller in another module may need its answer.
