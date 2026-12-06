@@ -460,8 +460,8 @@ Numbers are in section 11.
 - **Array programs.** The element idiom of section 3, the table of section 7, a unique state
   through a monad (section 1), and the two array benchmarks annotated. The primitives carry
   their contracts in `Init`.
-- **Performance.** Code without annotations is compiled to the same C, at half a percent to three
-  percent more compile time (section 11). Annotated code runs at
+- **Performance.** Code without annotations is compiled to the same C, at half a percent to one and
+  a third percent more compile time (section 11). Annotated code runs at
   the speed of the plain code once markers stop hiding constructors (section 5); before that a
   monadic benchmark was 75% slower. Nothing is gained in speed by annotating: the gain is that
   an update in place cannot silently become a copy. Removing the run-time uniqueness tests for
@@ -927,7 +927,10 @@ the library compiled by the unmodified one at the same commit, module by module:
   on. In two, a join point has its parameters in another order: one more field bound renumbers
   the variables after it, and the compiler orders those parameters by their names.
 - No type in the library holds a mark, and the declarations with a recorded contract are exactly
-  the 24 that were annotated (`tests/elab/unique_written.lean`).
+  the 24 whose signature writes one (`tests/elab/unique_written.lean`). That is a different count
+  from the 27 primitives of section 7: a primitive that only reads, such as `Array.getInternal`,
+  carries `@[unique_prim]` and writes no mark, and `Array.replicate` writes a mark and does not
+  carry the attribute.
 - Each library module was also compiled by this compiler against the unmodified library's
   imports: all modules the change does not edit give identical C there too.
 
