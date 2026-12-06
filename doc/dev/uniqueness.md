@@ -629,11 +629,11 @@ this compiler on its own library against the unmodified one on its own, best of 
 
 | module | unmodified | this compiler | |
 |---|---|---|---|
-| `Init.Data.Array.Lemmas` | 38.76 G | 38.95 G | +0.5% |
+| `Init.Data.Array.Lemmas` | 38.76 G | 38.96 G | +0.5% |
 | `Std.Data.HashMap.Lemmas` | 18.48 G | 18.58 G | +0.5% |
 | `Std.Http.Protocol.H1.Encode` | 1.537 G | 1.551 G | +0.9% |
 | `Lean.Elab.Do.Legacy` | 29.66 G | 29.98 G | +1.1% |
-| `Lean.Meta.SynthInstance` | 12.77 G | 12.94 G | +1.3% |
+| `Lean.Meta.SynthInstance` | 12.78 G | 12.94 G | +1.3% |
 
 Half a percent where a module is mostly proofs, about one where it is mostly code. This is the
 one cost to code that does not use the feature. Sampling `SynthInstance` by instruction with
@@ -825,8 +825,12 @@ marked signature from the table of section 1.
 With the primitives annotated in `Init`, the library compiled by this compiler was compared with
 the library compiled by the unmodified one at the same commit, module by module:
 
-- 2,843 of 2,864 modules give byte-identical C. The other 21 are files this change edits; six
-  more files it edits (the annotated `Init` modules among them) give identical C.
+- 2,838 of 2,864 modules give byte-identical C. Of the other 26, 21 are files this change
+  edits; six more files it edits (the annotated `Init` modules among them) give identical C.
+- The remaining five are modules of the compiler that this change does not edit and that read
+  its configuration (`ConfigOptions`), which gains a field. Three read a flag one byte further
+  on. In two, a join point has its parameters in another order: one more field bound renumbers
+  the variables after it, and the compiler orders those parameters by their names.
 - No type in the library holds a mark, and the declarations with a recorded contract are exactly
   the 24 that were annotated (`tests/elab/unique_written.lean`).
 - Each library module was also compiled by this compiler against the unmodified library's
@@ -835,10 +839,10 @@ the library compiled by the unmodified one at the same commit, module by module:
 Two defects were found by this comparison on the way: the reordered decrements of section 5
 ("Not renumbered"), in 148 modules; and, with the annotations, the 28 modules of section 1.
 
-A full build of the library by the second generation of this compiler (stage 2) was not repeated
-for the final commit: stage 2 keeps the modules it has already built when only the compiler
-changed, and the build system's way of clearing them was not available. The comparison above
-uses the first generation, whose library is compiled by a snapshot of this same compiler.
+The library compared is the one a snapshot of the final compiler builds: stage 0 was updated
+from the final source and everything rebuilt. A build by the second generation (stage 2) was not
+repeated, since stage 2 keeps the modules it has already built when only the compiler changed
+and the build system's way of clearing them was not available.
 
 ## 12. Open questions
 
