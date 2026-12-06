@@ -70,6 +70,26 @@ error: `put` needs `b` unique (`@*`), but in `asValue` the value passed may have
 def asValue (xs : Array ByteArray) : Array ByteArray :=
   xs.map (put · 1)
 
+/-! The value passed is named only if the author named it. -/
+@[extern "lean_test_lend"]
+opaque lend (key : UInt64) (buffer : @* ByteArray) : BaseIO UInt64
+
+@[extern "lean_test_fresh"]
+opaque fresh (capacity : USize) : BaseIO (@* ByteArray)
+
+/--
+@ +3:10...14
+error: `lend` needs `buffer` unique (`@*`), but in `lendTwice` the value passed may have another reference
+
+Note: `lend` is named 2 times in this declaration, and the compiled code does not say which of them this is. The first is shown.
+-/
+#guard_msgs (positions := true) in
+def lendTwice (key : UInt64) : BaseIO UInt64 := do
+  let b ← fresh 64
+  let a ← lend key b
+  let c ← lend (key + 1) b
+  return a + c
+
 /-! A parameter the compiler drops: the message and the place are those of the function as written. -/
 /--
 @ +2:3...6
