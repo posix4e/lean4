@@ -169,8 +169,10 @@ private def addError (msg : String) (callee? : Option Name := none)
     (passed? : Option (Arg .pure) := none) : M Unit := do
   let passed? ← match passed? with
     | some (.fvar x) => do
-      let n ← getBinderName x
-      pure (if n.isInternal || n.hasMacroScopes then none else some n)
+      -- Only a name the author wrote: the compiler's own have more than one part.
+      match (← getBinderName x) with
+      | n@(.str .anonymous s) => pure (if s.startsWith "_" then none else some n)
+      | _ => pure none
     | _ => pure none
   modify fun s =>
     if s.errors.any (·.msg == msg) then s else { s with errors := s.errors.push { msg, callee?, passed? } }
