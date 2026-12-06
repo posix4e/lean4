@@ -8726,7 +8726,7 @@ goto v_resetjp_2511_;
 v_resetjp_2511_:
 {
 uint8_t v_resetReuse_2514_; 
-v_resetReuse_2514_ = lean_ctor_get_uint8(v_a_2510_, sizeof(void*)*4 + 2);
+v_resetReuse_2514_ = lean_ctor_get_uint8(v_a_2510_, sizeof(void*)*4 + 3);
 lean_dec(v_a_2510_);
 if (v_resetReuse_2514_ == 0)
 {
