@@ -10,6 +10,7 @@ public import Lean.Expr
 public import Lean.Util.ReplaceExpr
 public import Lean.Util.FindExpr
 public import Lean.EnvExtension
+public import Lean.Syntax
 
 public section
 namespace Lean
@@ -78,6 +79,19 @@ builtin_initialize uniqueSigExt : MapDeclarationExtension Expr ←
     -- A private definition can be called from code that another module inlines.
     let ents := s.toArray
     { exported := ents, server := ents, «private» := ents })
+
+/--
+Where the file being elaborated names declarations that have a recorded signature: by the
+declaration named, the declaration whose body names it and the place. Read only to give a
+contract error the position of a call.
+-/
+builtin_initialize uniqueCallSiteExt : EnvExtension (NameMap (Array (Name × Syntax.Range))) ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
+
+def recordUniqueCallSite (env : Environment) (declName within : Name) (range : Syntax.Range) :
+    Environment :=
+  uniqueCallSiteExt.modifyState env fun m =>
+    m.insert declName (((m.find? declName).getD #[]).push (within, range))
 
 /-- The type of `info` with the uniqueness marks its declaration wrote. -/
 def markedType (env : Environment) (info : ConstantInfo) : Expr :=
