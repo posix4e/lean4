@@ -40,7 +40,7 @@ declarations whose answer is being computed.
 def lendsAt (assumed : NameMap (Array Bool)) (declName : Name) (i : Nat) : CoreM Bool := do
   if let some bits := assumed.find? declName then
     return bits[i]?.getD false
-  if let some c := primContract? declName then
+  if let some c ← trustedContract? declName then
     return c.borrowed[i]?.getD false
   if let some bits ← getLends? declName then
     return bits[i]?.getD false
@@ -97,7 +97,7 @@ private def visitLet (decl : LetDecl .pure) : M Unit := do
     if let some (.ctorInfo ctor) := (← getEnv).find? declName then
       args.forM keepArg
       if (← get).allocs then trackAlloc decl ctor args
-    else if let some c := primContract? declName then
+    else if let some c ← trustedContract? declName then
       for h : i in *...args.size do
         let .fvar fvarId := args[i] | continue
         let ts := c.params[i]?.getD .plain

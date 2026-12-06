@@ -283,7 +283,7 @@ private def classify (f : Name) : M Callee := do
   match env.find? f with
   | some (.ctorInfo info) => return .ctor info
   | some _ =>
-    if let some c := primContract? f then return .known c
+    if let some c ← trustedContract? f then return .known c
     let some c ← getContract? f | return .plain
     let some info := (← getEnv).find? f | return .known c
     let marked ← mentionsMarkDeep info.type

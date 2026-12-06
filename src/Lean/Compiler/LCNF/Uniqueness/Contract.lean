@@ -290,8 +290,18 @@ private def contractTelescope (type : Expr) (k : Array Expr → Expr → MetaM �
   else
     forallTelescope type k
 
+/--
+`@[unique_prim]` on a primitive says that its signature is its whole contract and is taken on
+trust, as the code of an `extern` is: an argument it borrows it does not keep, and the values of
+its type parameters in its result are the ones it was given, each in at most one place. So
+`Array.push (xs : @*? Array α) (v : α) : @*? Array α` puts `v` into the array and nowhere else.
+-/
+builtin_initialize uniquePrimAttr : TagAttribute ←
+  registerTagAttribute `unique_prim "the signature of this primitive is its uniqueness contract, taken on trust"
+
 private def computeContract (declName : Name) : MetaM (Option Contract) := do
   let some info := (← getEnv).find? declName | return none
+  let trusted := uniquePrimAttr.hasTag (← getEnv) declName
   contractTelescope info.type fun xs body => do
     let mut tvars := #[]
     for h : i in *...xs.size do
@@ -306,9 +316,11 @@ private def computeContract (declName : Name) : MetaM (Option Contract) := do
       let isBorrowed := (annotation? `borrowed decl.type).isSome
       borrowed := borrowed.push isBorrowed
       -- A `@&` parameter is only looked at, so marks inside its type ask nothing of the caller.
-      params := params.push (← if isBorrowed then pure .plain else readType tvars decl.type)
+      -- A trusted primitive may hand a part of it back, which its type says.
+      params := params.push (← if isBorrowed && !trusted then pure .plain else
+        readType tvars ((annotation? `borrowed decl.type).getD decl.type))
     let result ← readType tvars body
-    return some { params, binderNames, borrowed, result }
+    return some { params, binderNames, borrowed, result, trusted }
 
 /-!
 ## The built-in table
@@ -372,6 +384,12 @@ def primTable : List (Name × Contract) := [
 def primContract? (declName : Name) : Option Contract :=
   primTable.lookup declName
 
+/-- Whether a signature states a contract: then it is read, and the table is not consulted. -/
+private def statesContract (env : Environment) (declName : Name) : Bool :=
+  uniquePrimAttr.hasTag env declName ||
+  (env.find? declName).any fun info =>
+    (info.type.find? fun e => (annotation? `unique e).isSome || (annotation? `uniqueIf e).isSome).isSome
+
 /-- Reads through which a part of the array comes back: the result is another holder of it. -/
 def isElementRead (declName : Name) : Bool :=
   declName == ``Array.getInternal || declName == ``Array.uget ||
@@ -394,13 +412,21 @@ def isElementStore (declName : Name) : Bool :=
   declName == ``Array.set || declName == ``Array.uset
 
 def getContract? (declName : Name) : CoreM (Option Contract) := do
-  if let some c := primContract? declName then
-    return some c
   if let some c := (cacheExt.getState (← getEnv)).contracts.find? declName then
     return c
+  if let some c := primContract? declName then
+    unless statesContract (← getEnv) declName do return some c
   let c ← try withOwnNames (computeContract declName) catch _ => pure none
   modifyEnv (cacheExt.modifyState · fun s => { s with contracts := s.contracts.insert declName c })
   return c
+
+/-- The contract of a primitive that is taken on trust, from its signature or from the table. -/
+def trustedContract? (declName : Name) : CoreM (Option Contract) := do
+  let env ← getEnv
+  if uniquePrimAttr.hasTag env declName then
+    return (← getContract? declName).filter (·.trusted)
+  if statesContract env declName then return none
+  return primContract? declName
 
 /-- Allocators of the built-in table: each call returns a new value. -/
 def isPrimAllocator (declName : Name) : Bool :=
