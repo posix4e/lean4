@@ -428,7 +428,8 @@ Numbers are in section 11.
 - **Array programs.** The element idiom of section 3, the table of section 7, a unique state
   through a monad (section 1), and the two array benchmarks annotated. The primitives carry
   their contracts in `Init`.
-- **Performance.** Code without annotations is compiled to the same C. Annotated code runs at
+- **Performance.** Code without annotations is compiled to the same C, at half a percent to four
+  percent more compile time (section 11). Annotated code runs at
   the speed of the plain code once markers stop hiding constructors (section 5); before that a
   monadic benchmark was 75% slower. Nothing is gained in speed by annotating: the gain is that
   an update in place cannot silently become a copy. Removing the run-time uniqueness tests for
@@ -456,10 +457,14 @@ accepted program whose run prints it is a *hole*.
 - **Five random-program generators** (`script/uniqueness/fuzz*`, driven by
   `script/uniqueness/hunt`): arrays of rows under two index variables, structures and pairs, rows
   that are structures, closures and lending, and specialised functions that call themselves and
-  use the result. Every program is compiled and run three times: as
-  written, with every helper `@[inline]`, and with every function `@[noinline]`. The whole run is
-  done twice: in the debug build, and as a normal build with hand-written markers
-  (`HUNT_MARKERS=manual`).
+  use the result. Every file is compiled and run as three programs that differ in their
+  attributes: as written, with every helper `@[inline]`, and with every function `@[noinline]`.
+  The file as written is also compiled at `compiler.small` 0 and 50; a verdict that differs from
+  the one at the default is a failure. The whole run is done twice: in the debug build, and as a
+  normal build with hand-written markers (`HUNT_MARKERS=manual`).
+- `tests/elab/unique_written.lean`: where marks are and are not, over the test file and over the
+  whole library. `tests/elab/unique_boundaries.lean`: tasks, references, `unsafeCast`,
+  `implemented_by`. `tests/compile/unique_prims.lean`: the primitives, compiled and run.
 - **The standard library** is compiled by the fork's own compiler (stage 2), and its C output is
   compared with that of the unmodified compiler.
 - **The proved checker of the first prototype** as a second opinion. It has a machine-checked
@@ -488,7 +493,7 @@ that fires, in 17 it is in a function upstream (for example `keepPart` passes an
 holds to `bumpAll`, and the marker that fires is the one inside `bumpAll`'s loop), and one is a
 deliberately false `claim%`. No accepted run trips a marker.
 
-Definitions, first checker against this one: 141 accepted by both, 84 rejected by both, 15
+Definitions, first checker against this one: 140 accepted by both, 84 rejected by both, 16
 accepted before and rejected now, 18 the other way.
 
 Accepted before, rejected now:
@@ -501,11 +506,13 @@ Accepted before, rejected now:
 | `deepStep` | unannotated state two constructors down | accepted (`@* CounterL` in the type) |
 | `once`, `onceVia`, `passArg` | a closure called exactly once | still rejected: captured values escape |
 | `runRecursive` | a list of unique arrays | still rejected: recursive types are not tracked |
-| `runPrims` | needs the lending facts of library functions | open until the library is compiled by the fork |
+| `runPrims` | not looked into; still rejected with the library compiled by this compiler | |
+| `runPut` | its helper `put` is one line and has no contract; the first build of this design accepted it only because the compiler inlined a function that small (section 2) | not tried |
 
-`script/uniqueness/conformance --annotate` rewrites the nine signatures involved. Rejections of
-previously accepted definitions fall from 15 to 5, and the quiet runs that are accepted rise from
-7 to 11 of 16. That is the measured price of inferring nothing across declarations: nine
+`script/uniqueness/conformance --annotate` rewrites the nine signatures involved. On the build
+before size-based inlining was switched off for checked code, rejections of previously accepted
+definitions fell from 15 to 5, and the quiet runs that are accepted rose from 7 to 11 of 16; it
+was not run again. That is the measured price of inferring nothing across declarations: nine
 signatures in a suite of about 250 definitions.
 
 Rejected before, accepted now:
@@ -549,10 +556,10 @@ stands here:
 | no shared constant as a starting buffer | `ByteArray.empty` and `extract` are rejected as `@*`; `emptyWithCapacity` is accepted |
 | a program must not link the compiler at run time | nothing to do: the check is part of the compiler |
 | forty branches in a row must not blow up | states merge at joins; a function of forty `unless … do` updates checks in well under a second |
-| arrays of rows | the element idiom of section 3, the library contracts, and two of the four generators |
+| arrays of rows | the element idiom of section 3, the library contracts, and the generators |
 | markers must be cheap | they exist only with `compiler.unique.debug` |
 
-The decoder path itself (four files, 290 lines: fresh buffers, framing, the decoder, its
+The decoder path itself (five files, 290 lines: fresh buffers, framing, the decoder, its
 benchmark) was then compiled with this compiler. Three changes were needed:
 
 - the import of the checker's package is gone;
@@ -591,33 +598,51 @@ Neither benchmark was shown to copy before: what the annotation adds is that it 
 
 ### Cost
 
-*Code without annotations.* All 36 files of `tests/compile_bench` compile to byte-identical C
-with the unmodified compiler and with this one, and so does the library (below). Compiling the
-library module by module took 3,015 and 2,993 s of CPU with the unmodified compiler (2,863
-modules) and 2,953 and 3,001 s with this one (2,855: the eight that import the new modules could
-not be built in that set-up), alternating, on a machine that was not idle. No difference shows
-above a noise of about 1%, and the comparison cannot show a smaller one.
+*Generated code without annotations.* All 36 files of `tests/compile_bench` compile to
+byte-identical C with the unmodified compiler and with this one. So does the library, with the
+primitives annotated (below).
 
-*Annotated code.* CPU seconds, median of 9 to 11 alternating runs at the benchmark sizes:
+*Compile time without annotations.* Instructions to elaborate and compile one library module,
+this compiler on its own library against the unmodified one on its own, best of three:
 
-| | plain | annotated |
-|---|---|---|
-| `qsort 400` | 2.54 | 2.52 |
-| `unionfind 3000000` | 2.16 | 2.18 |
-| `unionfind`, before markers stopped hiding constructors | 2.17 | 3.84 |
+| module | unmodified | this compiler | |
+|---|---|---|---|
+| `Init.Data.Array.Lemmas` | 38.77 G | 38.95 G | +0.5% |
+| `Std.Data.HashMap.Lemmas` | 18.48 G | 18.58 G | +0.5% |
+| `Std.Http.Protocol.H1.Encode` | 1.537 G | 1.568 G | +2.0% |
+| `Lean.Elab.Do.Legacy` | 29.66 G | 30.41 G | +2.5% |
+| `Lean.Meta.SynthInstance` | 12.78 G | 13.26 G | +3.8% |
 
-The last row is the finding. Every operation of the benchmark's monad is `@[inline]` and carries
-a marker on its result; after inlining, the marker sat between the pair an action returns and
-the `cases` that takes it apart, so the pair was allocated on every bind. The same source without
-the mark ran at 2.2 s, so the cost was the annotation's alone. Section 5 lists the three changes
-that removed it. They are measured on one benchmark.
+Half a percent where a module is mostly proofs, two to four where it is mostly code. This is the
+one cost to code that does not use the feature, and it is not optimised. A profile of the last
+module puts under half a percent in the check's own functions; the rest is spread over
+allocation and name comparison, which is what the "keeps nothing" analysis of section 4 does on
+every function compiled. Computing that bit only when a checked caller asks for it would remove
+most of it, at the price of having no bit for a function whose body is not exported.
+
+*Annotated code.* Instructions, mean of five runs at the benchmark sizes, with the benchmark
+harness (`tests/compile_bench/run_bench.sh`):
+
+| | plain | annotated | |
+|---|---|---|---|
+| `qsort 400` | 15,716,326,876 | 15,726,725,353 | +0.07% |
+| `unionfind 3000000` | 24,788,196,284 | 24,788,197,156 | +0.000004% |
+
+Before markers stopped hiding constructors (section 5), the annotated `unionfind` took 3.84 s
+against 2.17 s. Every operation of the benchmark's monad is `@[inline]` and carries a marker on
+its result; after inlining, the marker sat between the pair an action returns and the `cases`
+that takes it apart, so the pair was allocated on every bind.
 
 One difference remains in `qsort`: the empty array that `main` starts from is relied on as
 unique, so it is allocated on each of the outer loop's iterations and not hoisted into a
 constant (section 5, "Not hoisted").
 
-Not measured: the cost of keeping identical allocations apart in annotated code, and
-instruction counts (hardware counters are not available on the machine used).
+*Keeping identical calls apart.* With `compiler.unique.unsafeMerge`, which lets two identical
+calls with a `@*` result be merged again, the C of both annotated benchmarks is unchanged: no
+merge is refused in them that would have happened. In code without annotations nothing is
+refused, since such code is not checked.
+
+*Size-based inlining off in checked code* (section 2) is part of the annotated numbers above.
 
 ### Allocations that stay inside their function
 
@@ -667,69 +692,76 @@ compiler at this commit (nothing was built):
 ### Random programs
 
 10,000 generated programs (20 seeds of 100 for each of the five generators), each compiled and
-run as written, with every helper `@[inline]`, and with every function `@[noinline]`: 30,000
-compilations, done in the debug build and again as a normal build.
+run as three programs (as written, every helper `@[inline]`, every function `@[noinline]`):
+30,000 compilations, done in the debug build and again as a normal build. The file as written
+is compiled twice more, at `compiler.small` 0 and 50.
 
 | | debug build | normal build |
 |---|---|---|
 | holes | 0 | 0 |
+| verdicts that differ at another `compiler.small` | 0 | 0 |
+| errors in a prelude function at another `compiler.small` | 0 | 0 |
 | a marker fired (each with a static error) | 16,268 | 14,876 |
-| accepted | 9,866 | 9,861 |
-| accepted only when inlined | 601 | 601 |
-| rejected only when inlined | 128 | 133 |
+| accepted | 10,225 | 10,225 |
+| accepted with `@[inline]` on every helper and not with `@[noinline]` | 665 | 665 |
+| rejected with `@[inline]` on every helper and not with `@[noinline]` | 13 | 13 |
 
-- **Accepted only when inlined.** Rejected by contracts alone, accepted once an `@[inline]`
-  helper is expanded (section 12, first item). It was 471 before markers moved through
-  constructors: most of the rest pass a cell that something else still holds to an inlined
-  function, which now gets a new cell (section 12, "A shared cell is rebuilt").
-- **Rejected only when inlined.** In the debug build, 115 are the copy of an `@[inline]` function
-  that the compiler keeps for calls it does not inline (section 12, "The kept copy of an inlined
-  function"); each was read by script, and none prints a marker. 13 come from the generator that
-  keeps aliases of rows (section 12, second item).
-- The normal build has fewer markers, so it sees fewer of the rejected programs fire, and the
-  hand-written marker is itself a call the optimiser cannot see through, which moves a few
-  verdicts. What it adds is that the accepted programs are run as they would ship.
+- **The threshold.** Before size-based inlining was switched off for checked code, 121 verdicts
+  differed at `compiler.small = 50`, and at 0 the prelude's `xss.map (bump · 0)` was rejected in
+  two generators: the placeholder `Array.map` stores was a constant the compiler no longer
+  expanded (section 2).
+- **Accepted only with `@[inline]`.** Two different programs: an `@[inline]` function is checked
+  where it is used, and that is the rule (section 2).
+- **Rejected only with `@[inline]`.** 13 programs, all from the generator that keeps aliases of
+  rows. One was read: with everything inlined, an alias of an element is still held where the
+  inlined body demands the element unique. Both verdicts are sound. The other 12 were not read.
+  The 115 that came from the kept copy of an inlined function are gone (section 2).
+- The normal build has fewer markers, so it sees fewer of the rejected programs fire.
 
-Four kinds of check found seven defects while this was built, none of which the tests written
-for the new rules showed.
+Defects found while this was built, and by what:
 
 - The random programs found the two `floatLetIn` moves of section 5, and saved helper bodies
   whose renumbered variables collided when two were read side by side.
-- The fifth generator found a hole on the day it was written: one value passed for two parameters
-  of a helper, accepted, with a marker firing. It was closed with a rule of its own (such a value
-  has two holders for the whole call). Its cause was the borrowed parameter of the last item
-  here, and the rule is gone.
+- The fifth generator found one value passed for two parameters of a helper, accepted, with a
+  marker firing. Its cause was the borrowed parameter below.
 - The old suite found a closure reused by the compiler for a second function, whose demand the
   "is this batch checked" test did not see.
 - Timing the annotated benchmark found the markers that hid constructors (section 5).
 - The proved checker found the borrowed parameter (section 5, "Owned"), a hole in the normal
-  build that no run of the debug build could show. Run as a normal build against a compiler from
-  before the fix, the random programs find it too: 20 of 60 files have an accepted program that
-  prints `shared RC`. On the same 100 programs the two compilers give the same verdicts, and
-  only the older one's code copies.
-
-An eighth was found by writing the test of section 7: claims were stripped together with the
-contract markers, so a false `claim%` was silent in a normal build.
+  build that no run of the debug build could show.
+- Writing the test of the primitives found that claims were stripped with the contract markers,
+  so a false `claim%` was silent in a normal build.
+- Probing by hand, before changing the rule for kept copies, found a hole no generator reaches:
+  an unmarked `@[inline]` function that is recursive is never expanded, and nothing judged its
+  body (section 2). 60,000 generated compilations had passed with it present.
+- Annotating `Init` found three more. A declaration with any mark in its type was recorded as
+  asking for a unique value, which made every caller of `Array.push` checked code. A function
+  implemented in C was recorded as keeping all its arguments, which showed only once the library
+  was compiled by this compiler. And marks kept in types changed the C of modules that write no
+  annotation (section 1, "Where the marks are kept"); that one was found by comparing the C of
+  the whole library with the baseline's.
 
 ### The proved checker as a second opinion
 
 Both checks on the same declarations, compiled as a normal build. A group is a source
-declaration with the helpers the compiler made for it; for generated programs, a program.
+declaration with the helpers the compiler made for it; for generated programs, a program. The
+test file is from the final build. The generated programs were run before the changes of
+sections 1 and 2 and not again.
 
 | | test file | 1,500 generated programs and their prelude |
 |---|---|---|
-| both accept | 24 | 530 |
-| both reject | 18 | 921 |
-| this check accepts, the proved one refuses | 10 | 70 |
+| both accept | 36 | 530 |
+| both reject | 23 | 921 |
+| this check accepts, the proved one refuses | 12 | 70 |
 | this check rejects, the proved one accepts | 7 | 19 |
-| the proved one has no answer | 16 | 104 |
+| the proved one has no answer | 20 | 104 |
 
 Only the third row can show a fault in this check, and on its first run it did: `readAt`
 (section 5, "Owned"). After the fix, none of the programs in that row prints `shared RC` as a
 normal build with hand-written markers in the functions that consume the value: the generated
 ones are part of the normal-build hunt above, and the test file's are the ones its `#eval`s run
-(two of the ten, `putAll` and `Row.take`, are only ever used inlined). What is left there is what
-the model or its reader cannot express:
+(`putAll` and `Row.take` are only ever used inlined). What is left there is what the model or
+its reader cannot express:
 
 - arrays whose elements are structures or arrays, passed through `set!`, `pop`,
   `swapIfInBounds` or a compiler-made `map` loop (36 of the 70);
@@ -737,44 +769,47 @@ the model or its reader cannot express:
 - a `for` loop with an early return that carries a structure (3);
 - in the test file also: marks on the type arguments of a pair that has none, a contract written
   through a state monad, an element read after the array was lent, an element read out of an
-  owned array that is released before the element is used (`readAtM`, the repaired case: the
-  model does not know that releasing a unique array releases its hold on the element), one value
-  passed for two parameters of a specialised helper, and the kept copy of an `@[inline]`
-  function, which this check does not judge on its own.
+  owned array that is released before the element is used, one value passed for two parameters
+  of a specialised helper, the kept copy of an `@[inline]` function, and a type with a `@*` field
+  of its own type (`Chain`, two declarations).
 
 The classes of the 70 are read from the reason the proved side gives and from four programs read
 in full, not from reading all 70.
 
 The fourth row says nothing against this check. The proved side searches for a summary, where
-this check infers nothing across a declaration; and where it cannot read a contract (one written
-through a definition, or a function with a hand-written marker) it takes that callee on trust,
-so it accepts four functions of the test file whose run prints a marker.
+this check infers nothing across a declaration; and where it cannot read a contract it takes
+that callee on trust, so it accepts four functions of the test file whose run prints a marker.
+
+To run on this compiler the proved checker's reader needed one change: it takes a declaration's
+marked signature from the table of section 1.
 
 ### Standard library
 
-The library was built twice: by the unmodified compiler at the same commit, and by the fork's
-compiler (stage 2, where the compiler compiles itself and the library).
+With the primitives annotated in `Init`, the library compiled by this compiler was compared with
+the library compiled by the unmodified one at the same commit, module by module:
 
-- The fork adds seven modules under `Uniqueness/`: the check. (The full stage 2 build was made when there were five.)
-- Each library module was also compiled by the fork's compiler against the baseline's imports,
-  and its C compared with the baseline's. All 2,849 modules whose source the fork does not touch
-  give byte-identical C. The other fourteen are the files this change edits.
-- The comparison found one defect on the way. A first full build showed 148 unchanged modules
-  whose C had the same lines in another order; in the one traced, two reference-count decrements
-  were swapped (section 5, "Not renumbered"). The module-by-module comparison run with that
-  earlier compiler reports 153 differing modules, so it does detect the effect.
+- 2,843 of 2,864 modules give byte-identical C. The other 21 are files this change edits; six
+  more files it edits (the annotated `Init` modules among them) give identical C.
+- No type in the library holds a mark, and the declarations with a recorded contract are exactly
+  the 24 that were annotated (`tests/elab/unique_written.lean`).
+- Each library module was also compiled by this compiler against the unmodified library's
+  imports: all modules the change does not edit give identical C there too.
 
-No declaration in the library carries an annotation yet, so this measures the cost to code that
-does not use the feature: none in the generated code.
+Two defects were found by this comparison on the way: the reordered decrements of section 5
+("Not renumbered"), in 148 modules; and, with the annotations, the 28 modules of section 1.
+
+A full build of the library by the second generation of this compiler (stage 2) was not repeated
+for the final commit: stage 2 keeps the modules it has already built when only the compiler
+changed, and the build system's way of clearing them was not available. The comparison above
+uses the first generation, whose library is compiled by a snapshot of this same compiler.
 
 ## 12. Open questions
 
-- **Inlining adds precision.** An unannotated function is opaque to its callers, unless the
-  compiler inlines it: then the caller is checked against the body. So a program can be accepted
-  only because something was inlined. For `@[inline]` functions that is the rule (section 2). For
-  small functions inlined by heuristic it makes the verdict depend on the heuristic. It cannot
-  make an accepted program wrong. Closing it would mean not inlining unannotated functions into
-  checked code, or inferring results within a module.
+- **Explicit `@[inline]` changes a verdict.** An unannotated function is opaque to its callers
+  unless its declaration says it is expanded where it is used; then the caller is checked
+  against the body. Size no longer plays a part (section 2). What remains is by attribute, in
+  both directions: of 10,000 generated programs, 665 are accepted only with `@[inline]` on their
+  helpers and 13 only without.
 - **Where an alias is taken apart.** `match xs[j]? with | some r => f xs + r.other.size` keeps an
   alias `r` of an element. The compiler turns `r.other` into a `cases` on `r` and decides where
   to put it. If it lands before the call, `r` is dead there and the call is accepted; with `f`
@@ -795,13 +830,21 @@ does not use the feature: none in the generated code.
 - **A `@*` parameter is owned, also where it is only read.** A function that only reads a unique
   value should take it `@&`; with `@*` the caller gives it up. That is what the annotation says,
   but it is a change from what the compiler would have inferred for the same function without it.
-- **The kept copy of an inlined function.** The compiler specialises a loop where an `@[inline]`
-  function is expanded, but not in the copy of that function it keeps for calls it does not
-  inline (as a function value, or from the interpreter). When an unused parameter is dropped the
-  copy is an ordinary function, `f._redArg`, and is checked on its own: there the loop is an
-  ordinary call, judged by its contract alone. A body that every use site accepts can so be
-  rejected in a copy that no use site runs. The verdict is right for that copy. Annotating the
-  loop's result removes it.
+- **The code of an always-inlined function is not judged where nothing compiled by Lean calls
+  it.** It is judged where it is expanded and where a call of it stays a call. Reached from
+  outside (`@[export]`, `evalConst`), its compiled copy has not been judged against any caller.
+- **Compile time for everyone.** Two to four percent on code-heavy modules that write no
+  annotation (section 11), for the "keeps nothing" bit of every function.
+- **A body that is not exported.** Whether the body of a small function is visible to other
+  modules is decided where it is compiled, by `compiler.small` there. A scalar constant whose
+  body is not visible is read as a shared value, and a function that is checked where it is used
+  cannot be judged where its body cannot be seen.
+- **A reference cannot hold a unique value and give it back.** `IO.Ref.swap` and `modify` have no
+  contract; a value read or swapped out of a reference is shared. The same holds for a value
+  that comes back from a task, which the runtime never updates in place anyway.
+- **What a signature cannot say.** A read that may return a default held elsewhere
+  (`Array.get!Internal`), and the two halves of taking an element out, are still named in the
+  checker.
 - **An early `return` in a `for` loop hands back every mutable variable.** When the `return`
   depends on the result of a call, a variable that call was given is among them, and so is still
   held at the call (section 11, the decoder's loop; `earlyGiven` in the tests). The check is
