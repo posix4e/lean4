@@ -69,6 +69,8 @@ structure State where
   The set of `Decl` that we will attempt recursive specialization on in the next iteration.
   -/
   workingDecls : Array (Decl .pure) := #[]
+  /-- The specializations made for the declarations being compiled. -/
+  made : NameSet := {}
   /--
   Specialization information about specialized declarations generated in this SCC so far.
   -/
@@ -413,7 +415,13 @@ mutual
     assert! !key.hasFVar
     let usNew := levelParamsNew.map mkLevelParam
     let argsNew := params.map (.fvar ·.fvarId) ++ getRemainingArgs paramsInfo args
-    if let some declName ← findSpecCache? key then
+    let cached? ← findSpecCache? key
+    -- Where uniqueness is checked, a specialization made for an earlier declaration is not used
+    -- again: whether it borrows a parameter was settled by that declaration, and the verdict here
+    -- would depend on the order of the two.
+    let made := (← get).made
+    let cached? := if (← getConfig).uniqueChecked then cached?.filter made.contains else cached?
+    if let some declName := cached? then
       trace[Compiler.specialize.step] "cached: {declName}"
       return some (.const declName usNew argsNew)
     else
@@ -432,6 +440,7 @@ mutual
             else
               return false
       cacheSpec key specDecl.name
+      modify fun s => { s with made := s.made.insert specDecl.name }
       specDecl.saveBase
       let specDecl ← specDecl.etaExpand
       specDecl.saveBase

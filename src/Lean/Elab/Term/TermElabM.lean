@@ -1612,6 +1612,12 @@ def addTermInfo (stx : Syntax) (e : Expr) (expectedType? : Option Expr := none)
   if (← read).inPattern && !force then
     return mkPatternWithRef e stx
   else
+    if let .const declName _ := e then
+      if uniqueSigExt.contains (← getEnv) declName then
+        if let (some within, some range) := ((← read).declName?, stx.getRange?) then
+          -- Not `modifyEnv`, which empties the caches: nothing they hold depends on this.
+          modifyThe Core.State fun s =>
+            { s with env := recordUniqueCallSite s.env declName within range }
     discard <| withInfoContext'
       (pure ())
       (fun _ => mkTermInfo elaborator stx e expectedType? lctx? isBinder isDisplayableTerm)

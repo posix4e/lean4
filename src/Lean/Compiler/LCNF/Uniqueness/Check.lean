@@ -12,6 +12,7 @@ public import Lean.Compiler.LCNF.Uniqueness.Lend
 public import Lean.Compiler.LCNF.Uniqueness.Tag
 public import Lean.Compiler.LCNF.Uniqueness.Owned
 import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.ExportAttr
 import Lean.Compiler.LCNF.Internalize
 import Init.While
 import Init.Data.String.Basic
@@ -100,7 +101,13 @@ inductive FrameKind where
   | lambda
   deriving Inhabited
 
+/-- The declaration as its author named it: `p` for the `p._redArg` the compiler made of it. -/
+private def writtenName : Name → Name
+  | .str p "_redArg" => p
+  | n => n
+
 structure Ctx where
+  /-- The declaration being judged, by the name its author gave it. -/
   root : Name
   batch : Array (Decl .pure)
   kind : FrameKind
@@ -110,6 +117,14 @@ structure Ctx where
   lamStack : List Name := []
   /-- Inside a helper of another batch, whose constants are already hoisted. -/
   foreign : Bool := false
+
+/-- A verdict against the program, with what is known about where in the source it arose. -/
+structure Err where
+  msg : String
+  /-- The declaration whose call the error is about, if it is about a call. -/
+  callee? : Option Name := none
+  /-- The source name of the variable passed, if it has one. -/
+  passed? : Option Name := none
 
 structure St where
   cur : PState := {}
@@ -122,7 +137,7 @@ structure St where
   results : NameMap RShape := {}
   /-- Helpers whose entry in `results` a call has used. -/
   asked : NameSet := {}
-  errors : Array String := #[]
+  errors : Array Err := #[]
   relied : FVarIdSet := {}
   /-- Parameters taken to be released at their last use (`ownedExt`). -/
   owned : Array (Name × Nat) := #[]
@@ -150,8 +165,15 @@ private def argShape (a : Arg .pure) : M Shape :=
 private def escapeArgs (args : Array (Arg .pure)) : M Unit :=
   modifyCur fun s => args.foldl (init := s) fun s a => s.escape (s.argShape a)
 
-private def addError (msg : String) : M Unit :=
-  modify fun s => if s.errors.contains msg then s else { s with errors := s.errors.push msg }
+private def addError (msg : String) (callee? : Option Name := none)
+    (passed? : Option (Arg .pure) := none) : M Unit := do
+  let passed? ← match passed? with
+    | some (.fvar x) => do
+      let n ← getBinderName x
+      pure (if n.isInternal || n.hasMacroScopes then none else some n)
+    | _ => pure none
+  modify fun s =>
+    if s.errors.any (·.msg == msg) then s else { s with errors := s.errors.push { msg, callee?, passed? } }
 
 private def needOwned (declName : Name) (idx : Nat) : M Unit :=
   modify fun s => if s.owned.contains (declName, idx) then s else { s with owned := s.owned.push (declName, idx) }
@@ -296,7 +318,7 @@ private def classify (f : Name) : M Callee := do
     | .followed decl foreign => return .helper decl foreign
     | .unseen =>
       if marked then return .known { c with result := .plain }
-      addError s!"`{f}` asks for a unique value and is checked where it is used, but its body cannot be seen in `{(← read).root}`"
+      addError (callee? := f) s!"`{f}` asks for a unique value and is checked where it is used, but its body cannot be seen in `{(← read).root}`"
       return .known c
     | .no => return .known c
   | none =>
@@ -446,7 +468,7 @@ private def callKnown (x : FVarId) (f : Name) (c : Contract) (args : Array (Arg 
   let root := (← read).root
   if args.size != c.params.size then
     if c.hasHardParam then
-      addError s!"`{f}` has a `@*` parameter and is used as a function value in `{root}`; call it with all its arguments"
+      addError (callee? := f) s!"`{f}` has a `@*` parameter and is used as a function value in `{root}`; call it with all its arguments"
     escapeArgs args
     return .shared
   let hs ← holders live args
@@ -466,7 +488,7 @@ private def callKnown (x : FVarId) (f : Name) (c : Contract) (args : Array (Arg 
     else if ts.mark == .cond then
       condOk := false
     else
-      addError s!"`{f}` needs `{binderLabel c.binderNames[i]! i}` unique (`@*`), but in `{root}` the value passed may have another reference"
+      addError (callee? := f) (passed? := args[i]) s!"`{f}` needs `{binderLabel c.binderNames[i]! i}` unique (`@*`), but in `{root}` the value passed may have another reference"
   let mut bound : Array (Nat × Shape) := #[]
   for h : i in *...args.size do
     let ts := c.params[i]!
@@ -516,9 +538,9 @@ private def markerRule (x : FVarId) (args : Array (Arg .pure)) (live : FVarIdSet
   else
     let root := (← read).root
     if label == "result" then
-      addError s!"the result of `{declName}` is declared unique (`@*`), but in `{root}` it may have another reference"
+      addError (callee? := declName) s!"the result of `{declName}` is declared unique (`@*`), but in `{root}` it may have another reference"
     else
-      addError s!"`{declName}` needs `{label}` unique (`@*`), but in `{root}` the value passed may have another reference"
+      addError (callee? := declName) (passed? := some (.fvar y)) s!"`{declName}` needs `{label}` unique (`@*`), but in `{root}` the value passed may have another reference"
   return sh
 
 private def isClosedValue (v : LetValue .pure) : M Bool := do
@@ -752,10 +774,51 @@ builtin_initialize reliedExt : EnvExtension FVarIdSet ←
 def isRelied (fvarId : FVarId) : CoreM Bool :=
   return hasVar (reliedExt.getState (← getEnv)) fvarId
 
+/-- Whether calls of `f` are expanded where they are made, so that its kept code says little. -/
+private def expandedWhereUsed (f : Name) : CoreM Bool := do
+  let f := match f with
+    | .str p "_redArg" => p
+    | _ => f
+  let env ← getEnv
+  if (getInlineAttribute? env f).any (· != .noinline) || hasSpecializeAttribute env f then return true
+  let some info := env.find? f | return false
+  return !hasNospecializeAttribute env f && (← hasLocalInst info.type)
+
+/-- Whether `code` calls a function it was given, or one that is expanded where it is used. -/
+private partial def callsExpanded (self : Name) (code : Code .pure) : CoreM Bool := do
+  match code with
+  | .let decl k =>
+    match decl.value with
+    | .fvar _ args => if !args.isEmpty then return true
+    | .const f _ _ =>
+      if f != self && f != .str self "_redArg" && (← expandedWhereUsed f) then return true
+    | _ => pure ()
+    callsExpanded self k
+  | .fun decl k | .jp decl k => callsExpanded self decl.value <||> callsExpanded self k
+  | .cases c => c.alts.anyM fun alt => callsExpanded self alt.getCode
+  | .jmp .. | .return _ | .unreach _ => return false
+
+/--
+Whether the contract written on a function that is inlined can be held against the code kept for
+it. That code is not specialised, so it says what the function does only where nothing in it waits
+for a use: no function or instance among the parameters, and no call that is itself expanded.
+-/
+private def hasOwnContract (decl : Decl .pure) : CoreM Bool := do
+  let env ← getEnv
+  let some info := env.find? decl.name | return false
+  unless (← mentionsMarkDeep (markedType env info)) do return false
+  if hasSpecializeAttribute env decl.name || (← isInstanceReducible decl.name) then return false
+  if !hasNospecializeAttribute env decl.name && (← hasLocalInst decl.type) then return false
+  if decl.params.any (·.type matches .forallE ..) then return false
+  let .code code := decl.value | return false
+  return !(← callsExpanded decl.name code)
+
 private def isRoot (decl : Decl .pure) : CoreM Bool := do
   let env ← getEnv
-  -- Checked where it is inlined or specialised, and where a call of it survives.
-  if env.contains decl.name then return !(← decl.isTemplateLike)
+  -- Checked where it is inlined or specialised, and where a call of it survives. An exported one
+  -- is also called by code that was never checked, so its own copy is judged like any function.
+  if env.contains decl.name then
+    return isExport env decl.name || !(← decl.isTemplateLike) || (← hasOwnContract decl)
   if let .str p "_redArg" := decl.name then return env.contains p && !(← isTemplate decl)
   return false
 
@@ -772,7 +835,7 @@ private def checkDecl (decl : Decl .pure) : M Unit := do
     modifyCur fun s => { s with shapes := s.shapes.insert decl.params[i].fvarId sh }
   let result := if aligned then contract?.map (·.result) else none
   let (body, _) := annotate {} code
-  withReader (fun c => { c with root := decl.name, kind := .top result }) do
+  withReader (fun c => { c with root := writtenName decl.name, kind := .top result }) do
     run body
 
 private partial def demandsIn (asking : Asking) (code : Code .pure) : CoreM Bool := do
@@ -884,6 +947,34 @@ def withoutCheck (scc : Array (Decl .pure)) : CompilerM Unit := do
       throwError "uniqueness: `{decl.name}` came to ask for a unique value after its group was found to ask for none"
 
 /--
+Where the source of `root` names `callee`: the first place, and how many there are. The compiled
+code keeps no positions, so this is read from what the elaborator recorded.
+-/
+private def callSite? (root callee : Name) : CoreM (Option (Syntax.Range × Nat)) := do
+  let root := writtenName root
+  if root == callee then return none
+  let some sites := (uniqueCallSiteExt.getState (← getEnv)).find? callee | return none
+  let mut inside : Array Syntax.Range := #[]
+  for (within, site) in sites do
+    if within == root && !inside.any (·.start == site.start) then
+      inside := inside.push site
+  let some first := inside[0]? | return none
+  let first := inside.foldl (init := first) fun a r => if r.start < a.start then r else a
+  return some (first, inside.size)
+
+/-- Reports `e` at the call it is about, or where the declaration is if that cannot be found. -/
+private def report (root : Name) (e : Err) : CoreM Unit := do
+  let some callee := e.callee? | logError e.msg
+  let some (range, n) ← callSite? root callee | logError e.msg
+  if n == 1 then
+    logAt (.ofRange range) e.msg
+  else
+    let passed := match e.passed? with
+      | some x => s!" The value passed is `{x}`."
+      | none => ""
+    logAt (.ofRange range) s!"{e.msg}\n\nNote: `{callee}` is named {n} times in this declaration, and the compiled code does not say which of them this is. The first is shown.{passed}"
+
+/--
 Check every user-written declaration of the batch, report what fails, and record which bindings
 the verdict depends on. `sccs` is the batch as the rest of the pipeline will see it.
 -/
@@ -907,15 +998,15 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
   let mut owned : NameMap (Array Nat) := {}
   for decl in batch do
     unless (← isRoot decl) do continue
-    let ctx : Ctx := { root := decl.name, batch, kind := .top none }
+    let ctx : Ctx := { root := writtenName decl.name, batch, kind := .top none }
     let ((), s) ← (checkDecl decl).run ctx |>.run {}
     for e in s.errors do
-      unless errors.contains e do errors := errors.push e
+      unless errors.any (·.2.msg == e.msg) do errors := errors.push (decl.name, e)
     relied := relied.union s.relied
     for (n, i) in s.owned do
       owned := owned.insert n (((owned.find? n).getD #[]).push i)
-  for e in errors do
-    logError e
+  for (root, e) in errors do
+    report root e
   modifyEnv (reliedExt.setState · relied)
   modifyEnv (ownedExt.setState · owned)
 

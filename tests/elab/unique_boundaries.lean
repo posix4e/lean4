@@ -1,7 +1,7 @@
 /-!
-Uniqueness annotations at the edges of what the check follows: tasks, references, `unsafeCast`
-and `implemented_by`. Nothing unique crosses a task or a reference, because the functions that
-move a value across promise nothing about it.
+Uniqueness annotations at the edges of what the check follows: tasks, references, `unsafeCast`,
+`implemented_by` and `export`. Nothing unique crosses a task or a reference, because the
+functions that move a value across promise nothing about it.
 -/
 
 @[noinline] def put (b : @* ByteArray) (x : UInt8) : @* ByteArray :=
@@ -101,3 +101,22 @@ def viaImpl (n : Nat) : Nat :=
 /-- info: 2 -/
 #guard_msgs in
 #eval viaImpl 2
+
+/-!
+An always-inlined function is checked where it is used, not on its own. One that is exported can
+be called by code Lean did not compile, so its own copy is judged as well.
+-/
+/--
+error: `put` needs `b` unique (`@*`), but in `exportedPlain` the value passed may have another reference
+-/
+#guard_msgs in
+@[inline, export unique_test_exported_plain] def exportedPlain (b : ByteArray) : ByteArray :=
+  put b 1
+
+#guard_msgs in
+@[inline, export unique_test_exported_marked] def exportedMarked (b : @* ByteArray) : @* ByteArray :=
+  put b 1
+
+#guard_msgs in
+@[inline] def notExported (b : ByteArray) : ByteArray :=
+  put b 1

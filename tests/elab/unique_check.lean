@@ -26,6 +26,8 @@ def branch (b : @* ByteArray) : @* ByteArray :=
 /-! Used again after it was handed over. -/
 /--
 error: `put` needs `b` unique (`@*`), but in `twice` the value passed may have another reference
+
+Note: `put` is named 2 times in this declaration, and the compiled code does not say which of them this is. The first is shown. The value passed is `b`.
 -/
 #guard_msgs in
 def twice (b : @* ByteArray) : ByteArray × ByteArray :=
@@ -73,6 +75,8 @@ structure Dec where
 
 /--
 error: `put` needs `b` unique (`@*`), but in `Dec.bad` the value passed may have another reference
+
+Note: `put` is named 2 times in this declaration, and the compiled code does not say which of them this is. The first is shown. The value passed is `buf`.
 -/
 #guard_msgs in
 def Dec.bad (d : @* Dec) (x : UInt8) : @* Dec :=
@@ -287,9 +291,13 @@ def mapRows (xs : @* Array (@* ByteArray)) : @* Array (@* ByteArray) :=
 #eval (modifyAt (mapRows (mkRows 2)) 1).size
 
 /-!
-An `@[inline]` function has no compiled form of its own, so its contract is checked where its body
-ends up. The definition below is wrong and is reported at its use.
+A wrong contract on an `@[inline]` function is reported where it is defined and where its body ends
+up.
 -/
+/--
+error: the result of `wrongI` is declared unique (`@*`), but in `wrongI` it may have another reference
+-/
+#guard_msgs in
 @[inline] def wrongI (b : ByteArray) : @* ByteArray :=
   b
 
@@ -724,10 +732,10 @@ info: 0
 #eval (claimed 0).length
 
 /-!
-A helper is compiled once and reused. `readVia2` is first specialised for a caller that keeps the
-array, so its parameter is borrowed. A later caller that gives the array away gets that same
-helper, in which the caller holds the array for the whole call: rejected, and the marker fires.
-Declared in the other order, the second function is accepted.
+A specialised helper is not shared between declarations that are checked. `readVia2` is first
+specialised for a caller that keeps the array, so that helper borrows its parameter. A later caller
+that gives the array away gets a helper of its own, which owns the array, and is accepted. With the
+first helper it would be rejected, and the verdict would depend on the order of the two.
 -/
 @[specialize] def readVia2 (f : Nat → UInt8) (xs : Array ByteArray) (i : Nat) : ByteArray :=
   if h : i < xs.size then putM xs[i] (f i) else ByteArray.empty
@@ -740,18 +748,11 @@ def keepFirst (n : Nat) : Nat :=
   let xs := mkRows n
   (readVia2 (fun _ => 1) xs 1).size + xs.size
 
-/--
-error: `putM` needs `b` unique (`@*`), but in `moveSecond` the value passed may have another reference
--/
 #guard_msgs in
 def moveSecond (n : Nat) : Nat :=
   (readVia2 (fun _ => 1) (mkRows n) 1).size
 
-/--
-info: shared RC by hand
----
-info: 2
--/
+/-- info: 2 -/
 #guard_msgs in
 #eval moveSecond 2
 
@@ -846,6 +847,70 @@ info: 3
 -/
 #guard_msgs in
 #eval useKeepI 2
+
+/-!
+A contract written on an `@[inline]` function is held against its body where it is defined, like
+any other. Its uses are still judged with the body in place.
+-/
+/--
+error: the result of `lieI` is declared unique (`@*`), but in `lieI` it may have another reference
+-/
+#guard_msgs in
+@[inline] def lieI (b : ByteArray) : @* ByteArray :=
+  b
+
+/--
+error: `put` needs `b` unique (`@*`), but in `heldI` the value passed may have another reference
+-/
+#guard_msgs in
+@[inline] def heldI (b : @* ByteArray) : Nat :=
+  (put b 1).size + b.size
+
+#guard_msgs in
+@[inline] def okI (b : @* ByteArray) (x : UInt8) : @* ByteArray :=
+  put (put b x) x
+
+#guard_msgs in
+def useOkI (n : Nat) : Nat :=
+  (okI (mkB n) 1).size
+
+/-! With a parameter the compiler drops. -/
+/--
+error: the result of `lieU` is declared unique (`@*`), but in `lieU` it may have another reference
+-/
+#guard_msgs in
+@[inline] def lieU (b : ByteArray) (_ : Nat) : @* ByteArray :=
+  b
+
+/-!
+One that takes a function or an instance, or calls something that is itself expanded where it is
+used (`putAll` above, with its `map`), cannot be judged before its uses, and one with no mark has
+no contract: these are judged only where they are used.
+-/
+#guard_msgs in
+@[inline] def withI (b : @* ByteArray) (f : ByteArray → ByteArray) : @* ByteArray :=
+  f b
+
+#guard_msgs in
+def useWithI (n : Nat) : Nat :=
+  (withI (mkB n) (put · 1)).size
+
+/--
+error: the result of `withI` is declared unique (`@*`), but in `badWithI` it may have another reference
+---
+error: the result of `badWithI` is declared unique (`@*`), but in `badWithI` it may have another reference
+-/
+#guard_msgs in
+def badWithI (b : @* ByteArray) (c : ByteArray) : @* ByteArray :=
+  withI b (fun _ => c)
+
+#guard_msgs in
+@[inline] def instI {α : Type} [ToString α] (a : α) (b : ByteArray) : @* ByteArray :=
+  put b (toString a).length.toUInt8
+
+#guard_msgs in
+@[inline] def plainI (b : ByteArray) : ByteArray :=
+  put b 1
 
 /-!
 ## Loops that nest a value deeper at every turn
