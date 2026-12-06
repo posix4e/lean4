@@ -152,9 +152,18 @@ out of any of them.
 ### Functions that are always inlined
 
 A function that is `@[inline]`, `@[specialize]` or has an instance parameter is expanded where
-it is used, so it is not checked on its own. Its contract markers travel with its body and are
-checked where the body ends up. A wrong contract on such a function is reported at its uses, not
-at its definition.
+it is used, and judged there. Its contract markers travel with its body and are checked where the
+body ends up.
+
+A contract written on such a function is also held against the code the compiler keeps for it,
+where that code can be judged before any use. The kept code is not specialised, so a `map` or a
+loop in it is a call of an unknown function. It is judged when the function is `@[inline]`, takes
+no function and no instance, and calls nothing that is itself expanded where it is used. Then its
+verdict is the one the same function would get without the attribute. Otherwise a wrong contract
+shows only at the uses, and one that is never used is not reported.
+
+An `@[export]` function is called by code that Lean did not compile, so its kept code is judged
+like any function's, whatever its attributes.
 
 Not every call of such a function is expanded. A recursive `@[inline]` function never is, and a
 function with an instance parameter is not where the instance is itself a parameter. Wherever a
@@ -173,10 +182,25 @@ changes a verdict. One library constant mattered here: the placeholder that `Arr
 a slot while it works on the element. A constant whose saved code is a scalar is read as a scalar
 whether or not it was expanded.
 
-Consequence for error messages: LCNF has no source positions, so an error names the declaration
-and the binder. Under `compiler.postponeCompile` the check runs in `leanir`, and the message goes
-to its standard error with no position at all. A design that wants editor diagnostics under
-separate compilation has to decide the verdict before LCNF, or carry positions into it.
+### Where an error is reported
+
+LCNF has no source positions. The elaborator therefore records, for each declaration, where its
+source names a function that has a contract (`uniqueCallSiteExt`, filled in `addTermInfo`; nothing
+is recorded for other functions). An error about a call is reported at the place where the
+declaration names the function called. Three limits:
+
+- If the declaration names it more than once, the first place is shown, and the message says so
+  and names the variable that was passed. The compiled code does not say which call is which.
+- If the declaration does not name it (the call came in with an inlined function), the error is
+  at the declaration.
+- If the function is named once and also reached through an inlined function, the place shown is
+  the one that is written, which may be the wrong one of the two.
+
+An error about the declaration's own result is at the declaration.
+
+Under `compiler.postponeCompile` the check runs in `leanir`, and the message goes to its standard
+error with no position at all. A design that wants editor diagnostics under separate compilation
+has to decide the verdict before LCNF, or carry positions into it.
 
 ## 3. The rules: counting holders
 
@@ -473,7 +497,8 @@ accepted program whose run prints it is a *hole*.
   reader would meet the feature.
 - `tests/elab/unique_written.lean`: where marks are and are not, over the test file and over the
   whole library. `tests/elab/unique_boundaries.lean`: tasks, references, `unsafeCast`,
-  `implemented_by`. `tests/compile/unique_prims.lean`: the primitives, compiled and run.
+  `implemented_by`, `export`. `tests/elab/unique_positions.lean`: where an error is reported.
+  `tests/compile/unique_prims.lean`: the primitives, compiled and run.
 - **The standard library** is compiled by the fork's own compiler (stage 2), and its C output is
   compared with that of the unmodified compiler.
 - **The proved checker of the first prototype** as a second opinion. It has a machine-checked
@@ -734,8 +759,8 @@ is compiled twice more, at `compiler.small` 0 and 50.
 | verdicts that differ at another `compiler.small` | 0 | 0 |
 | errors in a prelude function at another `compiler.small` | 0 | 0 |
 | a marker fired (each with a static error) | 16,268 | 14,876 |
-| accepted | 10,225 | 10,225 |
-| accepted with `@[inline]` on every helper and not with `@[noinline]` | 665 | 665 |
+| accepted | 10,081 | 10,081 |
+| accepted with `@[inline]` on every helper and not with `@[noinline]` | 521 | 521 |
 | rejected with `@[inline]` on every helper and not with `@[noinline]` | 13 | 13 |
 
 - **The threshold.** Before size-based inlining was switched off for checked code, 121 verdicts
@@ -743,7 +768,10 @@ is compiled twice more, at `compiler.small` 0 and 50.
   two generators: the placeholder `Array.map` stores was a constant the compiler no longer
   expanded (section 2).
 - **Accepted only with `@[inline]`.** Two different programs: an `@[inline]` function is checked
-  where it is used, and that is the rule (section 2).
+  where it is used, and that is the rule (section 2). There were 665 before a contract written
+  on an `@[inline]` function was also held against its kept code. In this mode each generated
+  function is itself `@[inline]` and has a contract, and 144 of them break it on their own, as
+  the mode without inlining always said.
 - **Rejected only with `@[inline]`.** 13 programs, all from the generator that keeps aliases of
   rows. All were read and they are one pattern: `match cs[i]? with | some r => …` names an
   element, the array is then updated in place, and a field of `r` is read afterwards. With the
@@ -849,7 +877,7 @@ and the build system's way of clearing them was not available.
 - **Explicit `@[inline]` changes a verdict.** An unannotated function is opaque to its callers
   unless its declaration says it is expanded where it is used; then the caller is checked
   against the body. Size no longer plays a part (section 2). What remains is by attribute, in
-  both directions: of 10,000 generated programs, 665 are accepted only with `@[inline]` on their
+  both directions: of 10,000 generated programs, 521 are accepted only with `@[inline]` on their
   helpers and 13 only without.
 - **Where an alias is taken apart.** `match xs[j]? with | some r => f xs + r.other.size` keeps an
   alias `r` of an element. The compiler turns `r.other` into a `cases` on `r` and decides where
@@ -862,18 +890,22 @@ and the build system's way of clearing them was not available.
   written was broken. Fields are still reported. Without inlining the same program is rejected
   at the call. The alternative, leaving the marker on the cell, made annotated monadic code 75%
   slower.
-- **A helper compiled earlier decides.** A specialised helper is compiled once and reused. If the
-  first declaration that needs it keeps the array it passes, the helper's parameter is borrowed;
-  a later declaration that gives its array away gets the same helper, in which the caller holds
-  the array throughout, and is rejected. Declared in the other order it is accepted
-  (`keepFirst` and `moveSecond` in the tests). Both verdicts are right for the code that runs.
-  Making ownership part of what identifies a specialisation would remove the dependence.
+- **Checked code does not share specialised helpers.** The compiler reuses a specialisation made
+  for an earlier declaration. Whether that helper borrows a parameter was settled by the earlier
+  declaration, so a verdict could depend on the order of two declarations (`keepFirst` and
+  `moveSecond` in the tests). In a batch that is checked, a specialisation made for an earlier
+  declaration is therefore not used, and a new one is made. That costs code size in annotated
+  code only: the C of silo-os grew by 0.13%, and the two annotated benchmarks run the same
+  number of instructions as before. Making ownership part of what identifies a specialisation
+  would keep the sharing.
 - **A `@*` parameter is owned, also where it is only read.** A function that only reads a unique
   value should take it `@&`; with `@*` the caller gives it up. That is what the annotation says,
   but it is a change from what the compiler would have inferred for the same function without it.
-- **The code of an always-inlined function is not judged where nothing compiled by Lean calls
-  it.** It is judged where it is expanded and where a call of it stays a call. Reached from
-  outside (`@[export]`, `evalConst`), its compiled copy has not been judged against any caller.
+- **The code of an always-inlined function reached through `evalConst`.** It is judged where it
+  is expanded, where a call of it stays a call, and on its own when it is `@[export]` or carries
+  a contract that can be judged alone (section 2). An unmarked one that asks for a unique value
+  inside and is run by name through `evalConst`, which is `unsafe`, has not been judged against
+  that caller.
 - **Compile time for everyone.** Half a percent to one and a third on modules that write no
   annotation (section 11). The largest piece left is the "keeps nothing" analysis, which runs
   on every function because a caller in another module may need its answer.
@@ -911,7 +943,12 @@ and the build system's way of clearing them was not available.
   it.
 - **Recursive types.** `List (@* T)` and trees are not tracked.
 - **Polymorphism.** Which library functions may be instantiated at a unique element type.
-- **Closed terms in reused helpers.** A helper compiled for an earlier declaration has already
-  had its closed terms hoisted, so a later caller sees them as shared.
-- **Diagnostics.** Positions, and where the error appears under separate compilation.
-- **Wrong contracts on `@[inline]` functions** are reported at uses, not at the definition.
+- **Closed terms in a body compiled earlier.** Where a call of an always-inlined function stays a
+  call, its saved body is followed. That body was compiled with an earlier declaration and has
+  had its closed terms hoisted, so the caller sees them as shared. Specialised helpers no longer
+  meet this, because checked code makes its own.
+- **Diagnostics.** Which of several calls of the same function an error is about, and where the
+  error appears under separate compilation (section 2).
+- **Wrong contracts on functions that are expanded where they are used** are reported at the
+  definition only where the kept code can be judged alone (section 2). For one that takes a
+  function or an instance, or contains a loop, the definition is silent.
