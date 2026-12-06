@@ -232,7 +232,8 @@ private def withOwnNames (x : MetaM α) : CoreM α := do
   let env ← getEnv
   try x.run' finally
     setNGen ngen
-    setEnv env
+    let own := cacheExt.getState (← getEnv)
+    setEnv (cacheExt.setState env own)
 
 def getLayout? (indName : Name) : CoreM (Option IndLayout) := do
   if let some l := (cacheExt.getState (← getEnv)).layouts.find? indName then
@@ -266,6 +267,9 @@ partial def readType (tvars : Array (FVarId × Nat)) (type : Expr) (inherit : Ma
         let some x := xs[info.fieldIdx]? | return .plain
         let fieldType := (← x.fvarId!.getDecl).type
         if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return .plain
+        -- A `@*` field is unique when its structure is. A structure with one field is represented
+        -- by that field, but its type is not thereby marked wherever it is written.
+        let fieldType := if m == .none then (peelMarks fieldType .none).1 else fieldType
         readType tvars fieldType m stack
     let some layout ← getLayout? indName | return .plain
     let mut kids := #[]
@@ -401,8 +405,9 @@ def trustedContract? (declName : Name) : CoreM (Option Contract) := do
   let env ← getEnv
   if uniquePrimAttr.hasTag env declName then
     return (← getContract? declName).filter (·.trusted)
+  let some c := primContract? declName | return none
   if statesContract env declName then return none
-  return primContract? declName
+  return some c
 
 /--
 Whether each call of `declName` returns a value of its own, so that two identical calls must stay

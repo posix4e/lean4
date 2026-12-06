@@ -895,3 +895,37 @@ def useNest (n : Nat) : Nat :=
 /-- info: 2 -/
 #guard_msgs in
 #eval useNest 20
+
+/-!
+## A structure with one field
+
+`Dec1` is represented by its field. Its type is not thereby marked wherever it is written: a
+declaration that mentions it and writes no mark has no contract. (Found in silo-os, whose
+service is a constant of type `Service σ (Option Decoder)`.)
+-/
+structure Dec1 where
+  pending : @* ByteArray
+
+@[noinline] def Dec1.fresh (n : Nat) : @* Dec1 :=
+  { pending := ByteArray.emptyWithCapacity n }
+
+@[noinline] def Dec1.add (d : @* Dec1) (x : UInt8) : @* Dec1 :=
+  { d with pending := d.pending.push x }
+
+structure Svc1 (κ : Type) where
+  fresh : κ
+  receive : κ → UInt8 → Option κ × Nat
+
+def svc1 : Svc1 (Option Dec1) where
+  fresh := none
+  receive connection x :=
+    let d := match connection with
+      | none => Dec1.fresh 4
+      | some d => claim% "a connection's decoder" d
+    let d := d.add x
+    let n := d.pending.size
+    (some (some d), n)
+
+/-- info: 1 -/
+#guard_msgs in
+#eval (svc1.receive none 1).2

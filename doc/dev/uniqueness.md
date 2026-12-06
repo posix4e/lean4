@@ -428,7 +428,7 @@ Numbers are in section 11.
 - **Array programs.** The element idiom of section 3, the table of section 7, a unique state
   through a monad (section 1), and the two array benchmarks annotated. The primitives carry
   their contracts in `Init`.
-- **Performance.** Code without annotations is compiled to the same C, at half a percent to four
+- **Performance.** Code without annotations is compiled to the same C, at half a percent to three
   percent more compile time (section 11). Annotated code runs at
   the speed of the plain code once markers stop hiding constructors (section 5); before that a
   monadic benchmark was 75% slower. Nothing is gained in speed by annotating: the gain is that
@@ -462,6 +462,8 @@ accepted program whose run prints it is a *hole*.
   The file as written is also compiled at `compiler.small` 0 and 50; a verdict that differs from
   the one at the default is a failure. The whole run is done twice: in the debug build, and as a
   normal build with hand-written markers (`HUNT_MARKERS=manual`).
+- `tests/elab/unique_example.lean`: one program from a silent copy to a checked contract, as a
+  reader would meet the feature.
 - `tests/elab/unique_written.lean`: where marks are and are not, over the test file and over the
   whole library. `tests/elab/unique_boundaries.lean`: tasks, references, `unsafeCast`,
   `implemented_by`. `tests/compile/unique_prims.lean`: the primitives, compiled and run.
@@ -584,11 +586,17 @@ comes out is `inc decoder; let r := Decoder.feed decoder chunk`, and `feed` woul
 on every chunk. What looked like a limit of the checker was a copy.
 
 With the primitives annotated in `Init` and the whole package built by this compiler (branch
-`unique-v2` of silo-os): 17 of its 18 executables build with no change beyond the three above,
-and its tests pass. The main executable is rejected with one error, in a service that keeps a
-decoder next to a stored handler; it was not analysed. The package's benchmark of the buffer
-alone, 64 KiB appended in 17 pieces: 5.2 µs with the buffer held once, 17.0 µs with a second
-reference held, where each append copies what came before.
+`unique-v2` of silo-os): all 18 executables and the proofs build with no change beyond the three
+above, and its tests pass. The package's benchmark of the buffer alone, 64 KiB appended in 17
+pieces: 4.8 µs with the buffer held once, 16.1 µs with a second reference held, where each
+append copies what came before.
+
+The package found a fault no test had. Its service is a constant of type
+`Service σ (Option Decoder)`, and `Decoder` has one field, `pending : @* ByteArray`. A structure
+with one field is represented by that field, and its type was read as the field's type, mark
+included, wherever it was written. So a declaration with no mark in it had a contract, and
+failed it. A `@*` field counts when its structure is marked, whatever the structure's
+representation.
 
 ### Two benchmarks, annotated
 
@@ -614,18 +622,21 @@ this compiler on its own library against the unmodified one on its own, best of 
 
 | module | unmodified | this compiler | |
 |---|---|---|---|
-| `Init.Data.Array.Lemmas` | 38.77 G | 38.95 G | +0.5% |
-| `Std.Data.HashMap.Lemmas` | 18.48 G | 18.58 G | +0.5% |
-| `Std.Http.Protocol.H1.Encode` | 1.537 G | 1.568 G | +2.0% |
-| `Lean.Elab.Do.Legacy` | 29.66 G | 30.41 G | +2.5% |
-| `Lean.Meta.SynthInstance` | 12.78 G | 13.26 G | +3.8% |
+| `Init.Data.Array.Lemmas` | 38.82 G | 39.06 G | +0.6% |
+| `Std.Data.HashMap.Lemmas` | 18.48 G | 18.57 G | +0.5% |
+| `Std.Http.Protocol.H1.Encode` | 1.537 G | 1.563 G | +1.7% |
+| `Lean.Elab.Do.Legacy` | 29.65 G | 30.29 G | +2.2% |
+| `Lean.Meta.SynthInstance` | 12.78 G | 13.18 G | +3.2% |
 
-Half a percent where a module is mostly proofs, two to four where it is mostly code. This is the
-one cost to code that does not use the feature, and it is not optimised. A profile of the last
-module puts under half a percent in the check's own functions; the rest is spread over
-allocation and name comparison, which is what the "keeps nothing" analysis of section 4 does on
-every function compiled. Computing that bit only when a checked caller asks for it would remove
-most of it, at the price of having no bit for a function whose body is not exported.
+Half a percent where a module is mostly proofs, two to three where it is mostly code. This is
+the one cost to code that does not use the feature, and it is only partly explained. Sampling
+`SynthInstance` by instruction: the check's own code is 0.3% of the total (0.09 the "keeps
+nothing" analysis, 0.13 finding out whether a batch asks for a unique value), and the scan of
+the constants each definition uses is 0.16. The other 2.7 are spread over memory management
+(`lean_dec_ref_cold` alone is 0.8) and the compiler's bookkeeping of variables, with no routine
+standing out, and what triggers them was not found. A first version of the analysis computed a
+whole contract for every function implemented in C that it met, to read one borrow flag;
+removing that took 0.3 to 0.6 off the code-heavy modules.
 
 *Annotated code.* Instructions, mean of five runs at the benchmark sizes, with the benchmark
 harness (`tests/compile_bench/run_bench.sh`):
@@ -741,6 +752,8 @@ Defects found while this was built, and by what:
 - Probing by hand, before changing the rule for kept copies, found a hole no generator reaches:
   an unmarked `@[inline]` function that is recursive is never expanded, and nothing judged its
   body (section 2). 60,000 generated compilations had passed with it present.
+- Building silo-os whole found that a structure with one `@*` field was read as marked wherever
+  its type was written (above, "What a real program needed").
 - Annotating `Init` found three more. A declaration with any mark in its type was recorded as
   asking for a unique value, which made every caller of `Array.push` checked code. A function
   implemented in C was recorded as keeping all its arguments, which showed only once the library
@@ -840,8 +853,8 @@ uses the first generation, whose library is compiled by a snapshot of this same 
 - **The code of an always-inlined function is not judged where nothing compiled by Lean calls
   it.** It is judged where it is expanded and where a call of it stays a call. Reached from
   outside (`@[export]`, `evalConst`), its compiled copy has not been judged against any caller.
-- **Compile time for everyone.** Two to four percent on code-heavy modules that write no
-  annotation (section 11), for the "keeps nothing" bit of every function.
+- **Compile time for everyone.** Two to three percent on code-heavy modules that write no
+  annotation, most of it not yet attributed (section 11).
 - **A body that is not exported.** Whether the body of a small function is visible to other
   modules is decided where it is compiled, by `compiler.small` there. A scalar constant whose
   body is not visible is read as a shared value, and a function that is checked where it is used
