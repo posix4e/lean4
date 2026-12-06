@@ -93,8 +93,8 @@ Examples:
  * `"abc" ++ "def" = "abcdef"`
  * `"" ++ "" = ""`
 -/
-@[extern "lean_string_append", expose, implicit_reducible]
-def String.append (s : String) (t : @& String) : String where
+@[extern "lean_string_append", unique_prim, expose, implicit_reducible]
+def String.append (s : @*? String) (t : @& String) : @*? String where
   toByteArray := s.toByteArray ++ t.toByteArray
   isValidUTF8 := s.isValidUTF8.append t.isValidUTF8
 
@@ -120,8 +120,8 @@ from that point on causes a panic instead of a silent copy.
 
 To debug where the non-linearity is coming from you can set a breakpoint on `lean_internal_panic`.
 -/
-@[never_extract, extern "lean_string_mark_linear", expose]
-def String.markLinear (s : String) : String := s
+@[never_extract, extern "lean_string_mark_linear", unique_prim, expose]
+def String.markLinear (s : @*? String) : @*? String := s
 
 @[simp, grind =] theorem String.markLinear_eq {s : String} : s.markLinear = s := rfl
 
@@ -130,8 +130,8 @@ Returns `t`, propagating the linearity marker of `s` onto it. This is a no-op lo
 
 See also `String.markLinear`.
 -/
-@[never_extract, extern "lean_string_propagate_mark", expose]
-def String.propagateMark (s : @& String) (t : String) : String := t
+@[never_extract, extern "lean_string_propagate_mark", unique_prim, expose]
+def String.propagateMark (s : @& String) (t : @*? String) : @*? String := t
 
 @[simp, grind =] theorem String.propagateMark_eq {s t : String} : s.propagateMark t = t := rfl
 

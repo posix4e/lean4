@@ -57,6 +57,42 @@ Nothing is inferred across a declaration the user wrote. An unannotated function
 known unique, and a body that needs a parameter unique must say so. The only inferred fact that
 crosses declarations is one bit per parameter (section 4).
 
+That includes the elaborator. A mark is part of a declaration's signature only where the
+declaration writes it:
+
+```lean
+def f (b : @* ByteArray) := put b 1      -- contract: (@* ByteArray) → ByteArray
+def g (b) := put b 1                     -- no contract, and its body is rejected
+```
+
+### Where the marks are kept
+
+Not in the type. When a definition is added to the environment, its signature as written goes
+into a table beside it (`uniqueSigExt`), and the type the environment holds has no mark. Only the
+uniqueness check reads the table. Type checking, unification, tactics and `#check` see the plain
+type, so `put b 1 = put b 1` is an equation at `ByteArray`, and a theorem about an annotated
+function does not mention the annotation.
+
+The first version of this design kept a mark as metadata in the type, as `@&` is kept. That is
+not free, and the cost is not where one looks for it. A marked function used as a value is no
+longer syntactically equal to the same function unmarked; the elaborator then takes a different
+path through unification and draws a different number of fresh names; and the order in which the
+compiler emits join points and reference-count decrements depends on those names. With marks on
+the array primitives, 28 library modules that write no annotation compiled to C that differed
+from the baseline in the order of their variables, and marks appeared in the statements of
+library theorems about `push`, `set` and `replicate`. Removing the mark at each place where an
+inferred type is made (an application, a partial application, an expected type, an argument)
+reduced both and ended neither. Keeping the mark out of the type ends both: section 11 compares the C.
+
+Within the declaration being elaborated the binders still carry their marks, so the type inferred
+for an application or a partial application drops them, and a header erases the marks in whatever
+was still a metavariable when it had been elaborated. A mark inside a type argument that a
+signature writes, as in `StateM (@* σ) α`, is part of the recorded signature. A mark on a
+structure field stays in the type of the constructor.
+
+`implemented_by` asks that both functions have the same recorded signature, so that the code
+which runs was judged against the contract its callers rely on.
+
 ## 2. Where the check runs
 
 At the end of the mono phase, after `saveMono` and before `extractClosed` and `toImpure`.
@@ -108,11 +144,27 @@ out of any of them.
 
 ### Functions that are always inlined
 
-An `@[inline]` or specialisable function has no compiled form that its callers use, so it is not
-checked on its own. Its contract markers travel with its body and are checked where the body ends
-up. A wrong contract on such a function is reported at its uses, not at its definition. Where a
-call of one survives, its saved body is followed like that of a helper; if the body is not
-available, its `@*` parameters are still demanded and its result is not trusted.
+A function that is `@[inline]`, `@[specialize]` or has an instance parameter is expanded where
+it is used, so it is not checked on its own. Its contract markers travel with its body and are
+checked where the body ends up. A wrong contract on such a function is reported at its uses, not
+at its definition.
+
+Not every call of such a function is expanded. A recursive `@[inline]` function never is, and a
+function with an instance parameter is not where the instance is itself a parameter. Wherever a
+call of one stays a call, its saved body is followed like that of a helper, if its code asks for
+a unique value. The part of such a function that is left when unused parameters are dropped
+(`f._redArg`) is treated as the function is. If the body cannot be seen, a marked function is
+taken at what it asks for and nothing it promises is relied on, and an unmarked one that asks for
+a unique value inside is an error.
+
+Nothing else is expanded on the way to the check. In a batch that asks for a unique value, the
+compiler does not inline a declaration of the environment because it is small, and the settings
+that steer inlining and specialisation (`compiler.small`, `compiler.maxRecInline`,
+`compiler.maxRecInlineIfReduce`, `compiler.maxRecSpecialize`) are at their defaults. So an
+unannotated function is opaque to its callers whatever its size, and no option of the optimiser
+changes a verdict. One library constant mattered here: the placeholder that `Array.map` stores in
+a slot while it works on the element. A constant whose saved code is a scalar is read as a scalar
+whether or not it was expanded.
 
 Consequence for error messages: LCNF has no source positions, so an error names the declaration
 and the binder. Under `compiler.postponeCompile` the check runs in `leanir`, and the message goes
@@ -199,8 +251,12 @@ things are then needed.
   path through such a call is taken not to return. Rounds repeat until neither the parameter
   state nor the description changes; the description only ever loses unique positions.
 
-The description is finite because a position deeper than a fixed bound is taken as shared, the
-same bound the merge uses.
+A loop can nest a value deeper at every turn, as `go (x, x)` does, or a loop that conses onto a
+chain with a `@*` tail. So that the states it can reach are finitely many, a helper's parameters
+and result may not nest tracked values deeper than their types say or than what the helper was
+first entered with; what lies below counts as escaped. The limit for a type is one for the value,
+plus the deepest of its type arguments, plus the deepest of its `@*` fields, with a type inside
+itself counted once, as where a contract is read. No constant is involved.
 
 ### `for` with an early return
 
@@ -239,14 +295,15 @@ It is stored next to the borrow flag and exported the same way. It is what makes
 
 It is also the escape fact a stack-allocation design needs for the top-level object (section 8).
 
-Declared `@&` parameters of `extern` functions are taken to have the bit. Reads that return a
-part of their argument (`Array.getInternal`, `uget`, `get!Internal`) are listed separately as
-returning a view of the element position.
+Declared `@&` parameters of `extern` functions are taken to have the bit where the result is a
+scalar, and for a primitive marked `@[unique_prim]` (section 7) always. No bit is stored for a
+function without code. Reads that return a part of their argument (`Array.getInternal`, `uget`,
+`get!Internal`) say so in their contract: the result is another holder of the element position.
 
 ## 5. What the compiler does so that the annotation holds
 
 - **Not merged.** In a batch that asks for a unique value, `cse` and the `toLCNF` cache do not
-  merge two calls of a function whose result is `@*`, nor two calls of an array allocator.
+  merge two calls of a function whose result is `@*`, which the array allocators are.
   Otherwise `let a := mkEmpty n; let b := mkEmpty n` is one array. Elsewhere merging is as before.
 - **Not reordered.** `floatLetIn` does not move a read of a value that can hold a reference past
   a contract marker. Two cases were found by the random programs. With the marker of an inlined
@@ -327,13 +384,39 @@ stay unique for its whole life, `@*` on the signatures it passes through.
 
 ## 7. Library contracts
 
-Until `@*?` is written in `Init`, the contracts of the array primitives are a table inside the
-checker (`primTable` in `Uniqueness/Contract.lean`): which argument is the container, whether the result is fresh,
-conditional, or a view of the element position, and which argument is stored into it. The table
-is trusted, as an `extern` is. `tests/compile/unique_prims.lean` uses each entry on its in-range
-and its out-of-range path (an index past the end, a `set!` that panics, an empty array, a copy
-with ranges outside both arrays, growth past the capacity) in accepted functions, compiled as a
-normal build, with consumers that report a shared value: none is reported.
+The array, byte array and string primitives state their contracts in `Init`:
+
+```lean
+@[extern "lean_array_push", unique_prim]
+def Array.push {α : Type u} (a : @*? Array α) (v : α) : @*? Array α
+
+@[extern "lean_mk_empty_array_with_capacity", unique_prim]
+def Array.emptyWithCapacity {α : Type u} (c : @& Nat) : @* Array α
+
+@[extern "lean_array_fget", unique_prim]
+def Array.getInternal {α : Type u} (a : @& Array α) (i : @& Nat) (h : i < a.size) : α
+```
+
+`@[unique_prim]` says that the signature is the whole contract and is taken on trust, as the code
+of an `extern` is: an argument the primitive borrows it does not keep, and the values of its type
+parameters in its result are the ones it was given, each in at most one place. That is what lets
+`push` put `v` into the array, and `getInternal` return a part of it. 27 primitives carry it.
+`Array.replicate` has `@*` on its result and no attribute, because it puts one value in many
+places: read without trust, its elements are shared, which is right.
+
+Two reads stay in a table inside the checker, `Array.get!Internal` and its borrowed twin: out of
+range they return a default value held elsewhere, and no signature can say that yet. The names of
+the reads and stores that make up "taking an element out" (section 3) are also still listed in
+the checker.
+
+A promise asks nothing of a caller. A function whose marks are only `@*` on its result or `@*?`
+does not make the code that calls it checked code (section 2), so these annotations leave every
+program that writes no annotation compiled as before (section 11).
+
+`tests/compile/unique_prims.lean` uses each primitive on its in-range and its out-of-range path
+(an index past the end, a `set!` that panics, an empty array, a copy with ranges outside both
+arrays, growth past the capacity) in accepted functions, compiled as a normal build, with
+consumers that report a shared value: none is reported.
 
 Type variables of any other polymorphic function are instantiated without marks. A function such
 as `fun x => (x, x)` is not parametric in uniqueness, and nothing here checks that one is.
@@ -343,8 +426,8 @@ as `fun x => (x, x)` is not parametric in uniqueness, and nothing here checks th
 Numbers are in section 11.
 
 - **Array programs.** The element idiom of section 3, the table of section 7, a unique state
-  through a monad (section 1), and the two array benchmarks annotated. `@*?` is not yet written
-  in `Init`: the table stands in for it.
+  through a monad (section 1), and the two array benchmarks annotated. The primitives carry
+  their contracts in `Init`.
 - **Performance.** Code without annotations is compiled to the same C. Annotated code runs at
   the speed of the plain code once markers stop hiding constructors (section 5); before that a
   monadic benchmark was 75% slower. Nothing is gained in speed by annotating: the gain is that

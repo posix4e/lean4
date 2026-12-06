@@ -92,8 +92,8 @@ The array is modified in-place if there are no other references to it.
 
 If the index is out of bounds, function panics.
 -/
-@[extern "lean_byte_array_set"]
-def set! : ByteArray → (@& Nat) → UInt8 → ByteArray
+@[extern "lean_byte_array_set", unique_prim]
+def set! : (@*? ByteArray) → (@& Nat) → UInt8 → @*? ByteArray
   | ⟨bs⟩, i, b => ⟨bs.set! i b⟩
 
 /--
@@ -104,12 +104,12 @@ proof can usually be omitted, and will be synthesized automatically.
 
 The array is modified in-place if there are no other references to it.
 -/
-@[extern "lean_byte_array_fset"]
-def set : (a : ByteArray) → (i : @& Nat) → UInt8 → (h : i < a.size := by get_elem_tactic) → ByteArray
+@[extern "lean_byte_array_fset", unique_prim]
+def set : (a : @*? ByteArray) → (i : @& Nat) → UInt8 → (h : i < a.size := by get_elem_tactic) → @*? ByteArray
   | ⟨bs⟩, i, b, h => ⟨bs.set i b h⟩
 
-@[extern "lean_byte_array_uset", inherit_doc ByteArray.set]
-def uset : (a : ByteArray) → (i : USize) → UInt8 → (h : i.toNat < a.size := by get_elem_tactic) → ByteArray
+@[extern "lean_byte_array_uset", unique_prim, inherit_doc ByteArray.set]
+def uset : (a : @*? ByteArray) → (i : USize) → UInt8 → (h : i.toNat < a.size := by get_elem_tactic) → @*? ByteArray
   | ⟨bs⟩, i, v, h => ⟨bs.uset i v h⟩
 
 /--
@@ -121,8 +121,8 @@ from that point on causes a panic instead of a silent copy.
 
 To debug where the non-linearity is coming from you can set a breakpoint on {lit}`lean_internal_panic`.
 -/
-@[never_extract, extern "lean_sarray_mark_linear"]
-def markLinear (a : ByteArray) : ByteArray := a
+@[never_extract, extern "lean_sarray_mark_linear", unique_prim]
+def markLinear (a : @*? ByteArray) : @*? ByteArray := a
 
 @[simp, grind =] theorem markLinear_eq {a : ByteArray} : a.markLinear = a := rfl
 
@@ -131,8 +131,8 @@ Returns {name}`b`, propagating the linearity marker of {name}`a` onto it. This i
 
 See also {name}`ByteArray.markLinear`.
 -/
-@[never_extract, extern "lean_sarray_propagate_mark"]
-def propagateMark (a : @& ByteArray) (b : ByteArray) : ByteArray := b
+@[never_extract, extern "lean_sarray_propagate_mark", unique_prim]
+def propagateMark (a : @& ByteArray) (b : @*? ByteArray) : @*? ByteArray := b
 
 @[simp, grind =] theorem propagateMark_eq {a b : ByteArray} : a.propagateMark b = b := rfl
 
@@ -156,8 +156,8 @@ Copies the slice at `[srcOff, srcOff + len)` in {name}`src` to `[destOff, destOf
 {name}`dest`, growing {name}`dest` if necessary. If {name}`exact` is {name}`false`, the capacity
 will be doubled when grown.
 -/
-@[extern "lean_byte_array_copy_slice"]
-def copySlice (src : @& ByteArray) (srcOff : Nat) (dest : ByteArray) (destOff len : Nat) (exact : Bool := true) : ByteArray :=
+@[extern "lean_byte_array_copy_slice", unique_prim]
+def copySlice (src : @& ByteArray) (srcOff : Nat) (dest : @*? ByteArray) (destOff len : Nat) (exact : Bool := true) : @*? ByteArray :=
   ⟨dest.data.extract 0 destOff ++ src.data.extract srcOff (srcOff + len) ++ dest.data.extract (destOff + min len (src.data.size - srcOff)) dest.data.size⟩
 
 /--

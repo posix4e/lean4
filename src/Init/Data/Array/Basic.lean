@@ -170,7 +170,7 @@ Low-level indexing operator which is as fast as a C array read.
 
 This avoids overhead due to unboxing a `Nat` used as an index.
 -/
-@[extern "lean_array_uget", simp, expose, implicit_reducible]
+@[extern "lean_array_uget", unique_prim, simp, expose, implicit_reducible]
 def uget (xs : @& Array α) (i : USize) (h : i.toNat < xs.size) : α :=
   xs[i.toNat]
 
@@ -179,7 +179,7 @@ Version of `Array.uget` that does not increment the reference count of its resul
 
 This is only intended for direct use by the compiler.
 -/
-@[extern "lean_array_uget_borrowed"]
+@[extern "lean_array_uget_borrowed", unique_prim]
 unsafe opaque ugetBorrowed (xs : @& Array α) (i : USize) (h : i.toNat < xs.size) : α :=
   xs.uget i h
 
@@ -189,8 +189,8 @@ in-place when the reference to the array is unique.
 
 This avoids overhead due to unboxing a `Nat` used as an index.
 -/
-@[extern "lean_array_uset", expose, implicit_reducible]
-def uset (xs : Array α) (i : USize) (v : α) (h : i.toNat < xs.size) : Array α :=
+@[extern "lean_array_uset", unique_prim, expose, implicit_reducible]
+def uset (xs : @*? Array α) (i : USize) (v : α) (h : i.toNat < xs.size) : @*? Array α :=
   xs.set i.toNat v h
 
 /--
@@ -202,8 +202,8 @@ Examples:
 * `#["orange", "yellow"].pop = #["orange"]`
 * `(#[] : Array String).pop = #[]`
 -/
-@[extern "lean_array_pop", expose]
-def pop (xs : Array α) : Array α where
+@[extern "lean_array_pop", unique_prim, expose]
+def pop (xs : @*? Array α) : @*? Array α where
   toList := xs.toList.dropLast
 
 @[simp, grind =] theorem size_pop {xs : Array α} : xs.pop.size = xs.size - 1 := by
@@ -220,8 +220,8 @@ from that point on causes a panic instead of a silent copy.
 
 To debug where the non-linearity is coming from you can set a breakpoint on `lean_internal_panic`.
 -/
-@[never_extract, extern "lean_array_mark_linear", expose]
-def markLinear (xs : Array α) : Array α := xs
+@[never_extract, extern "lean_array_mark_linear", unique_prim, expose]
+def markLinear (xs : @*? Array α) : @*? Array α := xs
 
 @[simp, grind =] theorem markLinear_eq {xs : Array α} : xs.markLinear = xs := rfl
 
@@ -230,8 +230,8 @@ Returns `ys`, propagating the linearity marker of `xs` onto it. This is a no-op 
 
 See also `Array.markLinear`.
 -/
-@[never_extract, extern "lean_array_propagate_mark", expose]
-def propagateMark {α : Type u} {β : Type v} (xs : @& Array α) (ys : Array β) : Array β := ys
+@[never_extract, extern "lean_array_propagate_mark", unique_prim, expose]
+def propagateMark {α : Type u} {β : Type v} (xs : @& Array α) (ys : @*? Array β) : @*? Array β := ys
 
 @[simp, grind =] theorem propagateMark_eq {α : Type u} {β : Type v} {xs : Array α} {ys : Array β} :
     xs.propagateMark ys = ys := rfl
@@ -247,7 +247,7 @@ Examples:
  * `Array.replicate 0 "anything" = #[]`
 -/
 @[extern "lean_mk_array", expose]
-def replicate {α : Type u} (n : Nat) (v : α) : Array α where
+def replicate {α : Type u} (n : Nat) (v : α) : @* Array α where
   toList := List.replicate n v
 
 /--
@@ -260,8 +260,8 @@ Examples:
 * `#["red", "green", "blue", "brown"].swap 1 2 = #["red", "blue", "green", "brown"]`
 * `#["red", "green", "blue", "brown"].swap 3 0 = #["brown", "green", "blue", "red"]`
 -/
-@[extern "lean_array_fswap", expose]
-def swap (xs : Array α) (i j : @& Nat) (hi : i < xs.size := by get_elem_tactic) (hj : j < xs.size := by get_elem_tactic) : Array α :=
+@[extern "lean_array_fswap", unique_prim, expose]
+def swap (xs : @*? Array α) (i j : @& Nat) (hi : i < xs.size := by get_elem_tactic) (hj : j < xs.size := by get_elem_tactic) : @*? Array α :=
   let v₁ := xs[i]
   let v₂ := xs[j]
   let xs'  := xs.set i v₂
@@ -283,8 +283,8 @@ Examples:
 * `#["red", "green", "blue", "brown"].swapIfInBounds 0 4 = #["red", "green", "blue", "brown"]`
 * `#["red", "green", "blue", "brown"].swapIfInBounds 9 2 = #["red", "green", "blue", "brown"]`
 -/
-@[extern "lean_array_swap", expose]
-def swapIfInBounds (xs : Array α) (i j : @& Nat) : Array α :=
+@[extern "lean_array_swap", unique_prim, expose]
+def swapIfInBounds (xs : @*? Array α) (i j : @& Nat) : @*? Array α :=
   if h₁ : i < xs.size then
   if h₂ : j < xs.size then swap xs i j
   else xs

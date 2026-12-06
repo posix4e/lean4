@@ -1,8 +1,10 @@
 import Lean
 
 /-!
-A uniqueness mark is part of a declaration's type only where the declaration wrote it. A type the
-elaborator inferred, from a call of a `@*` function or from a `@*` binder, carries none.
+A uniqueness mark is part of a declaration's signature only where the declaration wrote it, and it
+is kept beside the declaration: the type the environment holds has no mark. So a type the
+elaborator infers, from a call of a `@*` function or from a `@*` binder, carries none, and neither
+does anything that is unified with one.
 -/
 
 open Lean
@@ -47,6 +49,20 @@ where
 
 theorem same (b : ByteArray) : put b 1 = put b 1 := rfl
 
+/-! The type a call is expected to have is unified with the declared result of its function. -/
+theorem sameElem (b : ByteArray) : (put b 1)[0]? = (put b 1)[0]? := rfl
+
+theorem sameSome (b : ByteArray) : some (put b 1) = some (put b 1) := rfl
+
+/-! A partial application and a function passed as a value have a function type. -/
+theorem samePartial (b : ByteArray) : put b = fun x => put b x := rfl
+
+theorem sameFn : put = fun b x => put b x := rfl
+
+noncomputable def viaMap (b : ByteArray) (m : Option UInt8) : Option ByteArray := put b <$> m
+
+noncomputable def viaFold (bs : Array UInt8) (init : ByteArray) : ByteArray := bs.foldl put init
+
 /-! A function passed as a value: its type is unified with the type of `foldl`'s argument. -/
 def viaValue (bs : Array UInt8) (init : @* ByteArray) := bs.foldl put init
 
@@ -54,46 +70,102 @@ def viaMatch (b : @* ByteArray) : Nat :=
   match put b 1 with
   | c => c.size
 
-set_option pp.mdata true
+/-- The signature of a declaration as its contract reads it. -/
+def sig (declName : Name) : CoreM Unit := do
+  let env ← getEnv
+  let some info := env.find? declName | throwError "unknown {declName}"
+  withOptions (pp.mdata.set · true) do
+    logInfo m!"{declName} : {markedType env info}"
+
+/-- info: put : ([mdata unique:true] ByteArray) → UInt8 → [mdata unique:true] ByteArray -/
+#guard_msgs in #eval sig ``put
 
 /-- info: omitted : ([mdata unique:true] ByteArray) → ByteArray -/
-#guard_msgs in #check @omitted
+#guard_msgs in #eval sig ``omitted
 
 /-- info: omittedOwn : ([mdata unique:true] ByteArray) → ByteArray -/
-#guard_msgs in #check @omittedOwn
+#guard_msgs in #eval sig ``omittedOwn
 
 /-- info: omittedNested : Nat → Array ByteArray -/
-#guard_msgs in #check @omittedNested
+#guard_msgs in #eval sig ``omittedNested
 
 /-- info: binder : ByteArray → ByteArray -/
-#guard_msgs in #check @binder
+#guard_msgs in #eval sig ``binder
 
 /-- info: whereClause.go : ([mdata unique:true] ByteArray) → ByteArray -/
-#guard_msgs in #check @whereClause.go
+#guard_msgs in #eval sig ``whereClause.go
 
 /-- info: viaValue : Array UInt8 → ([mdata unique:true] ByteArray) → ByteArray -/
-#guard_msgs in #check @viaValue
+#guard_msgs in #eval sig ``viaValue
+
+/-! The type the environment holds has no mark. -/
+set_option pp.mdata true in
+/-- info: put : ByteArray → UInt8 → ByteArray -/
+#guard_msgs in #check @put
 
 def marked (e : Expr) : Bool :=
   (e.find? fun e => isMarkedUnique e || isMarkedUniqueIf e).isSome
 
 /-!
-Every constant of this file whose type has a mark. `binder`, `omittedNested` and the theorem
-`same`, whose statement mentions two calls of `put`, are not among them.
+Every declaration of this file with a contract. `binder`, `omittedNested` and the theorems, whose
+statements mention calls of `put`, are not among them.
 -/
 /--
 info: [mkRows, omitted, omittedOwn, put, viaMatch, viaValue, whereClause, whereWritten, whereClause.go, whereWritten.go]
 -/
 #guard_msgs in
 #eval show CoreM Unit from do
-  let names := (← getEnv).constants.map₂.foldl (init := #[]) fun acc n c =>
-    if marked c.type then acc.push n else acc
+  let env ← getEnv
+  let names := env.constants.map₂.foldl (init := #[]) fun acc n _ =>
+    if (uniqueSigExt.find? env n).isSome then acc.push n else acc
   logInfo m!"{names.qsort Name.lt}"
 
-/-! No declaration of the library has one. -/
+/-! No type or value of this file holds a mark, and no type of the library does. -/
+/-- info: [] -/
+#guard_msgs in
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let names := env.constants.map₂.foldl (init := #[]) fun acc n c =>
+    if marked c.type || (c.value?.any marked) then acc.push n else acc
+  logInfo m!"{names.qsort Name.lt}"
+
 /-- info: [] -/
 #guard_msgs in
 #eval show CoreM Unit from do
   let names := (← getEnv).constants.map₁.fold (init := #[]) fun acc n c =>
     if marked c.type then acc.push n else acc
+  logInfo m!"{names.qsort Name.lt}"
+
+/-! The declarations of the library with a contract: the primitives annotated in `Init`. -/
+/--
+info: [Array.emptyWithCapacity,
+ Array.markLinear,
+ Array.mkEmpty,
+ Array.pop,
+ Array.propagateMark,
+ Array.push,
+ Array.replicate,
+ Array.set,
+ Array.set!,
+ Array.swap,
+ Array.swapIfInBounds,
+ Array.uset,
+ ByteArray.copySlice,
+ ByteArray.emptyWithCapacity,
+ ByteArray.markLinear,
+ ByteArray.propagateMark,
+ ByteArray.push,
+ ByteArray.set,
+ ByteArray.set!,
+ ByteArray.uset,
+ String.append,
+ String.markLinear,
+ String.propagateMark,
+ String.push]
+-/
+#guard_msgs in
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let names := env.constants.map₁.fold (init := #[]) fun acc n _ =>
+    if (uniqueSigExt.find? env n).isSome then acc.push n else acc
   logInfo m!"{names.qsort Name.lt}"
