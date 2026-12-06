@@ -583,6 +583,13 @@ state back, `decoder` included, so `decoder` is still held when `feed` is called
 comes out is `inc decoder; let r := Decoder.feed decoder chunk`, and `feed` would copy the buffer
 on every chunk. What looked like a limit of the checker was a copy.
 
+With the primitives annotated in `Init` and the whole package built by this compiler (branch
+`unique-v2` of silo-os): 17 of its 18 executables build with no change beyond the three above,
+and its tests pass. The main executable is rejected with one error, in a service that keeps a
+decoder next to a stored handler; it was not analysed. The package's benchmark of the buffer
+alone, 64 KiB appended in 17 pieces: 5.2 µs with the buffer held once, 17.0 µs with a second
+reference held, where each append copies what came before.
+
 ### Two benchmarks, annotated
 
 `tests/compile_bench/qsort_unique.lean` and `unionfind_unique.lean` are the two array benchmarks
