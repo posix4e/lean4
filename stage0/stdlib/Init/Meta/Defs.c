@@ -18259,8 +18259,8 @@ return v___x_5392_;
 else
 {
 lean_object* v___x_5393_; 
-lean_dec(v_pre_5365_);
 lean_dec_ref_known(v_pre_5364_, 2);
+lean_dec(v_pre_5365_);
 lean_dec_ref_known(v_pre_5363_, 2);
 lean_dec_ref_known(v_kind_5362_, 2);
 lean_dec_ref_known(v___x_5361_, 3);
