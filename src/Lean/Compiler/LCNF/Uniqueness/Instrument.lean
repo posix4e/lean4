@@ -65,7 +65,7 @@ private def markParam (tag : Tag) (p : Param .pure) (body : Code .pure) :
 def instrumentDecl (decl : Decl .pure) : CompilerM (Decl .pure) := do
   let .code body := decl.value | return decl
   let some info := (← getEnv).find? decl.name | return decl
-  unless (← mentionsMarkDeep info.type) do return decl
+  unless (← mentionsMarkDeep (markedType (← getEnv) info)) do return decl
   let some contract ← getContract? decl.name | return decl
   if contract.result.mark == .hard && decl.params.isEmpty then
     logError m!"`{.ofConstName decl.name}` is a constant, which is created once and shared, so its result cannot be `@*`"

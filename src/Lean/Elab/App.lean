@@ -646,6 +646,8 @@ private def propagateExpectedType (arg : Arg) : M Unit := do
           modify fun s => { s with propagateExpected := false }
           trace[Elab.app.propagateExpectedType] "expected type is Prop, propagation disabled"
         else if let some fTypeBody ← getResultingType? then
+          -- The expected type must not take a `@*` mark from the function's declared result.
+          let fTypeBody := if fTypeBody.isMData then fTypeBody.dropInferredUniqueMarks else fTypeBody
           trySynthesizeAppInstMVars
           discard <| withTraceNodeBefore `Elab.app.propagateExpectedType (fun _ => return m!"{expectedType} =?= {fTypeBody}") do
             if (← isDefEq expectedType fTypeBody) then
@@ -678,6 +680,9 @@ private def finalize : M Expr := do
       `s.etaArgs.isEmpty`. Reason: it may have been unfolded.
     -/
     let eType ← inferType e
+    -- A partial application, or a function passed as a value, has a function type. Its `@*` marks
+    -- are those of the function's signature and must not reach what the type is unified with.
+    let eType := if eType.isForall then eType.eraseUniqueMarks else eType
     /- Recall that `resultTypeOutParam? = some mvarId` if the function result type is the output parameter
       of a local instance. The value of this parameter may be inferable using other arguments. For example,
       suppose we have

@@ -10,6 +10,7 @@ public import Lean.Meta.Sorry
 public import Lean.Util.CollectAxioms
 public import Lean.OriginalConstKind
 public import Lean.AutoDecl
+public import Lean.Compiler.BorrowedAnnotation
 import Lean.Linter.Init
 import Lean.Compiler.MetaAttr
 import Lean.Util.RecDepth
@@ -338,7 +339,11 @@ is true, exposes the declaration body, i.e. preserves the full representation in
 independently of `Environment.isExporting` and even for theorems.
 -/
 def addDecl (decl : Declaration) (forceExpose := false) : CoreM Unit := do
+  -- `@*` marks are kept beside the declaration, not in its type.
+  let (decl, marked) := decl.takeUniqueMarks
   addDeclCore decl forceExpose
+  for (declName, type) in marked do
+    modifyEnv (uniqueSigExt.insert · declName type)
   discard <| decl.getTopLevelNames.mapM snapshotEnvLinterOptions
 
 def addAndCompile (decl : Declaration) (logCompileErrors : Bool := true)

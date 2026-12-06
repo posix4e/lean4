@@ -286,7 +286,7 @@ private def classify (f : Name) : M Callee := do
     if let some c ← trustedContract? f then return .known c
     let some c ← getContract? f | return .plain
     let some info := (← getEnv).find? f | return .known c
-    let marked ← mentionsMarkDeep info.type
+    let marked ← mentionsMarkDeep (markedType env info)
     unless marked || demandExt.isTagged env f do return .known c
     -- A function that is always inlined or specialised is checked where its body ends up, not on
     -- its own. Where a call of it stays a call, its body is followed like that of a helper. If the
@@ -787,7 +787,7 @@ private partial def demands (code : Code .pure) : CoreM Bool := do
 
 private def declDemands (decl : Decl .pure) : CoreM Bool := do
   if let some info := (← getEnv).find? decl.name then
-    if (← mentionsMarkDeep info.type) then return true
+    if (← mentionsMarkDeep (markedType (← getEnv) info)) then return true
   match decl.value with
   | .code code => demands code
   | .extern .. => return false
@@ -799,7 +799,7 @@ code asks for a unique value and may be expanded into theirs. A promise alone, `
 -/
 private def declAsks (decl : Decl .pure) : CoreM Bool := do
   if let some info := (← getEnv).find? decl.name then
-    if (← demandsUnique info.type) then return true
+    if (← demandsUnique (markedType (← getEnv) info)) then return true
   match decl.value with
   | .code code => demands code
   | .extern .. => return false
@@ -814,6 +814,7 @@ def needsCheck (sccs : Array (Array (Decl .pure))) : CompilerM Bool := do
   sccs.anyM (·.anyM (declDemands ·))
 
 builtin_initialize registerTraceClass `Compiler.unique.count
+builtin_initialize registerTraceClass `Compiler.unique.ngen
 
 private def traceAllocs (scc : Array (Decl .pure)) : CompilerM Unit := do
   unless (← isTracingEnabledFor `Compiler.unique.count) do return

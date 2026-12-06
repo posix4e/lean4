@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Elab.InfoTree
+import Lean.Compiler.BorrowedAnnotation
 
 public section
 
@@ -58,6 +59,15 @@ builtin_initialize implementedByAttr : ParametricAttribute Name ← registerPara
         throwError "Invalid `implemented_by` argument `{fnName}`: `{fnName}` has {fnDecl.levelParams.length} universe level parameter(s), but `{.ofConstName declName}` has {decl.levelParams.length}"
       let declType := decl.type
       let fnType ← Core.instantiateTypeLevelParams fnDecl (decl.levelParams.map mkLevelParam)
+      -- The code that runs must have been judged against the contract its callers rely on.
+      let env ← getEnv
+      unless (uniqueSigExt.find? env decl.name).isNone && (uniqueSigExt.find? env fnName).isNone do
+        let declMarked := (uniqueSigExt.find? env decl.name).getD declType
+        let fnMarked ← match uniqueSigExt.find? env fnName with
+          | some t => pure (t.instantiateLevelParams fnDecl.levelParams (decl.levelParams.map mkLevelParam))
+          | none => pure fnType
+        unless declMarked == fnMarked do
+          throwError "Invalid `implemented_by` argument `{fnName}`: `{fnName}` and `{decl.name}` do not have the same uniqueness marks (`@*`, `@*?`) in their signatures"
       unless declType == fnType do
         throwError "Invalid `implemented_by` argument `{fnName}`: `{fnName}` has type{indentExpr fnType}\nbut `{.ofConstName declName}` has type{indentExpr declType}"
       if decl.name == fnDecl.name then

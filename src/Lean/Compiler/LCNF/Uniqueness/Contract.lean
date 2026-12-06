@@ -219,13 +219,20 @@ private def computeLayout (indName : Name) : MetaM (Option IndLayout) := do
   return some { numParams := ind.numParams, marked, ctors, opaqueParams }
 
 /--
-Run `x` on names of its own. What is read off a type here holds no variable, and the variables of
-the code being compiled must be numbered as they are without this feature: the order of the
-reference-count decrements that `explicitRc` emits depends on them.
+Run `x` so that it leaves no trace. What is read off a type here holds no variable, and the
+variables of the code being compiled must be numbered as they are without this feature: the order
+of the reference-count decrements that `explicitRc` emits, and that of the join points `toLCNF`
+makes for the alternatives of a match, depend on them. So the name supply is put back. So is the
+environment: the compiler fills caches in it as it goes (which structures are represented by their
+one field, for instance), each on first use and each taking names, and one filled here would be
+found full later.
 -/
 private def withOwnNames (x : MetaM α) : CoreM α := do
   let ngen ← getNGen
-  try x.run' finally setNGen ngen
+  let env ← getEnv
+  try x.run' finally
+    setNGen ngen
+    setEnv env
 
 def getLayout? (indName : Name) : CoreM (Option IndLayout) := do
   if let some l := (cacheExt.getState (← getEnv)).layouts.find? indName then
@@ -307,7 +314,7 @@ builtin_initialize uniquePrimAttr : TagAttribute ←
 private def computeContract (declName : Name) : MetaM (Option Contract) := do
   let some info := (← getEnv).find? declName | return none
   let trusted := uniquePrimAttr.hasTag (← getEnv) declName
-  contractTelescope info.type fun xs body => do
+  contractTelescope (markedType (← getEnv) info) fun xs body => do
     let mut tvars := #[]
     for h : i in *...xs.size do
       if (← isTypeFormer xs[i]) then
@@ -330,13 +337,12 @@ private def computeContract (declName : Name) : MetaM (Option Contract) := do
 /-!
 ## The built-in table
 
-Contracts of array primitives, written as their signatures would read with `@*?` in `Init`. They
-are trusted the way an `extern` is: each entry also asserts that the primitive puts every value
-of the element type in at most one place.
+The array primitives state their contracts in their signatures in `Init`, with `@[unique_prim]`.
+What is left here is what a signature cannot say yet: a read that may return a default value held
+elsewhere.
 -/
 
 private def arr (m : Mark) : TShape := .node m #[.tvar 0]
-private def bytes (m : Mark) : TShape := .node m #[]
 
 private def prim (params : Array TShape) (result : TShape) (borrowed : Array Nat := #[]) : Contract :=
   { params, result, trusted := true
@@ -344,46 +350,11 @@ private def prim (params : Array TShape) (result : TShape) (borrowed : Array Nat
     borrowed := params.mapIdx fun i _ => borrowed.contains i }
 
 def primTable : List (Name × Contract) := [
-  (``Array.mkEmpty, prim #[.plain, .plain] (arr .hard)),
-  (``Array.emptyWithCapacity, prim #[.plain, .plain] (arr .hard)),
-  (``Array.push, prim #[.plain, arr .cond, .tvar 0] (arr .cond)),
-  (``Array.pop, prim #[.plain, arr .cond] (arr .cond)),
-  (``Array.set, prim #[.plain, arr .cond, .plain, .tvar 0, .plain] (arr .cond)),
-  (``Array.set!, prim #[.plain, arr .cond, .plain, .tvar 0] (arr .cond)),
-  (``Array.setIfInBounds, prim #[.plain, arr .cond, .plain, .tvar 0] (arr .cond)),
-  (``Array.uset, prim #[.plain, arr .cond, .plain, .tvar 0, .plain] (arr .cond)),
-  (``Array.swap, prim #[.plain, arr .cond, .plain, .plain, .plain, .plain] (arr .cond)),
-  (``Array.swapIfInBounds, prim #[.plain, arr .cond, .plain, .plain] (arr .cond)),
-  (``Array.replicate, prim #[.plain, .plain, .plain] (.node .hard #[.plain])),
-  (``Array.getInternal, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
-  (``Array.getInternalBorrowed, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
-  (``Array.uget, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
-  (``Array.ugetBorrowed, prim #[.plain, arr .none, .plain, .plain] (.tvar 0) (borrowed := #[1])),
   -- Out of range these return `default`, a value held elsewhere: the result is not followed, and
   -- an element now has a holder the check does not see.
   (``Array.get!Internal, prim #[.plain, .plain, arr .none, .plain] (.node .none #[.tvar 0]) (borrowed := #[2])),
   (``Array.get!InternalBorrowed,
-    prim #[.plain, .plain, arr .none, .plain] (.node .none #[.tvar 0]) (borrowed := #[2])),
-  (``Array.size, prim #[.plain, arr .none] .plain (borrowed := #[1])),
-  (``Array.usize, prim #[.plain, arr .none] .plain (borrowed := #[1])),
-  (``ByteArray.emptyWithCapacity, prim #[.plain] (bytes .hard)),
-  (``ByteArray.push, prim #[bytes .cond, .plain] (bytes .cond)),
-  (``ByteArray.set, prim #[bytes .cond, .plain, .plain, .plain] (bytes .cond)),
-  (``ByteArray.set!, prim #[bytes .cond, .plain, .plain] (bytes .cond)),
-  (``ByteArray.uset, prim #[bytes .cond, .plain, .plain, .plain] (bytes .cond)),
-  (``ByteArray.copySlice,
-    prim #[bytes .none, .plain, bytes .cond, .plain, .plain, .plain] (bytes .cond) (borrowed := #[0])),
-  (``String.push, prim #[bytes .cond, .plain] (bytes .cond)),
-  (``String.append, prim #[bytes .cond, bytes .none] (bytes .cond) (borrowed := #[1])),
-  -- The run-time linearity marks are the identity here. `markLinear` copies a shared array, and
-  -- the copy shares its elements with the original, so its result is unique only if its argument was.
-  (``Array.markLinear, prim #[.plain, arr .cond] (arr .cond)),
-  (``Array.propagateMark,
-    prim #[.plain, .plain, arr .none, .node .cond #[.tvar 1]] (.node .cond #[.tvar 1]) (borrowed := #[2])),
-  (``ByteArray.markLinear, prim #[bytes .cond] (bytes .cond)),
-  (``ByteArray.propagateMark, prim #[bytes .none, bytes .cond] (bytes .cond) (borrowed := #[0])),
-  (``String.markLinear, prim #[bytes .cond] (bytes .cond)),
-  (``String.propagateMark, prim #[bytes .none, bytes .cond] (bytes .cond) (borrowed := #[0]))
+    prim #[.plain, .plain, arr .none, .plain] (.node .none #[.tvar 0]) (borrowed := #[2]))
 ]
 
 def primContract? (declName : Name) : Option Contract :=
@@ -393,7 +364,7 @@ def primContract? (declName : Name) : Option Contract :=
 private def statesContract (env : Environment) (declName : Name) : Bool :=
   uniquePrimAttr.hasTag env declName ||
   (env.find? declName).any fun info =>
-    (info.type.find? fun e => (annotation? `unique e).isSome || (annotation? `uniqueIf e).isSome).isSome
+    (markedType env info).hasUniqueMarks
 
 /-- Reads through which a part of the array comes back: the result is another holder of it. -/
 def isElementRead (declName : Name) : Bool :=
@@ -433,23 +404,17 @@ def trustedContract? (declName : Name) : CoreM (Option Contract) := do
   if statesContract env declName then return none
   return primContract? declName
 
-/-- Allocators of the built-in table: each call returns a new value. -/
-def isPrimAllocator (declName : Name) : Bool :=
-  declName == ``Array.mkEmpty || declName == ``Array.emptyWithCapacity ||
-  declName == ``Array.replicate || declName == ``ByteArray.emptyWithCapacity
-
 /--
 Whether each call of `declName` returns a value of its own, so that two identical calls must stay
 two calls.
 -/
 def hasUniqueResult (declName : Name) : CoreM Bool := do
   if compiler.unique.unsafeMerge.get (← getOptions) then return false
-  if isPrimAllocator declName then return true
   let env ← getEnv
   if let some b := (cacheExt.getState env).uniqueResults.find? declName then return b
   let b ← match env.find? declName with
     | some info =>
-      let body := info.type.getForallBody
+      let body := (markedType env info).getForallBody
       pure (body.find? fun e => (annotation? `unique e).isSome).isSome <||>
         body.getUsedConstants.anyM defMentionsMark
     | none => pure false
@@ -487,7 +452,7 @@ def constDemands (declName : Name) : CoreM Bool := do
   if declName == ``dbgTraceIfShared || demandExt.isTagged env declName then return true
   if let some b := (cacheExt.getState env).typeDemands.find? declName then return b
   let b ← match env.find? declName with
-    | some info => demandsUnique info.type
+    | some info => demandsUnique (markedType env info)
     | none => pure false
   modifyEnv (cacheExt.modifyState · fun s => { s with typeDemands := s.typeDemands.insert declName b })
   return b
@@ -507,7 +472,7 @@ def batchDemands : CoreM Bool := do
   let mut b := false
   for n in cache.batch do
     let some info := env.find? (Compiler.mkUnsafeRecName n) <|> env.find? n | continue
-    if (← mentionsMarkDeep info.type) then
+    if (← mentionsMarkDeep (markedType env info)) then
       b := true
       break
     if let some value := info.value? (allowOpaque := true) then

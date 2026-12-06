@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Expr
 public import Lean.Util.ReplaceExpr
+public import Lean.Util.FindExpr
+public import Lean.EnvExtension
 
 public section
 namespace Lean
@@ -61,5 +63,52 @@ partial def Expr.eraseUniqueMarksAtHoles (before after : Expr) : Expr :=
       after.updateApp! (eraseUniqueMarksAtHoles f₁ f₂) (eraseUniqueMarksAtHoles a₁ a₂)
     | .mdata _ e₁, .mdata _ e₂ => after.updateMData! (eraseUniqueMarksAtHoles e₁ e₂)
     | _, _ => after
+
+def Expr.hasUniqueMarks (e : Expr) : Bool :=
+  (e.find? fun e => isMarkedUnique e || isMarkedUniqueIf e).isSome
+
+/--
+The signature of a definition as it was written, with its `@*` and `@*?` marks. The type the
+environment holds for the definition has none: type checking, unification and every tactic see
+the plain type, and only the uniqueness check reads this. A mark kept in the type itself would be
+seen by everything that compares types.
+-/
+builtin_initialize uniqueSigExt : MapDeclarationExtension Expr ←
+  mkMapDeclarationExtension (exportEntriesFn := fun _ s =>
+    -- A private definition can be called from code that another module inlines.
+    let ents := s.toArray
+    { exported := ents, server := ents, «private» := ents })
+
+/-- The type of `info` with the uniqueness marks its declaration wrote. -/
+def markedType (env : Environment) (info : ConstantInfo) : Expr :=
+  (uniqueSigExt.find? env info.name).getD info.type
+
+/--
+`decl` without uniqueness marks in the types of what it declares, and the marked signatures of its
+definitions. A theorem or an axiom has no contract, so its marks are only dropped.
+-/
+def Declaration.takeUniqueMarks (decl : Declaration) : Declaration × Array (Name × Expr) :=
+  match decl with
+  | .defnDecl val =>
+    if val.type.hasUniqueMarks then
+      (.defnDecl { val with type := val.type.eraseUniqueMarks, value := val.value.eraseUniqueMarks },
+        #[(val.name, val.type)])
+    else (decl, #[])
+  | .opaqueDecl val =>
+    if val.type.hasUniqueMarks then
+      (.opaqueDecl { val with type := val.type.eraseUniqueMarks, value := val.value.eraseUniqueMarks },
+        #[(val.name, val.type)])
+    else (decl, #[])
+  | .mutualDefnDecl vals =>
+    if vals.any (·.type.hasUniqueMarks) then
+      (.mutualDefnDecl (vals.map fun val =>
+          { val with type := val.type.eraseUniqueMarks, value := val.value.eraseUniqueMarks }),
+        vals.toArray.filterMap fun val => if val.type.hasUniqueMarks then some (val.name, val.type) else none)
+    else (decl, #[])
+  | .thmDecl val =>
+    if val.type.hasUniqueMarks then (.thmDecl { val with type := val.type.eraseUniqueMarks }, #[]) else (decl, #[])
+  | .axiomDecl val =>
+    if val.type.hasUniqueMarks then (.axiomDecl { val with type := val.type.eraseUniqueMarks }, #[]) else (decl, #[])
+  | _ => (decl, #[])
 
 end Lean

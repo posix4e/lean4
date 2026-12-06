@@ -86,10 +86,7 @@ against the contract its callers rely on.
 def slowId (b : ByteArray) : ByteArray := b
 
 /--
-error: Invalid `implemented_by` argument `slowId`: `slowId` has type
-  ByteArray → ByteArray
-but `fastId` has type
-  ByteArray → ByteArray
+error: Invalid `implemented_by` argument `slowId`: `slowId` and `fastId` do not have the same uniqueness marks (`@*`, `@*?`) in their signatures
 -/
 #guard_msgs in
 @[implemented_by slowId] def fastId (b : @* ByteArray) : @* ByteArray := b

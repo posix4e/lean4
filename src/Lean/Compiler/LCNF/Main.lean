@@ -196,6 +196,8 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
 
   -- Compiling the dependencies above replaced it.
   Uniqueness.setBatch declNames
+  if (← isTracingEnabledFor `Compiler.unique.ngen) then
+    addTrace `Compiler.unique.ngen m!"batch {(← getNGen).idx} {declNames}"
   let decls := markRecDecls decls
   let manager ← getPassManager
   let isCheckEnabled := compiler.check.get (← getOptions)
@@ -255,6 +257,8 @@ where
               pass.run (h ▸ state.snd)
           pure ⟨_, decls⟩
         withPhase pass.phaseOut <| checkpoint pass.name state.snd (isCheckEnabled || pass.shouldAlwaysRunCheck)
+        if (← isTracingEnabledFor `Compiler.unique.ngen) then
+          addTrace `Compiler.unique.ngen m!"{pass.name} {(← getNGen).idx} {decls.map (·.name)}"
       let decls := state.fst.withAssertPurity outPhase fun h => h ▸ state.snd
       return decls
 

@@ -116,6 +116,9 @@ def inferAppType (f : Expr) (args : Array Expr) : MetaM Expr := do
       | _ => throwFunctionExpected <| mkAppRange f 0 (i+1) args
   if fType.isMData then
     fType := fType.dropInferredUniqueMarks
+  else if fType.isForall && f.isConst then
+    -- A partial application: what is left of the signature is the type of a function value.
+    fType := fType.eraseUniqueMarks
   return fType.instantiateBetaRevRange j args.size args
 
 def throwIncorrectNumberOfLevels {α} (constName : Name) (us : List Level) : MetaM α :=
