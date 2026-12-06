@@ -190,7 +190,8 @@ is recorded for other functions). An error about a call is reported at the place
 declaration names the function called. Three limits:
 
 - If the declaration names it more than once, the first place is shown, and the message says so
-  and names the variable that was passed. The compiled code does not say which call is which.
+  and names the variable that was passed if it is one the author wrote. The compiled code does not
+  say which call is which.
 - If the declaration does not name it (the call came in with an inlined function), the error is
   at the declaration.
 - If the function is named once and also reached through an inlined function, the place shown is
@@ -706,6 +707,66 @@ silo-os (`bench 2000`), the package as annotated against the same source with ev
 more. The three cases with one large frame take the same time, and the two with 256 small frames
 take 4 to 5% longer. Part of it was traced: `instDecidableEqUSize` is a call in the benchmark's
 loop, where the build without marks inlined it for its size.
+
+### Handing a buffer to a device
+
+The claim behind "more direct memory": where a buffer can be handed over instead of copied, a
+contract that nobody else holds it is what makes that safe, and the copy goes. silo-os is a place
+to test it, because its device layer copies on purpose (its `Kernel/Hw.lean`: "bytes move in and
+out of [device memory] only as copies"). Branch `direct-memory` of silo-os adds, beside the real
+driver and without changing it, one step of a virtqueue driver written four ways, on a machine
+made of ordinary memory whose device is a few lines of C:
+
+| | what it is | needs `@*` |
+|---|---|---|
+| `today` | the driver's own `Queue.give`, `take?`, `read`, `offer` | no |
+| `tidy` | the same copies, with the fields of the queue's tables read and written as numbers and one copy fewer in `give` | no |
+| `direct-send` | `tidy`, and the packet is written once into a `@* ByteArray` that is lent to the device | yes |
+| `direct` | `direct-send`, and what the device filled comes back as the buffer itself, `BaseIO (@* ByteArray)` | yes |
+
+The contract is on two `@[extern]` declarations, `Hw.lend (buffer : @* ByteArray)` and
+`Hw.reclaim … : BaseIO (@* ByteArray)`, and the check needed no change to follow them. Reading a
+buffer after lending it, lending one the caller still holds, lending one twice, lending one that
+is also kept in a table, and writing to one after lending it are each refused at compile time
+(`DirectCheck.lean`). The C side stops the machine if a buffer reaches it held twice, which a
+false `claim%` shows. A device that lies about which buffer it used and how much it wrote, over
+20,000 steps, is never handed more than a buffer.
+
+Cycles per packet in user mode (200,000 rounds, least of five runs, a second set within 1%);
+`packet-only` is the packet written out or read back with no queue at all:
+
+| send, payload in bytes | 0 | 48 | 1024 | 8148 |
+|---|---|---|---|---|
+| `today` | 4026 | 4049 | 4094 | 4562 |
+| `tidy` | 2248 | 2227 | 2360 | 2656 |
+| `direct-send` | 2080 | 2126 | 2108 | 2301 |
+| `direct` | 2082 | 2070 | 2074 | 2268 |
+| `packet-only` | 1729 | 1722 | 1816 | 1910 |
+
+| receive, payload in bytes | 0 | 48 | 1024 | 8148 |
+|---|---|---|---|---|
+| `today` | 3959 | 3961 | 4055 | 4605 |
+| `tidy` | 2152 | 2155 | 2264 | 2741 |
+| `direct-send` | 2148 | 2168 | 2275 | 2741 |
+| `direct` | 2205 | 2196 | 2300 | 2573 |
+| `packet-only` | 1740 | 1755 | 1789 | 1944 |
+
+- `today` to `tidy`, which needs no annotation, is 42 to 46% of the cycles in both directions.
+- Lending the buffer on the way out is a further 5 to 13%, most at a full buffer. It saves an
+  8 KiB buffer made and freed per packet as much as it saves the copy.
+- Taking the buffer back on the way in is 2% dearer below a kilobyte, for the table of what is
+  lent, and 6% cheaper at a full buffer.
+- Three quarters of what is left in every row is `packet-only`: a 44-byte header written and read
+  a byte at a time through a list. Against the queue's share alone (a row less `packet-only`),
+  lending takes 20 to 48% off a send; a receive is between 13% dearer and 21% cheaper.
+
+So the annotation does what was hoped for here, and what it buys is the smallest of the three
+things this path could have: the tables first, then the header, then the buffers. What the
+measurement does not cover: a real device is reached by leaving the machine, which may cost more
+than all of it; the buffers are ordinary heap objects, where bare metal needs the bytes in memory
+the device shares and the object's size and capacity out of it; and the copy on the way in is
+also what stops a device changing a packet while it is parsed, so `direct` measures what that
+protection costs and is not a proposal as it stands.
 
 ### Allocations that stay inside their function
 
