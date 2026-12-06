@@ -85,6 +85,13 @@ register_builtin_option compiler.reuse : Bool := {
   descr    := "heuristically insert reset/reuse instruction pairs"
 }
 
+/-- `cfg` with the settings that steer inlining and specialisation at their defaults. -/
+def ConfigOptions.pinned (cfg : ConfigOptions) : ConfigOptions :=
+  let d : ConfigOptions := {}
+  { cfg with
+    smallThreshold := d.smallThreshold, maxRecInline := d.maxRecInline
+    maxRecInlineIfReduce := d.maxRecInlineIfReduce, maxRecSpecialize := d.maxRecSpecialize }
+
 def toConfigOptions (opts : Options) : ConfigOptions := {
   smallThreshold := compiler.small.get opts
   maxRecInline   := compiler.maxRecInline.get opts

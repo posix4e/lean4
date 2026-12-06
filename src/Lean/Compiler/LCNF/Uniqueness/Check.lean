@@ -126,6 +126,8 @@ structure St where
   relied : FVarIdSet := {}
   /-- Parameters taken to be released at their last use (`ownedExt`). -/
   owned : Array (Name × Nat) := #[]
+  /-- Constants whose value is a scalar. -/
+  scalarConsts : NameMap Bool := {}
   strs : FVarIdMap String := {}
   closed : FVarIdSet := {}
   acodes : NameMap ACode := {}
@@ -251,6 +253,18 @@ private inductive Template where
   | followed (decl : Decl .pure) (foreign : Bool)
   | unseen
 
+/--
+Whether calls of `decl` are expanded where they are used, so that it is judged there and not on
+its own. `p._redArg` is what is left of `p` when unused parameters are dropped.
+-/
+private def isTemplate (decl : Decl .pure) : CoreM Bool := do
+  if (← decl.isTemplateLike) then return true
+  let .str p "_redArg" := decl.name | return false
+  let env ← getEnv
+  if hasSpecializeAttribute env p || (← isInstanceReducible p) then return true
+  let some info := env.find? p | return false
+  return !hasNospecializeAttribute env p && (← hasLocalInst info.type)
+
 private def templateDecl? (f : Name) : M Template := do
   let (decl, foreign) ← match (← read).batch.find? (·.name == f) with
     | some decl => pure (decl, false)
@@ -272,22 +286,69 @@ private def classify (f : Name) : M Callee := do
     if let some c := primContract? f then return .known c
     let some c ← getContract? f | return .plain
     let some info := (← getEnv).find? f | return .known c
-    unless (← mentionsMarkDeep info.type) do return .known c
+    let marked ← mentionsMarkDeep info.type
+    unless marked || demandExt.isTagged env f do return .known c
     -- A function that is always inlined or specialised is checked where its body ends up, not on
-    -- its own. Where a call of it survives, its body is followed like that of a helper; if the
-    -- body cannot be seen, what the function asks for holds but what it promises is not relied on.
+    -- its own. Where a call of it stays a call, its body is followed like that of a helper. If the
+    -- body cannot be seen, a marked function is taken at what it asks for and nothing it promises
+    -- is relied on; an unmarked one that asks for a unique value inside cannot be judged at all.
     match (← templateDecl? f) with
     | .followed decl foreign => return .helper decl foreign
-    | .unseen => return .known { c with result := .plain }
+    | .unseen =>
+      if marked then return .known { c with result := .plain }
+      addError s!"`{f}` asks for a unique value and is checked where it is used, but its body cannot be seen in `{(← read).root}`"
+      return .known c
     | .no => return .known c
   | none =>
     if let .str p "_redArg" := f then
-      if env.contains p then return .plain
+      if env.contains p then
+        -- The part of `p` that is left when unused parameters are dropped: judged as `p` is.
+        unless demandExt.isTagged env f do return .plain
+        let (decl?, foreign) ← match (← read).batch.find? (·.name == f) with
+          | some decl => pure (some decl, false)
+          | none => pure (← foreignDecl? f, true)
+        let some decl := decl? | return .plain
+        if (← isTemplate decl) then return .helper decl foreign
+        return .plain
     if let some decl := (← read).batch.find? (·.name == f) then
       return .helper decl false
     if let some decl ← foreignDecl? f then
       return .helper decl true
     return .plain
+
+/--
+A constant is made once and then shared, unless its value is a scalar. Its saved code says which,
+so the answer is the same whether or not the compiler expanded the constant.
+-/
+private partial def constIsScalar (f : Name) : M Bool := do
+  if let some b := (← get).scalarConsts.find? f then return b
+  modify fun s => { s with scalarConsts := s.scalarConsts.insert f false }
+  let b ← (do
+    let decl? ← match (← read).batch.find? (·.name == f) with
+      | some decl => pure (some decl)
+      | none => foreignDecl? f
+    let some decl := decl? | return false
+    unless decl.params.isEmpty do return false
+    let .code code := decl.value | return false
+    go code {})
+  modify fun s => { s with scalarConsts := s.scalarConsts.insert f b }
+  return b
+where
+  go (code : Code .pure) (scalars : FVarIdSet) : M Bool := do
+    match code with
+    | .let d k =>
+      let b ← match d.value with
+        | .lit (.str _) => pure false
+        | .lit _ | .erased => pure true
+        | .fvar y #[] => pure (hasVar scalars y)
+        | .const g _ args =>
+          match (← getEnv).find? g with
+          | some (.ctorInfo info) => pure (info.numFields == 0)
+          | _ => if args.isEmpty then constIsScalar g else pure false
+        | _ => pure false
+      go k (if b then scalars.insert d.fvarId else scalars)
+    | .return y => return hasVar scalars y
+    | _ => return false
 
 private def kidAt (sh : Shape) (i : Nat) : Shape :=
   match sh with
@@ -476,8 +537,11 @@ partial def evalLet (decl : LetDecl .pure) (live : FVarIdSet) (tail : Bool) : M 
       return some (← markerRule x args live)
     match (← classify f) with
     | .ctor info => return some (← ctorRule x info args)
-    | .plain => return some (← callPlain f args)
+    | .plain =>
+      if args.isEmpty && (← constIsScalar f) then return some .bot
+      return some (← callPlain f args)
     | .known c =>
+      if args.isEmpty && (← constIsScalar f) then return some .bot
       if isElementStore f then
         if let (some (Arg.fvar xs), some (Arg.fvar i)) := (args[1]?, args[2]?) then
           takeElement xs i args live
@@ -655,7 +719,7 @@ private def isRoot (decl : Decl .pure) : CoreM Bool := do
   let env ← getEnv
   -- Checked where it is inlined or specialised, and where a call of it survives.
   if env.contains decl.name then return !(← decl.isTemplateLike)
-  if let .str p "_redArg" := decl.name then return env.contains p
+  if let .str p "_redArg" := decl.name then return env.contains p && !(← isTemplate decl)
   return false
 
 private def checkDecl (decl : Decl .pure) : M Unit := do
@@ -775,12 +839,16 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
     computeLends scc
     traceAllocs scc
   let batch := sccs.flatten
-  -- Groups come callees first; the second round is for calls within a group.
+  -- Groups come callees first; within a group a call can precede what it calls, so repeat until
+  -- nothing new is tagged. Each round tags at least one more declaration of the group.
   for scc in sccs do
-    for _ in [0:2] do
+    let mut changed := true
+    while changed do
+      changed := false
       for decl in scc do
         if !demandExt.isTagged (← getEnv) decl.name && (← declDemands decl) then
           modifyEnv (demandExt.tag · decl.name)
+          changed := true
   let mut errors := #[]
   let mut relied : FVarIdSet := {}
   let mut owned : NameMap (Array Nat) := {}

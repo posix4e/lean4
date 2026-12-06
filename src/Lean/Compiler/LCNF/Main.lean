@@ -241,6 +241,10 @@ where
   runPassManagerPart (inPhase outPhase : Purity) (profilerName : String)
       (passes : Array Pass) (decls : Array (Decl inPhase)) (isCheckEnabled : Bool) :
       CompilerM (Array (Decl outPhase)) := do
+    -- No setting of the optimiser may decide a uniqueness verdict: a batch that asks for a unique
+    -- value is compiled with the default ones.
+    let pin ← Uniqueness.batchDemands
+    withReader (fun ctx => if pin then { ctx with config := ctx.config.pinned } else ctx) do
     profileitM Exception profilerName (← getOptions) do
       let mut state : (pu : Purity) × Array (Decl pu) := ⟨inPhase, decls⟩
       for pass in passes do

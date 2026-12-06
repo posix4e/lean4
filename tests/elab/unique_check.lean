@@ -754,3 +754,95 @@ info: 2
 -/
 #guard_msgs in
 #eval moveSecond 2
+
+/-!
+## Functions that are checked where they are used
+
+An `@[inline]` function has no verdict of its own. A recursive one is never expanded, so its body
+is followed wherever a call of it stays a call, like a loop the compiler made.
+-/
+@[inline] partial def loopI (b : ByteArray) (n : Nat) : ByteArray :=
+  if n == 0 then b else loopI (put b 1) (n - 1)
+
+def moveLoopI (n : Nat) : Nat :=
+  (loopI (mkB n) n).size
+
+/-- info: 3 -/
+#guard_msgs in
+#eval moveLoopI 2
+
+/--
+error: `put` needs `b` unique (`@*`), but in `keepLoopI` the value passed may have another reference
+-/
+#guard_msgs in
+def keepLoopI (n : Nat) : Nat :=
+  let b := mkB n
+  (loopI b n).size + b.size
+
+/--
+info: shared RC uniq:put/b
+---
+info: 4
+-/
+#guard_msgs in
+#eval keepLoopI 2
+
+/-! The same with a parameter the compiler drops, and with two functions that call each other. -/
+@[inline] partial def loopU (b : ByteArray) (u : Nat) (n : Nat) : ByteArray :=
+  if n == 0 then b else loopU (put b 1) u (n - 1)
+
+def moveLoopU (n : Nat) : Nat :=
+  (loopU (mkB n) 0 n).size
+
+/-- info: 3 -/
+#guard_msgs in
+#eval moveLoopU 2
+
+/--
+error: `put` needs `b` unique (`@*`), but in `keepLoopU` the value passed may have another reference
+-/
+#guard_msgs in
+def keepLoopU (n : Nat) : Nat :=
+  let b := mkB n
+  (loopU b 0 n).size + b.size
+
+mutual
+@[inline] partial def evenI (b : ByteArray) (n : Nat) : ByteArray :=
+  if n == 0 then b else oddI (put b 1) (n - 1)
+@[inline] partial def oddI (b : ByteArray) (n : Nat) : ByteArray :=
+  if n == 0 then b else evenI (put b 2) (n - 1)
+end
+
+/--
+error: `put` needs `b` unique (`@*`), but in `keepEven` the value passed may have another reference
+-/
+#guard_msgs in
+def keepEven (n : Nat) : Nat :=
+  let b := mkB n
+  (evenI b n).size + b.size
+
+/-!
+A function with an instance parameter is specialised where the instance is known, and judged
+there: `keepI` has no verdict of its own.
+-/
+def viaPutI {α : Type} [ToString α] (a : α) (b : ByteArray) : ByteArray :=
+  put b (toString a).length.toUInt8
+
+def keepI {α : Type} [ToString α] (a : α) (n : Nat) : Nat :=
+  let b := mkB n
+  (viaPutI a b).size + b.size
+
+/--
+error: `put` needs `b` unique (`@*`), but in `useKeepI` the value passed may have another reference
+-/
+#guard_msgs in
+def useKeepI (n : Nat) : Nat :=
+  keepI n n
+
+/--
+info: shared RC uniq:put/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval useKeepI 2
