@@ -74,6 +74,11 @@ where
     | .let decl k =>
       let decl ← normLetDecl decl
       if (← hasNeverExtract decl.value) then
+        if (← isTracingEnabledFor `Compiler.unique.count) then
+          if let .const declName .. := decl.value then
+            if !hasNeverExtractAttribute (← getEnv) declName then
+              -- Two lines with the same key are two calls that stay apart only for uniqueness.
+              addTrace `Compiler.unique.count m!"apart {decl.value.toExpr.hash} {declName}"
         return code.updateLet! decl (← go k)
       else
         -- We only apply CSE to pure code

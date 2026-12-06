@@ -793,6 +793,18 @@ private def declDemands (decl : Decl .pure) : CoreM Bool := do
   | .extern .. => return false
 
 /--
+Whether the callers of `decl` have to be checked: its type asks them for a unique argument, or its
+code asks for a unique value and may be expanded into theirs. A promise alone, `@*` on a result or
+`@*?`, asks nothing of a caller, so marks on a primitive do not make every user of it checked code.
+-/
+private def declAsks (decl : Decl .pure) : CoreM Bool := do
+  if let some info := (← getEnv).find? decl.name then
+    if (← demandsUnique info.type) then return true
+  match decl.value with
+  | .code code => demands code
+  | .extern .. => return false
+
+/--
 Whether anything in the batch asks for a unique value. If not, there is nothing to check and the
 batch is compiled exactly as it would be without this feature.
 -/
@@ -883,7 +895,7 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
     while changed do
       changed := false
       for decl in scc do
-        if !demandExt.isTagged (← getEnv) decl.name && (← declDemands decl) then
+        if !demandExt.isTagged (← getEnv) decl.name && (← declAsks decl) then
           modifyEnv (demandExt.tag · decl.name)
           changed := true
   let mut errors := #[]

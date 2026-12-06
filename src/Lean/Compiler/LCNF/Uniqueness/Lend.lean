@@ -42,16 +42,17 @@ def lendsAt (assumed : NameMap (Array Bool)) (declName : Name) (i : Nat) : CoreM
     return bits[i]?.getD false
   if let some c ← trustedContract? declName then
     return c.borrowed[i]?.getD false
-  if let some bits ← getLends? declName then
-    return bits[i]?.getD false
   let env ← getEnv
   if isExtern env declName then
     -- An `extern` that takes a borrowed argument is trusted not to keep it. It may still hand a
-    -- part of it back, so this holds only where the result cannot refer to anything.
+    -- part of it back, so this holds only where the result cannot refer to anything. It has no
+    -- code to read, so nothing recorded for it says more.
     let some info := env.find? declName | return false
     unless isScalarResult info.type do return false
     let some c ← getContract? declName | return false
     return c.borrowed[i]?.getD false
+  if let some bits ← getLends? declName then
+    return bits[i]?.getD false
   return false
 
 namespace Lend
@@ -177,6 +178,7 @@ def computeLends (decls : Array (Decl .pure)) : CompilerM Unit := do
         assumed := assumed.insert decl.name bits
         changed := true
   for decl in decls do
+    unless decl.value matches .code .. do continue
     if let some bits := assumed.find? decl.name then
       unless (lendExt.find? (← getEnv) decl.name).isSome do
         modifyEnv (lendExt.insert · decl.name bits)

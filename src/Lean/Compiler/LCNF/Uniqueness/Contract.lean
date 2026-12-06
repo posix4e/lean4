@@ -131,6 +131,11 @@ partial def peelMarks (type : Expr) (m : Mark := .none) : Expr × Mark :=
 def mentionsMark (type : Expr) : Bool :=
   (type.find? fun e => (annotation? `unique e).isSome || (annotation? `uniqueIf e).isSome).isSome
 
+register_builtin_option compiler.unique.unsafeMerge : Bool := {
+  defValue := false
+  descr := "(compiler) for measurement only: let identical calls with a `@*` result be merged into one, which makes two values the check takes to be distinct the same object"
+}
+
 structure Cache where
   layouts : PHashMap Name (Option IndLayout) := {}
   contracts : PHashMap Name (Option Contract) := {}
@@ -438,6 +443,7 @@ Whether each call of `declName` returns a value of its own, so that two identica
 two calls.
 -/
 def hasUniqueResult (declName : Name) : CoreM Bool := do
+  if compiler.unique.unsafeMerge.get (← getOptions) then return false
   if isPrimAllocator declName then return true
   let env ← getEnv
   if let some b := (cacheExt.getState env).uniqueResults.find? declName then return b
