@@ -319,7 +319,9 @@ Only valid if `fTypeIsForall` has returned `true`.
 Returns the expected type to use for the argument for the current parameter.
 Only valid if `fTypeIsForall` has returned `true`.
 -/
-@[inline] private def getArgExpectedType : M Expr := return (← getParamType).consumeTypeAnnotations
+@[inline] private def getArgExpectedType : M Expr := do
+  let type := (← getParamType).consumeTypeAnnotations
+  return if type.isMData then type.dropInferredUniqueMarks else type
 
 /--
 Returns `fType` with loose bvars instantiated.

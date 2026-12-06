@@ -618,10 +618,11 @@ private def isTheorem (views : Array DefView) : Bool :=
 
 private def instantiateMVarsAtHeader (header : DefViewElabHeader) : TermElabM DefViewElabHeader := do
   let type ← instantiateMVarsProfiling header.type
-  pure { header with type := type }
+  pure { header with type := header.type.eraseUniqueMarksAtHoles type }
 
 private def instantiateMVarsAtLetRecToLift (toLift : LetRecToLift) : TermElabM LetRecToLift := do
   let type ← instantiateMVarsProfiling toLift.type
+  let type := toLift.type.eraseUniqueMarksAtHoles type
   let val ← instantiateMVarsProfiling toLift.val
   pure { toLift with type, val }
 
