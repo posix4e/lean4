@@ -88,7 +88,8 @@ Within the declaration being elaborated the binders still carry their marks, so 
 for an application or a partial application drops them, and a header erases the marks in whatever
 was still a metavariable when it had been elaborated. A mark inside a type argument that a
 signature writes, as in `StateM (@* σ) α`, is part of the recorded signature. A mark on a
-structure field stays in the type of the constructor.
+structure field stays in the type of the constructor, and that type is recorded as well, so
+that every declaration with a mark is found in the one table.
 
 `implemented_by` asks that both functions have the same recorded signature, so that the code
 which runs was judged against the contract its callers rely on.
@@ -132,6 +133,12 @@ it). A batch is checked only if something in it *asks* for a unique value:
 A function whose only marks are `@*` results or `@*?` does not make its callers ask: a promise
 is not a demand. So annotating allocators and in-place operations in the library does not turn
 every array program into checked code.
+
+The question is put for every call in the source of every batch, so it has to be cheap. The
+imported declarations that ask are collected into one set when the imports are loaded
+(`importedAskExt`): those recorded as asking, and those whose recorded signature asks. For a
+module without annotations the test is then one pass over each definition for a name in that
+set.
 
 A batch that asks for nothing is compiled exactly as it is without this feature, pass for pass,
 down to the numbering of its variables. Section 11 compares the C produced for the standard
@@ -622,21 +629,28 @@ this compiler on its own library against the unmodified one on its own, best of 
 
 | module | unmodified | this compiler | |
 |---|---|---|---|
-| `Init.Data.Array.Lemmas` | 38.82 G | 39.06 G | +0.6% |
-| `Std.Data.HashMap.Lemmas` | 18.48 G | 18.57 G | +0.5% |
-| `Std.Http.Protocol.H1.Encode` | 1.537 G | 1.563 G | +1.7% |
-| `Lean.Elab.Do.Legacy` | 29.65 G | 30.29 G | +2.2% |
-| `Lean.Meta.SynthInstance` | 12.78 G | 13.18 G | +3.2% |
+| `Init.Data.Array.Lemmas` | 38.76 G | 38.95 G | +0.5% |
+| `Std.Data.HashMap.Lemmas` | 18.48 G | 18.58 G | +0.5% |
+| `Std.Http.Protocol.H1.Encode` | 1.537 G | 1.551 G | +0.9% |
+| `Lean.Elab.Do.Legacy` | 29.66 G | 29.98 G | +1.1% |
+| `Lean.Meta.SynthInstance` | 12.77 G | 12.94 G | +1.3% |
 
-Half a percent where a module is mostly proofs, two to three where it is mostly code. This is
-the one cost to code that does not use the feature, and it is only partly explained. Sampling
-`SynthInstance` by instruction: the check's own code is 0.3% of the total (0.09 the "keeps
-nothing" analysis, 0.13 finding out whether a batch asks for a unique value), and the scan of
-the constants each definition uses is 0.16. The other 2.7 are spread over memory management
-(`lean_dec_ref_cold` alone is 0.8) and the compiler's bookkeeping of variables, with no routine
-standing out, and what triggers them was not found. A first version of the analysis computed a
-whole contract for every function implemented in C that it met, to read one borrow flag;
-removing that took 0.3 to 0.6 off the code-heavy modules.
+Half a percent where a module is mostly proofs, about one where it is mostly code. This is the
+one cost to code that does not use the feature. Sampling `SynthInstance` by instruction with
+call graphs attributes most of its 1.3: the "keeps nothing" analysis of every function 0.3,
+finding out whether a batch asks for a unique value 0.2, removing marks from the function types
+the elaborator infers 0.1, looking for marks in each declared type 0.1, and the rest in pieces
+under 0.1 (the simplifier's test for a marker at each `let`, the scan of compiled code for a
+demand). The half percent on the proof modules was not broken down.
+
+An earlier state of this branch cost 3.2% on `SynthInstance`, and most of that was work done
+again for every batch. Each batch is compiled on an environment branch of its own, and the
+check's caches were local to the branch: the contract of each array primitive was worked out
+afresh, with a telescope over its type, in every batch whose code passed a parameter to one,
+and so was the set of imported declarations that ask. The cache is now shared along the
+branches (`cacheExt`, `sync`), the set is made once at import, the analysis stops where every
+parameter is already kept and runs a second round only for a group that calls itself, and it no
+longer computes a whole contract for a function implemented in C to read one borrow flag.
 
 *Annotated code.* Instructions, mean of five runs at the benchmark sizes, with the benchmark
 harness (`tests/compile_bench/run_bench.sh`):
@@ -731,8 +745,11 @@ is compiled twice more, at `compiler.small` 0 and 50.
 - **Accepted only with `@[inline]`.** Two different programs: an `@[inline]` function is checked
   where it is used, and that is the rule (section 2).
 - **Rejected only with `@[inline]`.** 13 programs, all from the generator that keeps aliases of
-  rows. One was read: with everything inlined, an alias of an element is still held where the
-  inlined body demands the element unique. Both verdicts are sound. The other 12 were not read.
+  rows. All were read and they are one pattern: `match cs[i]? with | some r => …` names an
+  element, the array is then updated in place, and a field of `r` is read afterwards. With the
+  helpers inlined the alias is still held where the inlined body demands the element unique.
+  Without, the compiler moves the read of the field before the update, the alias is dead at the
+  call, and the program is accepted. Both verdicts are sound (section 12).
   The 115 that came from the kept copy of an inlined function are gone (section 2).
 - The normal build has fewer markers, so it sees fewer of the rejected programs fire.
 
@@ -853,8 +870,9 @@ uses the first generation, whose library is compiled by a snapshot of this same 
 - **The code of an always-inlined function is not judged where nothing compiled by Lean calls
   it.** It is judged where it is expanded and where a call of it stays a call. Reached from
   outside (`@[export]`, `evalConst`), its compiled copy has not been judged against any caller.
-- **Compile time for everyone.** Two to three percent on code-heavy modules that write no
-  annotation, most of it not yet attributed (section 11).
+- **Compile time for everyone.** Half a percent to one and a third on modules that write no
+  annotation (section 11). The largest piece left is the "keeps nothing" analysis, which runs
+  on every function because a caller in another module may need its answer.
 - **A body that is not exported.** Whether the body of a small function is visible to other
   modules is decided where it is compiled, by `compiler.small` there. A scalar constant whose
   body is not visible is read as a shared value, and a function that is checked where it is used

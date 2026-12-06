@@ -775,15 +775,18 @@ private def checkDecl (decl : Decl .pure) : M Unit := do
   withReader (fun c => { c with root := decl.name, kind := .top result }) do
     run body
 
-private partial def demands (code : Code .pure) : CoreM Bool := do
+private partial def demandsIn (asking : Asking) (code : Code .pure) : CoreM Bool := do
   match code with
   | .let decl k =>
     if let .const f _ _ := decl.value then
-      if (← constDemands f) then return true
-    demands k
-  | .fun decl k | .jp decl k => demands decl.value <||> demands k
-  | .cases c => c.alts.anyM fun alt => demands alt.getCode
+      if (← asking.asks f) then return true
+    demandsIn asking k
+  | .fun decl k | .jp decl k => demandsIn asking decl.value <||> demandsIn asking k
+  | .cases c => c.alts.anyM fun alt => demandsIn asking alt.getCode
   | .jmp .. | .return _ | .unreach _ => return false
+
+private def demands (code : Code .pure) : CoreM Bool := do
+  demandsIn (← getAsking) code
 
 private def declDemands (decl : Decl .pure) : CoreM Bool := do
   if let some info := (← getEnv).find? decl.name then

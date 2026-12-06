@@ -235,6 +235,8 @@ structure State where
   a constant marked with `never_extract`.
   -/
   shouldCache : Bool := true
+  /-- Whether the batch asks for a unique value (`Uniqueness.batchDemands`), once it was looked up. -/
+  uniqueChecked? : Option Bool := none
   /-- `toLCNFType` cache -/
   typeCache : Std.HashMap Expr Expr := {}
   /-- isTypeFormerType cache -/
@@ -617,7 +619,13 @@ where
     -- Two calls with a unique result are two values, even when the calls are identical.
     let uniqueResult ← match e.getAppFn with
       | .const declName _ =>
-        liftM (m := CoreM) (Uniqueness.batchDemands <&&> Uniqueness.hasUniqueResult declName)
+        let checked ← match (← get).uniqueChecked? with
+          | some b => pure b
+          | none =>
+            let b ← liftM (m := CoreM) Uniqueness.batchDemands
+            modify fun s => { s with uniqueChecked? := some b }
+            pure b
+        if checked then liftM (m := CoreM) (Uniqueness.hasUniqueResult declName) else pure false
       | _ => pure false
     modify fun s =>
       if s.shouldCache && !uniqueResult then { s with cache := s.cache.insert key r } else s

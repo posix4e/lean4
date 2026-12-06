@@ -102,7 +102,7 @@ The cell itself is new, so nothing is asked of it. Without this a marker left by
 function hides the constructor from every later `cases`, and the pair a monadic action returns
 is built only to be taken apart.
 -/
-def pushMarker? (decl : LetDecl .pure) : CompilerM (Option (Array (CodeDecl .pure))) := do
+private def pushMarkerCore (decl : LetDecl .pure) : CompilerM (Option (Array (CodeDecl .pure))) := do
   let .const ``dbgTraceIfShared _ #[_, .fvar tagVar, .fvar r] := decl.value | return none
   let some (.lit (.str tagStr)) ← findLetValue? (pu := .pure) tagVar | return none
   let some tag := Tag.parse? tagStr | return none
@@ -140,5 +140,11 @@ def pushMarker? (decl : LetDecl .pure) : CompilerM (Option (Array (CodeDecl .pur
     args := args.set! (ctor.numParams + j) (.fvar marked.fvarId)
   let decl ← decl.updateValue (.const ctorName us args)
   return some (decls.push (.let decl))
+
+@[inherit_doc pushMarkerCore, inline]
+def pushMarker? (decl : LetDecl .pure) : CompilerM (Option (Array (CodeDecl .pure))) := do
+  -- Asked of every `let` the simplifier visits.
+  unless decl.value matches .const ``dbgTraceIfShared .. do return none
+  pushMarkerCore decl
 
 end Lean.Compiler.LCNF.Uniqueness
