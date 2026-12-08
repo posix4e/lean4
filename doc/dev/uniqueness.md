@@ -768,6 +768,138 @@ the device shares and the object's size and capacity out of it; and the copy on 
 also what stops a device changing a packet while it is parsed, so `direct` measures what that
 protection costs and is not a proposal as it stands.
 
+### Memory outside the heap
+
+The last limit above is what this section is about. A lent `ByteArray` is an object of the heap,
+and a device can only be given memory that is shared with it. Branch `region` of silo-os adds a
+fifth way, `region`, in which the bytes are not in the heap at all. A *region* is bytes that lie
+somewhere else, with nothing of Lean's beside them, and what Lean holds is a handle to them.
+
+A byte array may be written in place when its reference count is one, and is copied first when
+it is not. A region cannot be copied from under a second holder: what that holder would see
+change is the memory itself. So there is one handle to a region's bytes, made by C; every function
+that writes through it takes it `@*` and gives it back; and the C side stops the machine if a
+handle arrives held by something else as well. A broken contract is here not a slower program but
+a stopped one, and the check is what moves that from run time to compile time.
+
+There are two kinds, by who else can write the bytes:
+
+```lean
+-- The machine's own. Nothing outside changes it, so a read is a pure function.
+opaque Region.get32 (r : @& Region) (i : USize) : UInt32
+opaque Region.set32 (r : @* Region) (i : USize) (value : UInt32) : @* Region
+opaque Region.split (r : @* Region) (n : USize) : @* Region × @* Region
+opaque Region.join (first second : @* Region) : @* Region
+
+-- In the memory devices reach. Written, lent and taken back; never read in place.
+opaque DeviceRegion.set32 (r : @* DeviceRegion) (i : USize) (value : UInt32) : @* DeviceRegion
+opaque DeviceRegion.lend (key : UInt64) (room : USize) (r : @* DeviceRegion) : BaseIO UInt64
+opaque DeviceRegion.reclaim (key : UInt64) : BaseIO (@* DeviceRegion)
+
+-- What a device wrote is read by copying it, once, to where the device cannot change it.
+opaque Hw.copyOut (address : UInt64) (size : USize) (into : @* Region) (i : USize) : BaseIO (@* Region)
+```
+
+A `DeviceRegion` has no reading function because a device can change the bytes while they are
+read, whether it was lent them or not. A pure read of such memory may also be merged with another
+or moved by the optimiser, which is harmless only where nothing else writes.
+
+All of these are `@[extern]` declarations, and the check was not changed. What it gave:
+
+- Seven misuses are refused at compile time: a region read after it was lent, lent while the
+  caller still holds it, lent twice, kept in a table and lent, written after it was lent, written
+  through the whole after it was split, and written twice from one handle.
+- A write returns the handle it was given. Forty packets out and forty in make no new handle.
+- With every marker kept (section 6) the test program trips none.
+- A handle that is dropped gives its bytes back, wiped. It holds an external object whose
+  finalizer does that, so a forgotten region is not a leak. No "must be used" rule was needed.
+- The C side stops the machine in 21 cases, each run as a process of its own: a region written,
+  lent, split, joined, released or put away while something else holds it (through a false
+  `claim%`), an index or a length out of range, a second region for one entry, one taken back
+  twice, two joined that are not neighbours, and the pools running out.
+- Forty deliberate bugs in the C and the Lean were each caught by the test program.
+
+The address a lent region is given to the device at lies in the arena shared with devices, which
+the test reads back through the checked copy; for a lent byte array the same read stops the
+machine.
+
+Cycles per packet, all seven rows, on a different machine from the tables above (an Apple M5 Max,
+counted by `/usr/bin/time -l`; 200,000 rounds, least of five runs, a second set within 3%). Only
+rows of one table compare. `region-only` is to `region` what `packet-only` is to the others: the
+packet written into a region, or read back from one, with no queue.
+
+| send, payload in bytes | 0 | 48 | 1024 | 8148 |
+|---|---|---|---|---|
+| `today` | 2469 | 2433 | 2580 | 3434 |
+| `tidy` | 1413 | 1414 | 1512 | 2035 |
+| `direct-send` | 1380 | 1389 | 1432 | 1722 |
+| `direct` | 1398 | 1413 | 1433 | 1702 |
+| `region` | 278 | 287 | 304 | 588 |
+| `packet-only` | 1245 | 1227 | 1249 | 1539 |
+| `region-only` | 80 | 86 | 109 | 398 |
+
+| receive, payload in bytes | 0 | 48 | 1024 | 8148 |
+|---|---|---|---|---|
+| `today` | 2464 | 2482 | 2614 | 3256 |
+| `tidy` | 1466 | 1450 | 1545 | 2204 |
+| `direct-send` | 1455 | 1476 | 1553 | 2215 |
+| `direct` | 1431 | 1442 | 1512 | 1861 |
+| `region` | 373 | 384 | 446 | 769 |
+| `packet-only` | 1281 | 1285 | 1327 | 1595 |
+| `region-only` | 110 | 116 | 179 | 481 |
+
+- `region` sends a packet of up to a kilobyte in a fifth of the cycles `tidy` and `direct` take,
+  and a full buffer in 29 and 35% of them. It receives one in 25 to 30%, and a full buffer in 35
+  and 41%.
+- Nearly all of that is the header and not where the bytes are: 1245 cycles for 44 bytes pushed
+  one at a time through a list, 80 for ten numbers stored. A byte array could have that too, with
+  functions that store 16, 32 and 64 bits in one; the library has none.
+- Lending a region costs what lending a byte array costs and a little more. Less its packet row,
+  a send is 190 to 205 cycles with a region, 145 to 185 with a byte array, and 165 to 500 with
+  the copy.
+- A receive, less its packet row, is 50 to 100 cycles dearer than the copy below a kilobyte and
+  about 320 cheaper at a full buffer.
+
+So the order of the last section held, and what a region is for is not the cycles. It is that the
+two things `direct` could not offer, bytes a real device can be given and a read the device
+cannot change, cost about what a lent byte array costs.
+
+Two things about the check came out of this, both now in section 12.
+
+*A mark on an opaque type is dropped.* The usual handle for foreign memory is an opaque type
+whose values C makes (`opaque P : NonemptyType`, `def Handle := P.type`). `@* Handle` is accepted
+and means nothing: the contract reader gives a tree only to a type variable and to an inductive
+type, and the head of `Handle` is neither. All five misuses of a first version written that way
+compiled without a message. The handle became a structure with a private constructor, an opaque
+mark and a size, which the check follows and nobody else can build.
+
+*A lifted action the compiler shares.* `Region.new` is an action of `BaseIO`. Used in `IO` it goes
+through a small function that lifts it, and the compiler makes one such function of three uses of
+the same action. In
+
+```lean
+def refusedThough (args : List String) : IO Unit := do
+  match args with
+  | ["early"] => return
+  | _ => pure ()
+  let r ← Region.new 64
+  told (r.get8 0 == 1 && r.get8 1 == 2)
+  letGo ((← Region.new 64).set8 0 1)
+  letGo (← Region.new 64)
+```
+
+the second use reaches the check as a call of a parameter of a join point, so its result is taken
+to be shared and `set8` is refused. The same lines are accepted without the `match`, with two
+regions, with three different sizes, and in `BaseIO`. A `@* ByteArray` from a `BaseIO` action is
+refused the same way. It errs on the safe side, but the verdict turns on what the optimiser did
+with code that has no function value in its source.
+
+What the measurement does not cover, beyond the limits of the last section: both pools are
+ordinary memory on a machine that is a process, there are none on bare metal, and nothing turns a
+page of the machine's own into one a device reaches. A structure that is kept and passed about
+cannot hold a region, so between packets the regions rest in two tables on the C side; a
+structure that is itself passed `@*` can hold one.
+
 ### Allocations that stay inside their function
 
 A trace-only count (`trace.Compiler.unique.count`), at the end of the mono phase, over the 2,855
@@ -1003,6 +1135,13 @@ and the build system's way of clearing them was not available.
   to the state (`modifyGet`, or the `inspect` of the benchmark). That is the right verdict and a
   real cost: `let s ← get` is how such code is usually written. A borrowed result, "valid until
   the next action", would be needed to keep it.
+- **A mark on an opaque type is dropped.** `@* T` where `T` is an opaque type, as a handle made by
+  C usually is, is accepted and not checked (section 11, "Memory outside the heap"). Either it
+  should be tracked as a value with no parts, as a type variable is, or it should be an error.
+- **A lifted action that is shared.** A `BaseIO` action with a `@*` result, used several times in
+  one `IO` function, can reach the check as a call of a function it was only handed, and then its
+  result is not unique (same section). The verdict changes with code that has nothing to do with
+  the value.
 - **Function values.** A function with a `@*` parameter can only be called with all its
   arguments. `run (x : M α) s := x s` calls a value it knows nothing about, so its result is not
   unique unless `run` is inlined into a caller that names the action. A unique state threaded
