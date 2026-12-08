@@ -26,6 +26,22 @@ def Buf.put (b : @* ByteArray) (x : UInt8) : @* ByteArray := b.push x
 A mark on a part implies the mark on what holds it: `Except E (@* Buf)` in a result reads as
 `@* Except E (@* Buf)`. A unique part of a shared holder would mean nothing.
 
+A type the check cannot open has no parts it could speak of: an opaque type, which is how a handle
+that C makes is usually written, a type variable, a function type. A mark on such a type stands
+for the value as a whole.
+
+```lean
+opaque HandlePointed : NonemptyType
+def Handle : Type := HandlePointed.type
+
+@[extern "handle_set"]  opaque Handle.set (h : @* Handle) (i : USize) (v : UInt8) : @* Handle
+@[extern "handle_free"] opaque Handle.free (h : @* Handle) : BaseIO Unit
+```
+
+A function is never known to be the only reference to itself, so a mark on a function type is one
+no caller can meet. A mark written inside the arguments of a type that cannot be opened is not
+read (section 12).
+
 `@*? T` is the conditional form: "unique if the caller's argument was". A function with `@*?`
 parameters promises its `@*?` results only to callers that pass unique values to all of them. It
 is what in-place library operations need, because they must keep accepting shared values:
@@ -255,6 +271,20 @@ it (hence the record of declarations that ask, section 2). And saved code has it
 renumbered from 1, so a body from another batch is given fresh variables before it is read next
 to other code. Closed terms inside such a body were hoisted when its own batch was compiled, so
 they are shared.
+
+A helper applied to fewer arguments than it takes is a function value. Where it is made, its
+body is checked as a function value's is, knowing nothing of what it will be given, and the
+arguments it holds count as held elsewhere from then on. Where it is applied, the call is the
+helper's and is followed as any call of the helper is, with those arguments still held by the
+function value. The variable may have travelled between the two: through a `let` that renames it,
+or as a parameter of a join point, when every jump passes the same function value.
+
+The compiler makes such parameters on its own. Of several uses of one action of `BaseIO` in `IO`
+it makes one lifted function, applied once to the action's arguments; and when it moves a join
+point out of the scope of the variable that holds the result, the variable becomes a parameter of
+the join point. The source has no function value in it, so this is not allowed to decide a
+verdict (section 11, "Memory outside the heap"). Only helpers are followed this way: a
+declaration with a type of its own is seen through that type.
 
 A helper's parameter is a variable like any other: it holds the value until its last use. That
 describes the compiled code only if the parameter is owned. A borrowed parameter is held by the

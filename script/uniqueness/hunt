@@ -27,7 +27,7 @@ import concurrent.futures, json, os, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
 first, last, count = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 jobs = int(sys.argv[4]) if len(sys.argv) > 4 else os.cpu_count() or 4
-HUNTERS = ['fuzz', 'fuzz-parts', 'fuzz-rows', 'fuzz-calls', 'fuzz-rec']
+HUNTERS = ['fuzz', 'fuzz-parts', 'fuzz-rows', 'fuzz-calls', 'fuzz-rec', 'fuzz-actions']
 MODES = ['asis', 'inline', 'noinline']
 SMALLS = ['0', '50']
 

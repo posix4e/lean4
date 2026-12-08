@@ -41,7 +41,7 @@ A declared type, position by position. A `node` has one child per parameter of i
 type, then one per field of that type declared `@*`.
 -/
 inductive TShape where
-  /-- Not tracked: a scalar, a function, a type the checker does not follow. -/
+  /-- Not tracked: nothing is asked of the value and nothing is known of it. -/
   | plain
   /-- A type parameter of the declaration the type belongs to, by binder index. -/
   | tvar (idx : Nat)
@@ -243,6 +243,14 @@ def getLayout? (indName : Name) : CoreM (Option IndLayout) := do
   return l
 
 /--
+What a mark says of a type the check cannot open: of the value as a whole, and nothing of what is
+behind it. So `@* T` is honoured for an opaque `T`, the usual type of a handle that C makes, as it
+is for a type variable. A mark written inside the arguments of such a type is still not read.
+-/
+private def unopened (m : Mark) : TShape :=
+  if m == .none then .plain else .node m #[]
+
+/--
 Read a declared type. `tvars` are the type parameters in scope. `inherit` is the mark a holder
 passes down to a field declared `@*`. `stack` stops at a type that contains itself.
 -/
@@ -257,21 +265,22 @@ partial def readType (tvars : Array (FVarId × Nat)) (type : Expr) (inherit : Ma
     | some (_, idx) => return if t.isApp then .plain else .tvar idx
     | none => return .plain
   | .const indName _ =>
-    let some (.inductInfo ind) := (← getEnv).find? indName | return .plain
+    -- An opaque type, or any other constant that is not an inductive type.
+    let some (.inductInfo ind) := (← getEnv).find? indName | return unopened m
     let args := t.getAppArgs
-    if args.size < ind.numParams then return .plain
+    if args.size < ind.numParams then return unopened m
     if let some info ← hasTrivialStructure? indName then
-      let some (.ctorInfo ctor) := (← getEnv).find? info.ctorName | return .plain
+      let some (.ctorInfo ctor) := (← getEnv).find? info.ctorName | return unopened m
       let ctorType ← instantiateForall ctor.type (args.extract 0 info.numParams)
       return ← forallTelescope ctorType fun xs _ => do
-        let some x := xs[info.fieldIdx]? | return .plain
+        let some x := xs[info.fieldIdx]? | return unopened m
         let fieldType := (← x.fvarId!.getDecl).type
-        if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return .plain
+        if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return unopened m
         -- A `@*` field is unique when its structure is. A structure with one field is represented
         -- by that field, but its type is not thereby marked wherever it is written.
         let fieldType := if m == .none then (peelMarks fieldType .none).1 else fieldType
         readType tvars fieldType m stack
-    let some layout ← getLayout? indName | return .plain
+    let some layout ← getLayout? indName | return unopened m
     let mut kids := #[]
     let mut m := m
     for i in *...ind.numParams do
@@ -293,7 +302,8 @@ partial def readType (tvars : Array (FVarId × Nat)) (type : Expr) (inherit : Ma
           readType tvars fieldType m (indName :: stack)
         kids := kids.push kid
     return .node m kids
-  | _ => return .plain
+  -- A projection of an opaque constant (`P.type` for `opaque P : NonemptyType`), a function type.
+  | _ => return unopened m
 
 /--
 The binders of a declared type. A type that carries a mark is also opened through definitions:
@@ -409,6 +419,10 @@ def trustedContract? (declName : Name) : CoreM (Option Contract) := do
   if statesContract env declName then return none
   return some c
 
+/-- Whether a string is the name of a uniqueness marker: of a contract (`uniq:`) or of a claim. -/
+def isMarkerName (s : String) : Bool :=
+  s.startsWith "uniq:" || s.startsWith "claim:"
+
 /--
 Whether each call of `declName` returns a value of its own, so that two identical calls must stay
 two calls.
@@ -491,7 +505,7 @@ def getAsking : CoreM Asking := do
 
 /-- `asks`, for all but the declarations of this module that have a recorded signature. -/
 def Asking.asksPlain (a : Asking) (declName : Name) : Bool :=
-  declName == ``dbgTraceIfShared || a.imported.contains declName || a.tags.contains declName
+  declName == ``lcUniqueMarker || a.imported.contains declName || a.tags.contains declName
 
 /-- Whether a call of `declName` is a reason to check the code around it. -/
 def Asking.asks (a : Asking) (declName : Name) : CoreM Bool := do

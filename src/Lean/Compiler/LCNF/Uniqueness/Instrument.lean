@@ -18,12 +18,15 @@ Inlining and specialisation move a function's body into other functions, so "che
 at the call" has no stable place to happen. Before any optimisation each `@*` binder therefore
 gets a marker that travels with the code:
 
-    let xs := dbgTraceIfShared "uniq:f/xs" xs₀     -- parameter, at entry
-    let r  := dbgTraceIfShared "uniq:f/result" r₀  -- result, at each return
+    let xs := lcUniqueMarker "uniq:f/xs" xs₀     -- parameter, at entry
+    let r  := lcUniqueMarker "uniq:f/result" r₀  -- result, at each return
 
 The check reads a marker as "this value must be unique here". Once the check has run the markers
-are removed, unless `compiler.unique.debug` is set: then they stay, and `dbgTraceIfShared` reports
-at run time any value the check wrongly took to be unique.
+are removed, unless `compiler.unique.debug` is set: then they stay, and report at run time any
+value the check wrongly took to be unique.
+
+A marker is a constant of its own, `lcUniqueMarker`, and not `dbgTraceIfShared`, which programs
+call too. So a marker that cannot be read is known to be the compiler's, and is an error.
 -/
 
 public section
@@ -53,7 +56,7 @@ private partial def markReturns (tag : Tag) (code : Code .pure) : CompilerM (Cod
     return .let str (.let r (.return r.fvarId))
   | .jmp .. | .unreach .. => return code
 
-/-- `fun p => body` becomes `fun p₀ => let p := dbgTraceIfShared tag p₀; body`. -/
+/-- `fun p => body` becomes `fun p₀ => let p := lcUniqueMarker tag p₀; body`. -/
 private def markParam (tag : Tag) (p : Param .pure) (body : Code .pure) :
     CompilerM (Param .pure × Code .pure) := do
   let p₀ ← mkParam p.binderName p.type (borrow := false)
@@ -97,14 +100,16 @@ private partial def stripCode (code : Code .pure) : StateRefT StripState Compile
   | .let decl k =>
     if let .lit (.str s) := decl.value then
       modify fun st => { st with strs := st.strs.insert decl.fvarId s }
-    if let .const ``dbgTraceIfShared _ #[_, .fvar tagVar, .fvar y] := decl.value then
-      if let some tag := (← get).strs.get? tagVar then
-        if tag.startsWith "uniq:" then
-          eraseLetDecl decl
-          modify fun st =>
-            let y' : Arg .pure := (st.subst[y]?).getD (.fvar y)
-            { st with subst := st.subst.insert decl.fvarId y' }
-          return ← stripCode k
+    if let .const ``lcUniqueMarker _ #[_, .fvar tagVar, .fvar y] := decl.value then
+      -- The check has read every marker by now, so one without a name in sight cannot be here.
+      let some tag := (← get).strs.get? tagVar
+        | throwError "uniqueness: a marker without a name it can be read by was left after the check; this is a defect of the compiler, not of the program"
+      if tag.startsWith "uniq:" then
+        eraseLetDecl decl
+        modify fun st =>
+          let y' : Arg .pure := (st.subst[y]?).getD (.fvar y)
+          { st with subst := st.subst.insert decl.fvarId y' }
+        return ← stripCode k
     return code.updateLet! decl (← stripCode k)
   | .fun decl k =>
     let decl ← decl.updateValue (← stripCode decl.value)

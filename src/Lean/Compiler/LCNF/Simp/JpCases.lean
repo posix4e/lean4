@@ -37,7 +37,7 @@ def isJpCases? (decl : FunDecl .pure) : CompilerM (Option Nat) := do
       | .let decl k =>
         -- A `@*` contract marker and its tag are removed before code generation: they have no size.
         let free := match decl.value with
-          | .const ``dbgTraceIfShared .. => true
+          | .const ``lcUniqueMarker .. => true
           | .lit (.str s) => s.startsWith "uniq:"
           | _ => false
         go k (if free then prefixSize else prefixSize + 1) /- TODO: we should have uniform heuristics for estimating the size. -/

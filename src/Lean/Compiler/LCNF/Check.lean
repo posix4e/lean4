@@ -91,6 +91,13 @@ structure Context where
   jps : FVarIdSet := {}
   /-- Variables and local functions in scope -/
   vars : FVarIdSet := {}
+  /--
+  String literals bound in the function or join point being checked, and not outside it. The name
+  of a uniqueness marker (`lcUniqueMarker`) has to be one of them: a name that reaches its marker
+  from outside can be turned into a parameter by a later pass, and a marker whose name is a
+  parameter cannot be read by anything.
+  -/
+  names : FVarIdSet := {}
 
 structure State where
   /-- All free variables found -/
@@ -164,6 +171,13 @@ def checkParams (params : Array (Param .pure)) : CheckM Unit :=
 
 def checkLetDecl (letDecl : LetDecl .pure) : CheckM Unit := do
   checkLetValue letDecl.value
+  if let .const ``lcUniqueMarker _ args := letDecl.value then
+    let names := (← read).names
+    let named := match (args[1]? : Option (Arg .pure)) with
+      | some (Arg.fvar name) => names.contains name
+      | _ => false
+    unless named do
+      throwError "invalid LCNF, the name of the uniqueness marker `{letDecl.binderName}` is not a string bound in the same function or join point"
   if (← checkTypes) then
     let valueType ← letDecl.value.inferType
     unless (← compatibleTypes letDecl.type valueType) do
@@ -195,7 +209,7 @@ set_option linter.all false
 
 partial def checkFunDeclCore (declName : Name) (params : Array (Param .pure)) (type : Expr) (value : Code .pure) : CheckM Unit := do
   checkParams params
-  withParams params do
+  withParams params do withReader (fun ctx => { ctx with names := {} }) do
     discard <| check value
     if (← checkTypes) then
       let valueType ← mkForallParams params (← value.inferType)
@@ -234,7 +248,12 @@ partial def checkCases (c : Cases .pure) : CheckM Unit := do
 partial def check (code : Code .pure) : CheckM Unit := do
   checkSystem "LCNF check"
   match code with
-  | .let decl k => checkLetDecl decl; withFVarId decl.fvarId do check k
+  | .let decl k =>
+    checkLetDecl decl
+    let named := decl.value matches .lit (.str _)
+    withFVarId decl.fvarId do
+      withReader (fun ctx => if named then { ctx with names := ctx.names.insert decl.fvarId } else ctx) do
+        check k
   | .fun decl k =>
     -- Remark: local function declarations should not jump to out of scope join points
     withReader (fun ctx => { ctx with jps := {} }) do checkFunDecl decl

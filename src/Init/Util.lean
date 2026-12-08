@@ -26,6 +26,16 @@ set_option linter.unusedVariables.funArgs false in
 @[never_extract, extern "lean_dbg_trace_if_shared"]
 def dbgTraceIfShared {α : Type u} (s : @& String) (a : α) : α := a
 
+set_option linter.unusedVariables.funArgs false in
+/--
+The compiler's mark for a uniqueness contract (`@* T`) or a claim (`claim%`): `a`, with the name
+of what is asked of it. The compiler puts it in and its uniqueness check reads it; a program does
+not write it. Where one is kept in the compiled code it reports a value that is shared, as
+`dbgTraceIfShared` does.
+-/
+@[never_extract, extern "lean_dbg_trace_if_shared"]
+def lcUniqueMarker {α : Type u} (name : @& String) (a : α) : α := a
+
 /-- Print stack trace to stderr before evaluating given closure. Currently supported on Linux only. -/
 @[never_extract, extern "lean_dbg_stack_trace"]
 def dbgStackTrace {α : Type u} (f : Unit → α) : α := f ()

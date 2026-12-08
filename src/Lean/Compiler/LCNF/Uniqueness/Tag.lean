@@ -15,7 +15,7 @@ import Init.Data.String.Basic
 /-!
 # Contract markers and their tags
 
-A marker is `dbgTraceIfShared tag x`. The tag names the declaration and the binder whose contract
+A marker is `lcUniqueMarker tag x`. The tag names the declaration and the binder whose contract
 the value `x` has to meet, and optionally a position below that binder:
 
     uniq:f/xs        the parameter `xs` of `f`
@@ -90,20 +90,20 @@ def mkMarkerValue (tag : Tag) (y : FVarId) (type : Expr) :
     CompilerM (LetDecl .pure × LetValue .pure) := do
   let str ← mkAuxLetDecl (.lit (.str tag.toString))
   let u ← typeLevel type
-  return (str, .const ``dbgTraceIfShared [u] #[.type type, .fvar str.fvarId, .fvar y])
+  return (str, .const ``lcUniqueMarker [u] #[.type type, .fvar str.fvarId, .fvar y])
 
 /--
 A marker around a constructor application moves to the fields that carry a mark:
 
-    let r  := C a b                         let a' := dbgTraceIfShared "uniq:f/x#0" a
-    let r' := dbgTraceIfShared "uniq:f/x" r   ↦   let r' := C a' b
+    let r  := C a b                         let a' := lcUniqueMarker "uniq:f/x#0" a
+    let r' := lcUniqueMarker "uniq:f/x" r     ↦   let r' := C a' b
 
 The cell itself is new, so nothing is asked of it. Without this a marker left by an inlined
 function hides the constructor from every later `cases`, and the pair a monadic action returns
 is built only to be taken apart.
 -/
 private def pushMarkerCore (decl : LetDecl .pure) : CompilerM (Option (Array (CodeDecl .pure))) := do
-  let .const ``dbgTraceIfShared _ #[_, .fvar tagVar, .fvar r] := decl.value | return none
+  let .const ``lcUniqueMarker _ #[_, .fvar tagVar, .fvar r] := decl.value | return none
   let some (.lit (.str tagStr)) ← findLetValue? (pu := .pure) tagVar | return none
   let some tag := Tag.parse? tagStr | return none
   let some rDecl ← findLetDecl? (pu := .pure) r | return none
@@ -144,7 +144,7 @@ private def pushMarkerCore (decl : LetDecl .pure) : CompilerM (Option (Array (Co
 @[inherit_doc pushMarkerCore, inline]
 def pushMarker? (decl : LetDecl .pure) : CompilerM (Option (Array (CodeDecl .pure))) := do
   -- Asked of every `let` the simplifier visits.
-  unless decl.value matches .const ``dbgTraceIfShared .. do return none
+  unless decl.value matches .const ``lcUniqueMarker .. do return none
   pushMarkerCore decl
 
 end Lean.Compiler.LCNF.Uniqueness

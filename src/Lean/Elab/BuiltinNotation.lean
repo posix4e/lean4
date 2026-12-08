@@ -117,7 +117,7 @@ open Meta
   let some name := stx[1].isStrLit? | throwUnsupportedSyntax
   let tag := Syntax.mkStrLit ("claim:" ++ name)
   let x : Term := ⟨stx[2]⟩
-  elabTerm (← `(dbgTraceIfShared $tag $x)) expectedType?
+  elabTerm (← `(lcUniqueMarker $tag $x)) expectedType?
 
 @[builtin_macro Lean.Parser.Term.show] def expandShow : Macro := fun stx =>
   match stx with

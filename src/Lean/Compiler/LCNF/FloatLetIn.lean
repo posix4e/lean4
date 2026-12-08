@@ -129,12 +129,12 @@ def initialDecisions (cs : Cases .pure) : BaseFloatM (Std.HashMap FVarId Decisio
   if typeName == ``EST.Out || typeName == ``ST.Out then
     return Std.HashMap.ofList <| (← read).decls.map fun decl => (decl.fvarId, .dont)
   -- The declarations are visited last to first. `afterMarker` says that a contract marker of a
-  -- `@*` binder (`dbgTraceIfShared`) comes later in the block.
+  -- `@*` binder (`lcUniqueMarker`) comes later in the block.
   (map, _, _) ← (← read).decls.foldlM (init := (map, owned, false)) fun (acc, owned, afterMarker) val => do
     if let .let decl := val then
       if (← ignore? decl) then
         return (acc.insert decl.fvarId .dont, owned, afterMarker)
-      if decl.value matches .const ``dbgTraceIfShared .. then
+      if decl.value matches .const ``lcUniqueMarker .. then
         let (_, owned) ← (visitDecl (← getEnv) val).run owned
         return (acc.insert decl.fvarId .unknown, owned, true)
       -- A value is unique at a marker only if every use written before the marker has happened

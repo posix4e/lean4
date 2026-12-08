@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Hunt for `IO` programs the checker accepts whose marker fires, and for verdicts that turn on
+how the compiler shared a lifted action.
+
+    script/uniqueness/fuzz-actions SEED COUNT   (after building stage 1; `LEAN` names another compiler)
+
+Writes COUNT random `IO` functions that make byte arrays with actions of `BaseIO`, several of them
+the same action, with conditions in between and an early return in front: the shape in which the
+compiler makes one lifted function of several uses and hands it to a join point as a parameter.
+Buffers are written, given away, aliased by an action that returns its argument, and copied by an
+action that holds on to one. Some actions are named and used several times, and some of those are
+chosen when the program runs, between one that makes a buffer and one that hands back a buffer
+that is held. Each function is run. One with no static error whose run prints `shared RC` is a
+soundness hole; it is printed and the exit status is 1.
+
+With `LEAN_BEFORE` naming an earlier compiler, the same file is judged by it too. A function the
+earlier one accepted and this one refuses is printed and the exit status is 1; the number it
+refused and this one accepts is reported.
+"""
+import random, subprocess, sys, re, os, tempfile, json
+root=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LEAN=os.environ.get('LEAN') or os.path.join(root,'build','release','stage1','bin','lean')
+BEFORE=os.environ.get('LEAN_BEFORE')
+# HUNT_MODE and HUNT_SMALL: as in `fuzz`. A program's verdict must not depend on HUNT_SMALL.
+MODE=os.environ.get('HUNT_MODE','asis')
+SMALL=os.environ.get('HUNT_SMALL','')
+def apply_mode(src):
+    # `letGo` and `told` stay calls: inlined, they use nothing of what they are given, and the
+    # compiler would delete the code that made it before the check sees it.
+    keep=lambda l: re.match(r'@\[noinline\] def (newBuf|copy|letGo|told|g\d+) ', l)
+    out=[]
+    for l in src.split('\n'):
+        if MODE=='inline' and not keep(l):
+            l=re.sub(r'^@\[noinline\] def ', '@[inline] def ', l)
+            l=re.sub(r'^def (f\d+) ', r'@[inline] def \1 ', l)
+        elif MODE=='noinline':
+            l=re.sub(r'^def ', '@[noinline] def ', l)
+        out.append(l)
+    return '\n'.join(out)
+seed=int(sys.argv[1]); N=int(sys.argv[2])
+random.seed(seed)
+HEAD='''set_option compiler.unique.debug true
+@[noinline] def newBuf (n : Nat) : BaseIO (@* ByteArray) := pure ((ByteArray.emptyWithCapacity n).push 0)
+@[noinline] def copy (b : @& ByteArray) (n : Nat) : BaseIO (@* ByteArray) := pure ((ByteArray.emptyWithCapacity (b.size + n)).push 1)
+@[noinline] def same (b : ByteArray) : BaseIO ByteArray := pure b
+@[noinline] def setB (b : @* ByteArray) (i : Nat) (v : UInt8) : @* ByteArray := b.set! i v
+@[noinline] def letGo (b : @* ByteArray) : BaseIO Unit := discard <| pure b.size
+@[noinline] def told (holds : Bool) : IO Unit := unless holds do IO.eprint ""
+'''
+# HUNT_MARKERS=manual: the compiler's contract markers are off, as in a normal build, and the two
+# prelude functions that take a buffer for their own report a shared one themselves.
+if os.environ.get('HUNT_MARKERS')=='manual':
+    HEAD=HEAD.replace('set_option compiler.unique.debug true\n','').replace(':= b.set! i v',':= (dbgTraceIfShared "manual" b).set! i v').replace('pure b.size','pure (dbgTraceIfShared "manual" b).size')
+    assert HEAD.count('dbgTraceIfShared')==2
+def gen(k):
+    lines=[]; bufs=[]; acts=[]
+    if random.random()<0.75:
+        lines+=['  match args with','  | ["early"] => return','  | _ => pure ()']
+    size=lambda: random.choice(['64','64','64','65'])
+    def cond(v):
+        return random.choice([f'{v}.size == 1 && {v}.get! 0 == 0', f'{v}.get! 0 == 0 || {v}.size == 2', f'{v}.size == 1'])
+    def new():
+        v=f'b{len(bufs)}'; bufs.append(v); return v
+    def action():
+        c=random.choice(['new','new','same','copy','pure'] if bufs else ['new'])
+        if c=='new': return f'(newBuf {size()} : BaseIO ByteArray)'
+        if c=='same': return f'same {random.choice(bufs)}'
+        if c=='copy': return f'(copy {random.choice(bufs)} 1 : BaseIO ByteArray)'
+        return f'(pure {random.choice(bufs)} : BaseIO ByteArray)'
+    for _ in range(random.randint(3,10)):
+        ops=['new','new','new','told','goSetNew','goNew','act']
+        if bufs: ops+=['same','copy','copy','pure','goSet','goSet','go','set','goSame','goCopy','toldV','toldV','ifTold']
+        if acts: ops+=['useAct','useAct','goSetAct','goSetAct','goAct']
+        op=random.choice(ops)
+        pick=random.choice(bufs) if bufs else None
+        act=random.choice(acts) if acts else None
+        if op=='act':
+            a=f'a{len(acts)}'
+            if random.random()<0.5: lines.append(f'  let {a} : BaseIO ByteArray := {action()}')
+            else: lines.append(f'  let {a} : BaseIO ByteArray := if args.isEmpty then {action()} else {action()}')
+            acts.append(a)
+        elif op=='useAct': lines.append(f'  let {new()} ← {act}')
+        elif op=='goSetAct': lines.append(f'  letGo (setB (← {act}) 0 1)')
+        elif op=='goAct': lines.append(f'  letGo (← {act})')
+        elif op=='new': lines.append(f'  let {new()} ← newBuf {size()}')
+        elif op=='same': lines.append(f'  let {new()} ← same {pick}')
+        elif op=='copy': lines.append(f'  let {new()} ← copy {pick} {random.choice(["1","1","2"])}')
+        elif op=='pure': lines.append(f'  let {new()} ← (pure {pick} : BaseIO ByteArray)')
+        elif op=='told': lines.append('  told (args.length == 0 && args.isEmpty)')
+        elif op=='toldV': lines.append(f'  told ({cond(pick)})')
+        elif op=='ifTold': lines.append(f'  if args.isEmpty then\n    told ({cond(pick)})')
+        elif op=='goSetNew': lines.append(f'  letGo (setB (← newBuf {size()}) 0 1)')
+        elif op=='goNew': lines.append(f'  letGo (← newBuf {size()})')
+        elif op=='goSet': lines.append(f'  letGo (setB {pick} 0 1)')
+        elif op=='go': lines.append(f'  letGo {pick}')
+        elif op=='set': lines.append(f'  let {new()} := setB {pick} 0 1')
+        elif op=='goSame': lines.append(f'  letGo (← same {pick})')
+        elif op=='goCopy': lines.append(f'  letGo (setB (← copy {pick} 1) 0 1)')
+    lines.append('  told (args.length == 0)')
+    return f'def f{k} (args : List String) : IO Unit := do\n'+'\n'.join(lines)+'\n'
+src=HEAD; spans={}; gspans={}
+for k in range(N):
+    start=src.count('\n')+1
+    src+=gen(k)
+    spans[k]=(start, src.count('\n'))
+    # The caller that is never inlined: where `f` is judged when `f` itself is expanded.
+    gs=src.count('\n')+1
+    src+=f'@[noinline] def g{k} (args : List String) : IO Unit :=\n  f{k} args\n'
+    gspans[k]=(gs, src.count('\n'))
+    src+=f'#eval IO.println "== {k}"\n#eval g{k} []\n#eval g{k} ["early"]\n'
+src=apply_mode(src)
+work=os.environ.get('HUNT_DIR') or tempfile.mkdtemp(prefix='hunt')
+os.makedirs(work, exist_ok=True)
+path=os.path.join(work, f'A{seed}{MODE}{SMALL and "s"+SMALL}.lean')
+open(path,'w').write(src)
+def judge(lean):
+    p=subprocess.run([lean,'-DElab.inServer=true','-DmaxErrors=100000','-Dcompiler.postponeCompile=false']+([f'-Dcompiler.small={SMALL}'] if SMALL else [])+[path],capture_output=True,text=True)
+    out=p.stdout+p.stderr
+    ran=len(set(re.findall(r'^== (\d+)',out,re.M)))
+    if ran<N:
+        # The compiler stopped early; without this every program after that would count as accepted.
+        print(f'BROKEN seed {seed}: exit status {p.returncode}, {ran} of {N} programs ran with {lean}')
+        print(out[-1500:])
+        sys.exit(2)
+    errlines={int(m.group(1)) for m in re.finditer(r'\.lean:(\d+):\d+: error: (.*)',out)}
+    rejected={k for k,(a,b) in spans.items() if any(a<=l<=b for l in errlines)}
+    rejected|={k for k,(a,b) in gspans.items() if any(a<=l<=b for l in errlines)}
+    stray=[l for l in errlines if not any(a<=l<=b for a,b in list(spans.values())+list(gspans.values()))]
+    fired=set(); cur=None; tags={}
+    for line in out.split('\n'):
+        m=re.match(r'== (\d+)',line)
+        if m: cur=int(m.group(1))
+        elif line.startswith('shared RC') and cur is not None:
+            fired.add(cur); tags.setdefault(cur,set()).add(line)
+    return rejected, fired, tags, stray
+def show(k):
+    a,b=spans[k]; print('\n'.join(src.split('\n')[a-1:b]))
+rejected, fired, tags, stray = judge(LEAN)
+holes=sorted(fired-rejected)
+print(f'seed {seed} {MODE}: {N} programs, rejected {len(rejected)}, marker fired {len(fired)}, HOLES {holes}, stray error lines {len(stray)}')
+for k in holes[:3]:
+    print(sorted(tags[k])); show(k)
+if stray: print('stray:', sorted(stray)[:5])
+result=dict(rejected=sorted(rejected), fired=sorted(fired), holes=holes, stray=sorted(stray))
+lost=[]
+if BEFORE:
+    rejected0, fired0, _, _ = judge(BEFORE)
+    lost=sorted(rejected-rejected0); gained=sorted(rejected0-rejected)
+    print(f'seed {seed}: against the earlier compiler: accepted now and refused before {len(gained)}, refused now and accepted before {lost}, a marker fired in {len(set(gained)&fired)} of the first')
+    for k in lost[:3]: show(k)
+    result.update(gained=gained, lost=lost, firedBefore=sorted(fired0))
+print('RESULT ' + json.dumps(result))
+sys.exit(1 if holes or stray or lost else 0)

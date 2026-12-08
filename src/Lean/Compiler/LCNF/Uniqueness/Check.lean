@@ -126,6 +126,9 @@ structure Err where
   /-- The source name of the variable passed, if it has one. -/
   passed? : Option Name := none
 
+/-- A helper and the arguments a function value made of it already holds. -/
+abbrev Pap := Name × Array (Arg .pure)
+
 structure St where
   cur : PState := {}
   jumps : FVarIdMap (Array PState) := {}
@@ -147,6 +150,14 @@ structure St where
   closed : FVarIdSet := {}
   acodes : NameMap ACode := {}
   foreignDecls : NameMap (Option (Decl .pure)) := {}
+  /--
+  Variables that hold a helper applied to fewer arguments than it takes, with the helper and the
+  arguments it has. A `let` binds a variable to such a value, and so does a join point's parameter
+  that every jump binds to the same one. A variable is bound once, so this does not vary by path.
+  -/
+  paps : FVarIdMap Pap := {}
+  /-- Per join point being followed: for each parameter, what the jumps so far agree it holds. -/
+  jumpPaps : FVarIdMap (Array (Option Pap)) := {}
 
 abbrev M := ReaderT Ctx <| StateRefT St CompilerM
 
@@ -521,16 +532,28 @@ private def callPlain (f : Name) (args : Array (Arg .pure)) : M Shape := do
       modifyCur fun s => s.escape (s.argShape args[i])
   return .shared
 
-/-- `dbgTraceIfShared tag y`: a contract marker that inlining carried here, a claim, or neither. -/
+/--
+A marker that cannot be read. Only the compiler makes markers (`lcUniqueMarker`), so this is its
+own fault and never the program's; and it is an error, because a marker that is passed over is a
+contract nobody checked.
+-/
+private def unreadableMarker (why : String) : M α := do
+  throwError "uniqueness: a marker in `{(← read).root}` cannot be read ({why}); this is a defect of the compiler, not of the program"
+
+/-- `lcUniqueMarker tag y`: a contract marker that inlining carried here, or a claim. -/
 private def markerRule (x : FVarId) (args : Array (Arg .pure)) (live : FVarIdSet) : M Shape := do
-  let #[_, .fvar tagVar, .fvar y] := args | escapeArgs args; return .shared
+  let #[_, tagArg, valArg] := args | unreadableMarker "it is not applied to a name and a value"
+  -- A value that is erased holds no reference, so nothing is asked of it.
+  let .fvar y := valArg | return .bot
+  let .fvar tagVar := tagArg | unreadableMarker "its name is not a variable"
   let sh ← shapeOf y
-  let some tag := (← get).strs.get? tagVar | return sh
+  let some tag := (← get).strs.get? tagVar
+    | unreadableMarker "its name is not a string bound where the marker is"
   if tag.startsWith "claim:" then
     let t ← modifyGetCur (·.fresh [x])
     return .node t (match sh with | .node _ kids => kids | _ => #[])
-  let some tag := Tag.parse? tag | return sh
-  let some ts ← tag.shape? | return sh
+  let some tag := Tag.parse? tag | unreadableMarker s!"its name `{tag}` does not say whose contract it is"
+  let some ts ← tag.shape? | unreadableMarker s!"`{tag.decl}` has no contract for `{tag.label}`"
   let declName := tag.decl
   let label := tag.label
   let hs ← holders live #[.fvar y]
@@ -576,28 +599,61 @@ partial def evalLet (decl : LetDecl .pure) (live : FVarIdSet) (tail : Bool) : M 
     let ctorName := (layout?.bind (·.ctors[0]?)).map (·.1) |>.getD .anonymous
     return some (fieldShape layout? ctorName (← shapeOf struct) idx)
   | .fvar f args =>
-    if args.isEmpty then return some (← shapeOf f)
+    -- What is known of `x` is worked out anew each time its `let` is met: what `f` holds can
+    -- change from one round of a loop to the next, when `f` is a parameter of a join point.
+    let pap? := (← get).paps.get? f
+    if args.isEmpty then
+      modify fun s => { s with paps := match pap? with
+        | some pap => s.paps.insert x pap
+        | none => s.paps.erase x }
+      return some (← shapeOf f)
+    modify fun s => { s with paps := s.paps.erase x }
+    if let some (g, given) := pap? then
+      -- `f` is `g` with some of its arguments, so this is a call of `g`, and is judged as one.
+      -- What `f` was given it goes on holding: those arguments are live across the call.
+      let live := given.foldl (init := live) fun live a => match a with
+        | .fvar y => live.insert y
+        | _ => live
+      if (← isTracingEnabledFor `Compiler.unique.count) then
+        let st := (← get).cur
+        let tracked := (given.filter fun a => st.argShape a matches .node ..).size
+        addTrace `Compiler.unique.count
+          m!"applied {g} holding {given.size} tracked {tracked} in {(← read).root}"
+      return ← evalCall x g (given ++ args) live tail
     escapeArgs args
     return some .shared
-  | .const f _ args =>
-    if f == ``dbgTraceIfShared then
-      return some (← markerRule x args live)
-    match (← classify f) with
-    | .ctor info => return some (← ctorRule x info args)
-    | .plain =>
-      if args.isEmpty && (← constIsScalar f) then return some .bot
-      return some (← callPlain f args)
-    | .known c =>
-      if args.isEmpty && (← constIsScalar f) then return some .bot
-      if isElementStore f then
-        if let (some (Arg.fvar xs), some (Arg.fvar i)) := (args[1]?, args[2]?) then
-          takeElement xs i args live
-      let sh ← callKnown x f c args live
-      if isElementRead f then
-        if let (some (Arg.fvar xs), some (Arg.fvar i)) := (args[1]?, args[2]?) then
-          modifyCur fun s => { s with reads := s.reads.insert x (xs, i) }
-      return some sh
-    | .helper hdecl foreign => callHelper x hdecl foreign args live tail
+  | .const f _ args => evalCall x f args live tail
+
+/-- The shape of `f args`, bound to `x`, or `none` if control does not come back here. -/
+partial def evalCall (x : FVarId) (f : Name) (args : Array (Arg .pure)) (live : FVarIdSet)
+    (tail : Bool) : M (Option Shape) := do
+  if f == ``lcUniqueMarker then
+    return some (← markerRule x args live)
+  if f == ``dbgTraceIfShared then
+    -- A call the program makes itself: what it returns is what it was given.
+    let #[_, _, .fvar y] := args | escapeArgs args; return some .shared
+    return some (← shapeOf y)
+  match (← classify f) with
+  | .ctor info => return some (← ctorRule x info args)
+  | .plain =>
+    if args.isEmpty && (← constIsScalar f) then return some .bot
+    return some (← callPlain f args)
+  | .known c =>
+    if args.isEmpty && (← constIsScalar f) then return some .bot
+    if isElementStore f then
+      if let (some (Arg.fvar xs), some (Arg.fvar i)) := (args[1]?, args[2]?) then
+        takeElement xs i args live
+    let sh ← callKnown x f c args live
+    if isElementRead f then
+      if let (some (Arg.fvar xs), some (Arg.fvar i)) := (args[1]?, args[2]?) then
+        modifyCur fun s => { s with reads := s.reads.insert x (xs, i) }
+    return some sh
+  | .helper hdecl foreign =>
+    -- Fewer arguments than the helper takes: `x` is a function value, checked as one where it is
+    -- made (`callHelper`), and followed as the call it is wherever it is applied.
+    modify fun s => { s with paps :=
+      if args.size < hdecl.params.size then s.paps.insert x (f, args) else s.paps.erase x }
+    callHelper x hdecl foreign args live tail
 
 /-- A function value: its body runs later, when nothing is known about what it is given. -/
 partial def lambdaFrame (name? : Option Name) (params : Array (Param .pure)) (body : ACode) : M Unit := do
@@ -726,21 +782,43 @@ partial def run (code : ACode) : M Unit := do
     bind decl.fvarId .shared
     run k
   | .jp decl live body k =>
-    modify fun s => { s with jpParams := s.jpParams.insert decl.fvarId decl.params }
+    modify fun s => { s with
+      jpParams := s.jpParams.insert decl.fvarId decl.params
+      jumpPaps := s.jumpPaps.erase decl.fvarId }
     run k
     let states := ((← get).jumps.get? decl.fvarId).getD #[]
-    modify fun s => { s with jumps := s.jumps.erase decl.fvarId }
+    let agreed := ((← get).jumpPaps.get? decl.fvarId).getD #[]
+    modify fun s => { s with jumps := s.jumps.erase decl.fvarId, jumpPaps := s.jumpPaps.erase decl.fvarId }
     if states.isEmpty then return
     let vars := decl.params.map (·.fvarId) ++ live.toArray ++ (← read).outerLive.toArray
-    modify fun s => { s with cur := mergeStates states vars }
+    modify fun s => { s with
+      cur := mergeStates states vars
+      -- The jumps of this run decide, so what an earlier run concluded of a parameter is dropped.
+      paps := decl.params.size.fold (init := s.paps) fun i _ paps =>
+        match agreed[i]?.join with
+        | some pap => paps.insert decl.params[i]!.fvarId pap
+        | none => paps.erase decl.params[i]!.fvarId }
     run body
   | .jmp j args =>
-    let some params := (← get).jpParams.get? j | return
+    let some params := (← get).jpParams.get? j
+      | throwError "uniqueness: a jump in `{(← read).root}` goes to a join point the check has not seen; this is a defect of the compiler, not of the program"
     modify fun s =>
       let shs := args.map s.cur.argShape
       let st := params.size.fold (init := s.cur) fun i _ st =>
         { st with shapes := st.shapes.insert params[i]!.fvarId (shs[i]?.getD .shared) }
-      { s with jumps := s.jumps.insert j (((s.jumps.get? j).getD #[]).push st) }
+      -- A compiler pass hands a variable in scope to a join point as a parameter. Where every
+      -- jump passes the same function value, the parameter is that value.
+      let passed : Array (Option Pap) := (Array.range params.size).map fun i =>
+        match (args[i]? : Option (Arg .pure)) with
+        | some (Arg.fvar y) => s.paps.get? y
+        | _ => none
+      let agreed := match s.jumpPaps.get? j with
+        | none => passed
+        | some before => (Array.range params.size).map fun i =>
+          if before[i]?.join == passed[i]?.join then passed[i]?.join else none
+      { s with
+        jumps := s.jumps.insert j (((s.jumps.get? j).getD #[]).push st)
+        jumpPaps := s.jumpPaps.insert j agreed }
   | .cases typeName discr alts =>
     let entry := (← get).cur
     let layout? ← getLayout? typeName
@@ -828,6 +906,11 @@ private def checkDecl (decl : Decl .pure) : M Unit := do
   let .code code := decl.value | return
   let contract? ← if (← getEnv).contains decl.name then getContract? decl.name else pure none
   let aligned := contract?.any (·.params.size == decl.params.size)
+  -- A contract that cannot be laid over the compiled parameters would go unchecked, in the body
+  -- and at the result. That is an error where the contract is written, not something to pass.
+  if let some c := contract? then
+    if !aligned && c.hasMark then
+      addError s!"the contract of `{decl.name}` is written over {c.params.size} parameters and its compiled code takes {decl.params.size}, so it cannot be checked; write the function with all its arguments"
   for h : i in *...decl.params.size do
     let ts := if aligned then contract?.bind (·.params[i]?) |>.getD .plain else .plain
     let sh ← instantiate ts #[] .shared (condOk := true) (condFlag := true) []
