@@ -421,6 +421,10 @@ def trustedContract? (declName : Name) : CoreM (Option Contract) := do
   if statesContract env declName then return none
   return some c
 
+/-- Whether a string is the name of a uniqueness marker: of a contract (`uniq:`) or of a claim. -/
+def isMarkerName (s : String) : Bool :=
+  s.startsWith "uniq:" || s.startsWith "claim:"
+
 /--
 Whether each call of `declName` returns a value of its own, so that two identical calls must stay
 two calls.
