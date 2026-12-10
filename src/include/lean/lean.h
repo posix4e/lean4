@@ -932,6 +932,18 @@ static inline LEAN_NO_SIMD_ATTR void lean_wipe_free_ctor(lean_object * o, unsign
     lean_free_small_object(o);
 }
 
+/* A secret child reached through the parent that is being dropped. It is wiped and freed here
+   only if the parent held the last reference. A projection taken earlier keeps it alive, and
+   wipes it when that reference is dropped. */
+static inline LEAN_NO_SIMD_ATTR void lean_wipe_release_ctor(lean_object * o, unsigned num_objs, unsigned scalar_sz) {
+    assert(!lean_is_scalar(o));
+    if (lean_is_exclusive(o)) {
+        lean_wipe_free_ctor(o, num_objs, scalar_sz);
+    } else {
+        lean_dec_ref(o);
+    }
+}
+
 LEAN_EXPORT void lean_scrub_stack(size_t bytes);
 
 LEAN_EXPORT lean_obj_res lean_secret_buf_alloc(size_t cap);

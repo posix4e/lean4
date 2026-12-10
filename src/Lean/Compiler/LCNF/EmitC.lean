@@ -1060,7 +1060,7 @@ where
       emitLn ";"
     else
       for (slotIdx, childInfo) in secretChildren do
-        emit "lean_wipe_free_ctor(lean_ctor_get("; emit fvarId; emit ", "; emit slotIdx; emit "), 0, "
+        emit "lean_wipe_release_ctor(lean_ctor_get("; emit fvarId; emit ", "; emit slotIdx; emit "), 0, "
         emit (ctorScalarSizeExpression childInfo.usize childInfo.ssize); emitLn ");"
         emit "lean_ctor_set("; emit fvarId; emit ", "; emit slotIdx; emitLn ", lean_box(0));"
       emitCApp3 "lean_wipe_free_ctor" fvarId info.size
