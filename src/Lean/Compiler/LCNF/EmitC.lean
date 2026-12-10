@@ -101,7 +101,7 @@ end ImpureType
 
 open ImpureType
 
-inductive SecretWipeInfo where
+public inductive SecretWipeInfo where
   | single (info : CtorInfo) (secretChildren : Array (Nat × CtorInfo))
   | multi (hasScalar : Bool) (ctors : Array CtorInfo)
   deriving Inhabited
@@ -421,7 +421,7 @@ structure SecretWipeScanState where
   ctorFields : Std.HashMap FVarId (Array (Option Expr)) := {}
   jpArgs : Std.HashMap FVarId (Array (Option Expr × Option CtorInfo)) := {}
 
-partial def collectSecretWipeMap (decl : Decl .impure) (code : Code .impure) :
+public partial def collectSecretWipeMap (decl : Decl .impure) (code : Code .impure) :
     CompilerM (Std.HashMap FVarId SecretWipeInfo) := do
   if isBoxedName decl.name then
     return {}
