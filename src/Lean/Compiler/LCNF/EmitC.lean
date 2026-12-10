@@ -19,6 +19,10 @@ import Lean.Compiler.LCNF.Internalize
 import Lean.Compiler.InitAttr
 import Init.Omega
 import Init.While
+import Init.Data.String.TakeDrop
+import Lean.Compiler.LCNF.MonoTypes
+import Lean.Compiler.LCNF.ToImpureType
+import Lean.Compiler.LCNF.Secret.Basic
 import Lean.Compiler.LCNF.SimpCase
 import Lean.Compiler.LCNF.PrettyPrinter
 
@@ -97,6 +101,11 @@ end ImpureType
 
 open ImpureType
 
+inductive SecretWipeInfo where
+  | single (info : CtorInfo) (secretChildren : Array (Nat × CtorInfo))
+  | multi (hasScalar : Bool) (ctors : Array CtorInfo)
+  deriving Inhabited
+
 structure Context where
   /--
   Declarations from the current module in topologically sorted order.
@@ -118,6 +127,10 @@ structure Context where
   The parameters of the function that is currently being emitted.
   -/
   currParams : Array (Param .impure) := #[]
+  /--
+  Owned `@[secret]` constructor variables in the current function for unconditional wipe-on-free.
+  -/
+  secretWipeMap : Std.HashMap FVarId SecretWipeInfo := {}
 
 structure State where
   buf : String := ""
@@ -300,6 +313,222 @@ def ctorScalarSizeExpression (usize : Nat) (ssize : Nat) : String :=
     s!"sizeof(size_t)*{usize}"
   else
     s!"sizeof(size_t)*{usize} + {ssize}"
+
+partial def hasSecretFnPrefix (env : Environment) : Name → Bool
+  | .anonymous => false
+  | n => Secret.isSecretFn env n || match n with
+    | .str p _ | .num p _ => hasSecretFnPrefix env p
+    | .anonymous => false
+
+def hasSecretFnAfterAt (env : Environment) (n : Name) : Bool :=
+  let rec go : List Name → Bool
+    | [] => false
+    | `_at_ :: rest =>
+      let rec check (acc : Name) : List Name → Bool
+        | [] => false
+        | c :: cs =>
+          let next := match c with
+            | .str .anonymous s => .str acc s
+            | .num .anonymous k => .num acc k
+            | _ => acc ++ c
+          Secret.isSecretFn env next || check next cs
+      check .anonymous rest || go rest
+    | _ :: rest => go rest
+  go n.components
+
+def isSecretFnForCodegen (env : Environment) (declName : Name) : Bool :=
+  !isBoxedName declName &&
+  ((`CT).isPrefixOf declName || hasSecretFnPrefix env declName || hasSecretFnAfterAt env declName)
+
+def monoResultForArity (type : Expr) (arity : Nat) : Expr :=
+  match arity, type with
+  | 0, _ => type
+  | n + 1, .forallE _ _ b _ => monoResultForArity b n
+  | _, _ => type.getForallBody
+
+def instantiateForallPrefix (t : Expr) (args : Array Expr) : Expr :=
+  let rec go (i : Nat) (e : Expr) (subst : List Expr) : Expr :=
+    if h : i < args.size then
+      match e with
+      | .forallE _ _ b _ => go (i + 1) b (args[i] :: subst)
+      | _ => e.instantiate subst.toArray
+    else
+      e.instantiate subst.toArray
+  go 0 t []
+
+def oprojMonoType? (env : Environment) (baseTy : Expr) (objIdx : Nat) :
+    CoreM (Option Expr) := do
+  let .const indName _ := baseTy.getAppFn | return none
+  let some (.inductInfo iv) := env.find? indName | return none
+  let [ctorName] := iv.ctors | return none
+  let some (.ctorInfo cv) := env.find? ctorName | return none
+  let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) | return none
+  let typeArgs := baseTy.getAppArgs
+  if typeArgs.size < cv.numParams then return none
+  let mut cur := instantiateForallPrefix cv.type (typeArgs.extract 0 cv.numParams)
+  for j in 0...cv.numFields do
+    let .forallE _ fieldTy body _ := cur | return none
+    if let some (.object i _) := layout.fieldInfo[j]? then
+      if i == objIdx then
+        return some fieldTy
+    cur := body.instantiate1 erasedExpr
+  return none
+
+def secretChildrenForCtor (env : Environment) (ctorName : Name) :
+    CoreM (Array (Nat × CtorInfo)) := do
+  let some (.ctorInfo cv) := env.find? ctorName | return #[]
+  if cv.numParams > 0 then return #[]
+  let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) | return #[]
+  if layout.ctorInfo.size == 0 then return #[]
+  let mut cur := cv.type
+  let mut out := #[]
+  for j in 0...cv.numFields do
+    let .forallE _ fieldTy body _ := cur | break
+    if let some (.object objIdx _) := layout.fieldInfo[j]? then
+      if let .const childTypeName _ := fieldTy.getAppFn then
+        if Secret.isSecretType env childTypeName then
+          if let some (.inductInfo civ) := env.find? childTypeName then
+            if let [childCtor] := civ.ctors then
+              if let some cl ← (try some <$> getCtorLayout childCtor catch _ => pure none) then
+                if cl.ctorInfo.isRef && cl.ctorInfo.size == 0 then
+                  out := out.push (objIdx, cl.ctorInfo)
+    cur := body.instantiate1 erasedExpr
+  return out
+
+def secretWipeInfoForType? (env : Environment) (typeName : Name) :
+    CoreM (Option SecretWipeInfo) := do
+  unless Secret.isSecretType env typeName do return none
+  let some (.inductInfo iv) := env.find? typeName | return none
+  match iv.ctors with
+  | [] => return none
+  | [ctorName] =>
+    let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) | return none
+    if !layout.ctorInfo.isRef then return none
+    let kids ← secretChildrenForCtor env ctorName
+    return some (.single layout.ctorInfo kids)
+  | ctorNames =>
+    let mut infos := #[]
+    for c in ctorNames do
+      let some layout ← (try some <$> getCtorLayout c catch _ => pure none) | return none
+      infos := infos.push layout.ctorInfo
+    let refCtors := infos.filter (·.isRef)
+    if refCtors.isEmpty then return none
+    return some (.multi (infos.any (·.isScalar)) refCtors)
+
+structure SecretWipeScanState where
+  varMono : Std.HashMap FVarId Expr := {}
+  exactCtor : Std.HashMap FVarId CtorInfo := {}
+  ctorFields : Std.HashMap FVarId (Array (Option Expr)) := {}
+  jpArgs : Std.HashMap FVarId (Array (Option Expr × Option CtorInfo)) := {}
+
+partial def collectSecretWipeMap (decl : Decl .impure) (code : Code .impure) :
+    CompilerM (Std.HashMap FVarId SecretWipeInfo) := do
+  if isBoxedName decl.name then
+    return {}
+  let env ← getEnv
+  let mut initSt : SecretWipeScanState := {}
+  if let some monoDecl ← getMonoDecl? decl.name then
+    let n := Nat.min decl.params.size monoDecl.params.size
+    for i in 0...n do
+      initSt := { initSt with varMono := initSt.varMono.insert decl.params[i]!.fvarId monoDecl.params[i]!.type }
+  let (_, finalSt) ← visit code |>.run initSt
+  let mut wipeMap : Std.HashMap FVarId SecretWipeInfo := {}
+  for (fvarId, info) in finalSt.exactCtor do
+    if Secret.isSecretCtor env info.name && info.isRef then
+      let kids ← secretChildrenForCtor env info.name
+      wipeMap := wipeMap.insert fvarId (.single info kids)
+  for (fvarId, mty) in finalSt.varMono do
+    unless wipeMap.contains fvarId do
+      if let .const typeName _ := mty.getAppFn then
+        if let some w ← secretWipeInfoForType? env typeName then
+          wipeMap := wipeMap.insert fvarId w
+  return wipeMap
+where
+  visit (c : Code .impure) : StateRefT SecretWipeScanState CompilerM Unit := do
+    let env ← getEnv
+    match c with
+    | .let ld k =>
+      match ld.value with
+      | .ctor info args | .reuse _ info _ args =>
+        let st ← get
+        let fieldTys := args.map fun
+          | .fvar x => st.varMono[x]?
+          | .erased => none
+        modify fun s => { s with ctorFields := s.ctorFields.insert ld.fvarId fieldTys }
+        if Secret.isSecretCtor env info.name then
+          modify fun s => { s with
+            exactCtor := s.exactCtor.insert ld.fvarId info
+            varMono := s.varMono.insert ld.fvarId (mkConst info.name.getPrefix) }
+      | .reset _ orig =>
+        let st ← get
+        if let some ty := st.varMono[orig]? then
+          modify fun s => { s with varMono := s.varMono.insert ld.fvarId ty }
+        if let some ci := st.exactCtor[orig]? then
+          modify fun s => { s with exactCtor := s.exactCtor.insert ld.fvarId ci }
+      | .fap fn _ =>
+        let baseFn := if isBoxedName fn then fn.getPrefix else fn
+        let retTy? ← match ← getMonoDecl? baseFn with
+          | some md => pure (some (monoResultForArity md.type md.params.size))
+          | none => pure ((monoTypeExt.find? env baseFn).map (·.getForallBody))
+        if let some retTy := retTy? then
+          modify fun s => { s with varMono := s.varMono.insert ld.fvarId retTy }
+      | .oproj idx base =>
+        let st ← get
+        let ty? ← match st.ctorFields[base]? >>= (·[idx]? |>.join) with
+          | some ty => pure (some ty)
+          | none =>
+            match st.varMono[base]? with
+            | some baseTy => oprojMonoType? env baseTy idx
+            | none => pure none
+        if let some ty := ty? then
+          modify fun s => { s with varMono := s.varMono.insert ld.fvarId ty }
+      | _ => pure ()
+      visit k
+    | .jp jpDecl k =>
+      visit k
+      let st ← get
+      if let some argInfos := st.jpArgs[jpDecl.fvarId]? then
+        for h : i in 0...jpDecl.params.size do
+          if let some (ty?, ci?) := argInfos[i]? then
+            let p := jpDecl.params[i]
+            if let some ty := ty? then
+              modify fun s => { s with varMono := s.varMono.insert p.fvarId ty }
+            if let some ci := ci? then
+              modify fun s => { s with exactCtor := s.exactCtor.insert p.fvarId ci }
+      visit jpDecl.value
+    | .jmp jpId args =>
+      let st ← get
+      let cur := args.map fun
+        | .fvar x => (st.varMono[x]?, st.exactCtor[x]?)
+        | .erased => (none, none)
+      let merged := match st.jpArgs[jpId]? with
+        | none => cur
+        | some prev =>
+          prev.mapIdx fun i (pty?, pci?) =>
+            let (cty?, cci?) := cur.getD i (none, none)
+            let sameCi? := match pci?, cci? with
+              | some a, some b => if a == b then some a else none
+              | _, _ => none
+            (pty? <|> cty?, sameCi?)
+      modify fun s => { s with jpArgs := s.jpArgs.insert jpId merged }
+    | .cases cs =>
+      for alt in cs.alts do
+        match alt with
+        | .ctorAlt info body =>
+          if Secret.isSecretCtor env info.name then
+            modify fun s => { s with varMono := s.varMono.insert cs.discr (mkConst info.name.getPrefix) }
+            let prevCi? := (← get).exactCtor[cs.discr]?
+            if cs.alts.size == 1 then
+              modify fun s => { s with exactCtor := s.exactCtor.insert cs.discr info }
+            visit body
+            if let some prev := prevCi? then
+              modify fun s => { s with exactCtor := s.exactCtor.insert cs.discr prev }
+          else
+            visit body
+        | .default body => visit body
+    | .uset (k := k) .. | .sset (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .dec (k := k) .. | .del (k := k) .. | .oset (k := k) .. => visit k
+    | .return .. | .unreach .. => pure ()
 
 structure GroundState where
   auxCounter : Nat := 0
@@ -823,20 +1052,61 @@ where
       emitCApp2 incFn fvarId n
     emitLn ";"
 
+  emitSecretSingleWipe (fvarId : FVarId) (info : CtorInfo)
+      (secretChildren : Array (Nat × CtorInfo)) (alreadyReleasedObjs : Bool) : EmitM Unit := do
+    if alreadyReleasedObjs && info.size > 0 then
+      emitCApp3 "lean_wipe_free_ctor" fvarId 0
+        (ctorScalarSizeExpression (info.size + info.usize) info.ssize)
+      emitLn ";"
+    else
+      for (slotIdx, childInfo) in secretChildren do
+        emit "lean_wipe_free_ctor(lean_ctor_get("; emit fvarId; emit ", "; emit slotIdx; emit "), 0, "
+        emit (ctorScalarSizeExpression childInfo.usize childInfo.ssize); emitLn ");"
+        emit "lean_ctor_set("; emit fvarId; emit ", "; emit slotIdx; emitLn ", lean_box(0));"
+      emitCApp3 "lean_wipe_free_ctor" fvarId info.size
+        (ctorScalarSizeExpression info.usize info.ssize)
+      emitLn ";"
+
+  emitSecretWipe (fvarId : FVarId) (wipeInfo : SecretWipeInfo) (alreadyReleasedObjs : Bool) :
+      EmitM Unit := do
+    match wipeInfo with
+    | .single info secretChildren =>
+      emitSecretSingleWipe fvarId info secretChildren alreadyReleasedObjs
+    | .multi hasScalar refCtors =>
+      let emitSwitch : EmitM Unit := do
+        emit "switch("; emitCApp1 "lean_obj_tag" fvarId; emitLn ")"
+        withEmitBlock do
+          for ci in refCtors do
+            emit "case "; emit ci.cidx; emitLn ":"
+            emitSecretSingleWipe fvarId ci #[] alreadyReleasedObjs
+            emitLn "break;"
+          emitLn "default: break;"
+      if hasScalar then
+        emit "if (!"; emitCApp1 "lean_is_scalar" fvarId; emitLn ")"
+        withEmitBlock emitSwitch
+      else
+        emitSwitch
+
   emitDec (fvarId : FVarId) (n : Nat) (check : Bool) (objs? : Option Nat) : EmitM Unit := do
     -- Anything else is unsupported at the moment
     assert! n == 1
-    match objs? with
-    | some objs =>
-      emitCApp2 "lean_dec_ref_known" fvarId objs
-    | none =>
-      let decFn := if check then "lean_dec" else "lean_dec_ref"
-      emitCApp1 decFn fvarId
-    emitLn ";"
+    if let some wipeInfo := (← read).secretWipeMap[fvarId]? then
+      emitSecretWipe fvarId wipeInfo (alreadyReleasedObjs := false)
+    else
+      match objs? with
+      | some objs =>
+        emitCApp2 "lean_dec_ref_known" fvarId objs
+      | none =>
+        let decFn := if check then "lean_dec" else "lean_dec_ref"
+        emitCApp1 decFn fvarId
+      emitLn ";"
 
   emitDel (fvarId : FVarId) : EmitM Unit := do
-    emitCApp1 "lean_del_object" fvarId
-    emitLn ";"
+    if let some wipeInfo := (← read).secretWipeMap[fvarId]? then
+      emitSecretWipe fvarId wipeInfo (alreadyReleasedObjs := true)
+    else
+      emitCApp1 "lean_del_object" fvarId
+      emitLn ";"
 
   emitSetTag (fvarId : FVarId) (cidx : Nat) : EmitM Unit := do
     emitCApp2 "lean_ctor_set_tag" fvarId cidx
@@ -924,6 +1194,78 @@ partial def emitCode (code : Code .impure) : EmitM Unit := do
 
 end
 
+def isInlineScalarExternC (cfn : String) : Bool :=
+  if cfn == "lean_ct_barrier_u64" || cfn == "lean_strict_or" || cfn == "lean_strict_and" then
+    true
+  else if cfn.endsWith "_nat" || cfn.endsWith "_nat_mk" || cfn.endsWith "_int" || cfn.endsWith "_int_sint" then
+    false
+  else
+    cfn.startsWith "lean_uint8_" ||
+    cfn.startsWith "lean_uint16_" ||
+    cfn.startsWith "lean_uint32_" ||
+    cfn.startsWith "lean_uint64_" ||
+    cfn.startsWith "lean_usize_" ||
+    cfn.startsWith "lean_int8_" ||
+    cfn.startsWith "lean_int16_" ||
+    cfn.startsWith "lean_int32_" ||
+    cfn.startsWith "lean_int64_" ||
+    cfn.startsWith "lean_isize_" ||
+    cfn.startsWith "lean_bool_to_"
+
+def isPureScalarOrProjLet (env : Environment) (decl : LetDecl .impure) : Bool :=
+  match decl.value with
+  | .sproj .. | .uproj .. | .oproj .. | .erased | .unbox .. => true
+  | .lit (.str _) => false
+  | .lit _ => true
+  | .fap fn args =>
+    if !decl.type.isScalar then
+      false
+    else if args.isEmpty && !isExtern env fn then
+      true
+    else
+      match getExternAttrData? env fn |>.bind (getExternEntryFor · `c) with
+      | some (.inline _ _) => true
+      | some (.standard _ cfn) => isInlineScalarExternC cfn
+      | _ => false
+  | _ => false
+
+partial def hoistScalarCtorAllocs (code : Code .impure) : EmitM (Code .impure) := do
+  let env ← getEnv
+  let rec go (c : Code .impure) (hoisted : Array (CodeDecl .impure))
+      (pending : Array (CodeDecl .impure)) (sawProj : Bool) : EmitM (Code .impure) := do
+    let flush (rest : Code .impure) : Code .impure :=
+      attachCodeDecls hoisted (attachCodeDecls pending rest)
+    match c with
+    | .jp decl k =>
+      let decl ← decl.updateValue (← hoistScalarCtorAllocs decl.value)
+      go k hoisted (pending.push (.jp decl)) sawProj
+    | .let decl k =>
+      if ← isTailCall c then
+        return flush c
+      else
+        match decl.value with
+        | .ctor info args =>
+          if info.size == 0 && (info.usize > 0 || info.ssize > 0) && args.isEmpty && sawProj then
+            go k (hoisted.push (.let decl)) pending sawProj
+          else
+            return flush (c.updateCont! (← go k #[] #[] false))
+        | _ =>
+          if isPureScalarOrProjLet env decl then
+            let isProj := decl.value matches .sproj .. | .uproj ..
+            go k hoisted (pending.push (.let decl)) (sawProj || isProj)
+          else
+            return flush (c.updateCont! (← go k #[] #[] false))
+    | .cases cs =>
+      let alts ← cs.alts.mapMonoM fun alt => do
+        return alt.updateCode (← hoistScalarCtorAllocs alt.getCode)
+      return flush (c.updateAlts! alts)
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. | .setTag (k := k) ..
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. =>
+      return flush (c.updateCont! (← go k #[] #[] false))
+    | .return .. | .jmp .. | .unreach .. =>
+      return flush c
+  go code #[] #[] false
+
 def emitDecl (decl : Decl .impure) : EmitM Unit := do
   let env ← getEnv
   if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name then
@@ -933,39 +1275,78 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
   | .code code =>
     let baseName ← toCName decl.name
     let ps := decl.params
-    if ps.isEmpty then
-      emit "static "
-    else
-      -- make the symbol visible to the interpreter for native execution
-      emit "LEAN_EXPORT "
-
-    emit decl.type.toCType; emit " "
-
-    if ps.isEmpty then
-      emitCInitName decl.name
-      emit "(void)"
-    else
-      emit baseName
+    let isSecret := isSecretFnForCodegen env decl.name
+    let scrubBytes? :=
+      if !ps.isEmpty && !isBoxedName decl.name then
+        Secret.getSecretScrubBytes? env decl.name
+      else
+        none
+    let wipeMap ← collectSecretWipeMap decl code
+    let psNoVoid := paramsWithoutVoid ps
+    let emitParamList : EmitM Unit := do
       emit "("
-      let ps := paramsWithoutVoid ps
-      if ps.size > closureMaxArgs && isBoxedName decl.name then
+      if psNoVoid.size > closureMaxArgs && isBoxedName decl.name then
         emit "lean_object** _args"
       else
-        ps.size.forM fun i _ => do
+        psNoVoid.size.forM fun i _ => do
           if i > 0 then emit ", "
-          let p := ps[i]
+          let p := psNoVoid[i]
           emit p.type.toCType; emit " "; emit p.binderName
       emit ")"
+    let emitBody : EmitM Unit := do
+      withEmitBlock do
+        if psNoVoid.size > closureMaxArgs && isBoxedName decl.name then
+          psNoVoid.size.forM fun i _ => do
+            let p := psNoVoid[i]
+            emit "lean_object* "; emit p.binderName; emit " = _args["; emit i; emitLn "];"
+        -- goto marker for tail recursion
+        emitLn "_start:"
+        withReader (fun ctx => {
+          ctx with
+            currFn := decl.name
+            currParams := ps
+            secretWipeMap := wipeMap
+        }) do
+          let code ← if isSecret || scrubBytes?.isSome then hoistScalarCtorAllocs code else pure code
+          emitCode code
 
-    withEmitBlock do
-      if ps.size > closureMaxArgs && isBoxedName decl.name then
-        ps.size.forM fun i _ => do
-          let p := ps[i]
-          emit "lean_object* "; emit p.binderName; emit " = _args["; emit i; emitLn "];"
-      -- goto marker for tail recursion
-      emitLn "_start:"
-      withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps }) do
-        emitCode code
+    if let some scrubBytes := scrubBytes? then
+      let bodyName := baseName ++ "___secret_body"
+      emit "static __attribute__((noinline)) LEAN_SECRET_FN_ATTR "
+      emit decl.type.toCType; emit " "; emit bodyName
+      emitParamList
+      emitBody
+
+      emit "LEAN_SECRET_FN_ATTR LEAN_EXPORT "
+      emit decl.type.toCType; emit " "; emit baseName
+      emitParamList
+      withEmitBlock do
+        emit decl.type.toCType; emit " _res = "; emit bodyName; emit "("
+        psNoVoid.size.forM fun i _ => do
+          if i > 0 then emit ", "
+          emit psNoVoid[i].binderName
+        emitLn ");"
+        emitCApp1 "lean_scrub_stack" scrubBytes; emitLn ";"
+        emitLn "return _res;"
+    else
+      if isSecret then
+        emit "LEAN_SECRET_FN_ATTR "
+      if ps.isEmpty then
+        emit "static "
+      else
+        -- make the symbol visible to the interpreter for native execution
+        emit "LEAN_EXPORT "
+
+      emit decl.type.toCType; emit " "
+
+      if ps.isEmpty then
+        emitCInitName decl.name
+        emit "(void)"
+      else
+        emit baseName
+        emitParamList
+
+      emitBody
 
 def emitFns : EmitM Unit := do
   (← getLocalDecls).forM go

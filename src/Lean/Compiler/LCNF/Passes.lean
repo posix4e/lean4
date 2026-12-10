@@ -31,6 +31,7 @@ public import Lean.Compiler.LCNF.Toposort
 public import Lean.Compiler.LCNF.ExpandResetReuse
 public import Lean.Compiler.LCNF.SimpleGroundExpr
 public import Lean.Compiler.LCNF.Uniqueness.Instrument
+public import Lean.Compiler.LCNF.Secret.Check
 
 public section
 

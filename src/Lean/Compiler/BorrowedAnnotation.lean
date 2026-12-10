@@ -35,10 +35,30 @@ def markUniqueIf (e : Expr) : Expr :=
 def isMarkedUniqueIf (e : Expr) : Bool :=
   annotation? `uniqueIf e |>.isSome
 
-/-- Removes every `@*` and `@*?` mark in `e`. -/
+/-- `@pub T`: public (non-secret) parameter or result in a `@[secret]` declaration. -/
+def markPublic (e : Expr) : Expr :=
+  mkAnnotation `pub e
+
+def isMarkedPublic (e : Expr) : Bool :=
+  annotation? `pub e |>.isSome
+
+/-- Removes every `@pub` mark in `e`, leaving `@*` and `@*?` intact. -/
+partial def Expr.erasePublicMarks (e : Expr) : Expr :=
+  e.replace fun e =>
+    if isMarkedPublic e then some e.mdataExpr!.erasePublicMarks else none
+
+/-- Removes every `@*` and `@*?` mark in `e`, leaving `@pub` intact. -/
+partial def Expr.eraseOnlyUniqueMarks (e : Expr) : Expr :=
+  e.replace fun e =>
+    if isMarkedUnique e || isMarkedUniqueIf e then some e.mdataExpr!.eraseOnlyUniqueMarks else none
+
+/-- Removes every `@*`, `@*?`, and `@pub` mark in `e`. -/
 partial def Expr.eraseUniqueMarks (e : Expr) : Expr :=
   e.replace fun e =>
-    if isMarkedUnique e || isMarkedUniqueIf e then some e.mdataExpr!.eraseUniqueMarks else none
+    if isMarkedUnique e || isMarkedUniqueIf e || isMarkedPublic e then
+      some e.mdataExpr!.eraseUniqueMarks
+    else
+      none
 
 /--
 A type as it is inferred for a value, in contrast to a type somebody wrote: a mark at its head is
@@ -46,7 +66,13 @@ dropped, with every mark below that head. A contract is part of a signature only
 signature states it, so the type of `f x` must not repeat the mark on the result of `f`.
 -/
 def Expr.dropInferredUniqueMarks (e : Expr) : Expr :=
-  if isMarkedUnique e || isMarkedUniqueIf e then e.eraseUniqueMarks else e
+  if isMarkedUnique e || isMarkedUniqueIf e || isMarkedPublic e then
+    e.eraseUniqueMarks
+  else if isMarkedBorrowed e &&
+      (isMarkedUnique e.mdataExpr! || isMarkedUniqueIf e.mdataExpr! || isMarkedPublic e.mdataExpr!) then
+    e.eraseUniqueMarks
+  else
+    e
 
 /--
 `after` is `before` with its metavariables assigned. Removes the marks of `after` in the positions
@@ -68,6 +94,12 @@ partial def Expr.eraseUniqueMarksAtHoles (before after : Expr) : Expr :=
 def Expr.hasUniqueMarks (e : Expr) : Bool :=
   (e.find? fun e => isMarkedUnique e || isMarkedUniqueIf e).isSome
 
+def Expr.hasPublicMarks (e : Expr) : Bool :=
+  (e.find? isMarkedPublic).isSome
+
+def Expr.hasCompilerMarks (e : Expr) : Bool :=
+  (e.find? fun e => isMarkedUnique e || isMarkedUniqueIf e || isMarkedPublic e).isSome
+
 /--
 The signature of a definition as it was written, with its `@*` and `@*?` marks. The type the
 environment holds for the definition has none: type checking, unification and every tactic see
@@ -77,6 +109,15 @@ seen by everything that compares types.
 builtin_initialize uniqueSigExt : MapDeclarationExtension Expr ←
   mkMapDeclarationExtension (exportEntriesFn := fun _ s =>
     -- A private definition can be called from code that another module inlines.
+    let ents := s.toArray
+    { exported := ents, server := ents, «private» := ents })
+
+/--
+The signature of a definition as it was written, with its `@pub` marks. Like `uniqueSigExt`, the
+environment's type holds none so type checking, unification, and tactics see the plain type.
+-/
+builtin_initialize secretSigExt : MapDeclarationExtension Expr ←
+  mkMapDeclarationExtension (exportEntriesFn := fun _ s =>
     let ents := s.toArray
     { exported := ents, server := ents, «private» := ents })
 
@@ -97,38 +138,66 @@ def recordUniqueCallSite (env : Environment) (declName within : Name) (range : S
 def markedType (env : Environment) (info : ConstantInfo) : Expr :=
   (uniqueSigExt.find? env info.name).getD info.type
 
+/-- The type of `info` with the `@pub` marks its declaration wrote. -/
+def secretMarkedType (env : Environment) (info : ConstantInfo) : Expr :=
+  (secretSigExt.find? env info.name).getD info.type
+
 /--
-`decl` without uniqueness marks in the types of what it declares, and the marked signatures of its
-definitions. A theorem or an axiom has no contract, so its marks are only dropped.
+`decl` without `@*`, `@*?`, or `@pub` marks in the types of what it declares, together with the
+uniqueness-marked and `@pub`-marked signatures of its definitions.
 -/
-def Declaration.takeUniqueMarks (decl : Declaration) : Declaration × Array (Name × Expr) :=
+def Declaration.takeCompilerMarks (decl : Declaration) :
+    Declaration × Array (Name × Expr) × Array (Name × Expr) :=
   match decl with
   | .defnDecl val =>
-    if val.type.hasUniqueMarks then
-      (.defnDecl { val with type := val.type.eraseUniqueMarks, value := val.value.eraseUniqueMarks },
-        #[(val.name, val.type)])
-    else (decl, #[])
+    if val.type.hasCompilerMarks then
+      let u := if val.type.hasUniqueMarks then #[(val.name, val.type.erasePublicMarks)] else #[]
+      let s := if val.type.hasPublicMarks then #[(val.name, val.type)] else #[]
+      (.defnDecl { val with type := val.type.eraseUniqueMarks, value := val.value.eraseUniqueMarks }, u, s)
+    else (decl, #[], #[])
   | .opaqueDecl val =>
-    if val.type.hasUniqueMarks then
-      (.opaqueDecl { val with type := val.type.eraseUniqueMarks, value := val.value.eraseUniqueMarks },
-        #[(val.name, val.type)])
-    else (decl, #[])
+    if val.type.hasCompilerMarks then
+      let u := if val.type.hasUniqueMarks then #[(val.name, val.type.erasePublicMarks)] else #[]
+      let s := if val.type.hasPublicMarks then #[(val.name, val.type)] else #[]
+      (.opaqueDecl { val with type := val.type.eraseUniqueMarks, value := val.value.eraseUniqueMarks }, u, s)
+    else (decl, #[], #[])
   | .mutualDefnDecl vals =>
-    if vals.any (·.type.hasUniqueMarks) then
+    if vals.any (·.type.hasCompilerMarks) then
       (.mutualDefnDecl (vals.map fun val =>
           { val with type := val.type.eraseUniqueMarks, value := val.value.eraseUniqueMarks }),
-        vals.toArray.filterMap fun val => if val.type.hasUniqueMarks then some (val.name, val.type) else none)
-    else (decl, #[])
+        vals.toArray.filterMap fun val =>
+          if val.type.hasUniqueMarks then some (val.name, val.type.erasePublicMarks) else none,
+        vals.toArray.filterMap fun val =>
+          if val.type.hasPublicMarks then some (val.name, val.type) else none)
+    else (decl, #[], #[])
   | .thmDecl val =>
-    if val.type.hasUniqueMarks then (.thmDecl { val with type := val.type.eraseUniqueMarks }, #[]) else (decl, #[])
+    if val.type.hasCompilerMarks then
+      (.thmDecl { val with type := val.type.eraseUniqueMarks }, #[], #[])
+    else (decl, #[], #[])
   | .axiomDecl val =>
-    if val.type.hasUniqueMarks then (.axiomDecl { val with type := val.type.eraseUniqueMarks }, #[]) else (decl, #[])
-  | .inductDecl _ _ types _ =>
-    -- A constructor keeps the marks of its fields in its type. It is recorded as well, so that
-    -- everything with a mark can be found without reading types.
-    (decl, types.foldl (init := #[]) fun acc type =>
+    if val.type.hasCompilerMarks then
+      (.axiomDecl { val with type := val.type.eraseUniqueMarks }, #[], #[])
+    else (decl, #[], #[])
+  | .inductDecl lparams nparams types isUnsafe =>
+    -- A constructor keeps the `@*` marks of its fields in its type and drops `@pub` marks.
+    let hasPub := types.any fun t => t.type.hasPublicMarks || t.ctors.any (·.type.hasPublicMarks)
+    let uMarked := types.foldl (init := #[]) fun acc type =>
       type.ctors.foldl (init := acc) fun acc ctor =>
-        if ctor.type.hasUniqueMarks then acc.push (ctor.name, ctor.type) else acc)
-  | _ => (decl, #[])
+        if ctor.type.hasUniqueMarks then acc.push (ctor.name, ctor.type.erasePublicMarks) else acc
+    let sMarked := types.foldl (init := #[]) fun acc type =>
+      type.ctors.foldl (init := acc) fun acc ctor =>
+        if ctor.type.hasPublicMarks then acc.push (ctor.name, ctor.type) else acc
+    let decl' := if hasPub then
+      .inductDecl lparams nparams (types.map fun t =>
+        { t with
+          type := t.type.erasePublicMarks
+          ctors := t.ctors.map fun c => { c with type := c.type.erasePublicMarks } }) isUnsafe
+    else decl
+    (decl', uMarked, sMarked)
+  | _ => (decl, #[], #[])
+
+def Declaration.takeUniqueMarks (decl : Declaration) : Declaration × Array (Name × Expr) :=
+  let (decl', u, _) := decl.takeCompilerMarks
+  (decl', u)
 
 end Lean

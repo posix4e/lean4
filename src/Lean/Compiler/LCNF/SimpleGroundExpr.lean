@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.PassManager
+import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.Secret.Basic
 import Init.While
 
 /-!
@@ -211,6 +213,7 @@ where
       | .str .. => failure
       go k
     | .ctor i objArgs =>
+      guard <| !Secret.isSecretCtor (← getEnv) i.name
       if i.isScalar then
         record decl.fvarId (.arg (.tagged i.cidx))
         go k
@@ -298,6 +301,7 @@ where
       | .str v => return .string v
       | _ => failure
     | .ctor i args =>
+      guard <| !Secret.isSecretCtor (← getEnv) i.name
       guard <| i.usize == 0 && i.ssize == 0 && !args.isEmpty
       return .ctor i.cidx (← compileArgs args) #[] #[]
     | .fap ``Name.num._override args =>
@@ -404,11 +408,26 @@ where
     | _ => failure
 
 
+partial def hasSecretPrefix (env : Environment) : Name → Bool
+  | .anonymous => false
+  | n => Secret.isSecretFn env n || match n with
+    | .str p _ | .num p _ => hasSecretPrefix env p
+    | .anonymous => false
+
+def isSecretMonoResult (env : Environment) (ty : Expr) : Bool :=
+  match ty.getForallBody.getAppFn with
+  | .const n _ => n == `SecretBuffer || Secret.isSecretType env n
+  | _ => false
+
 /--
 Detect whether `d` can be compiled to a `SimpleGroundExpr`. If it can record the associated
 `SimpleGroundExpr` into the environment for later processing by code emission.
 -/
 def Decl.detectSimpleGround (d : Decl .impure) : CompilerM Unit := do
+  let env ← getEnv
+  if hasSecretPrefix env d.name then return ()
+  if let some monoDecl ← getMonoDecl? d.name then
+    if isSecretMonoResult env monoDecl.type then return ()
   let .code code := d.value | return ()
   if d.type.isPossibleRef && d.params.isEmpty then
     if let some groundExpr ← compileToSimpleGroundExpr code then

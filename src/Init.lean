@@ -17,6 +17,7 @@ public import Init.WF
 public import Init.WFComputable
 public import Init.WFTactics
 public import Init.Data
+public import Init.Data.CT
 public import Init.System
 public import Init.Util
 public import Init.Dynamic

@@ -2994,6 +2994,118 @@ extern "C" LEAN_EXPORT object * lean_dbg_stack_trace(obj_arg fn) {
 }
 
 // =======================================
+// @[secret] stack scrubbing and fixed-capacity SecretBuffer
+
+struct lean_secret_buffer {
+    size_t    cap;
+    uint8_t * data;
+};
+
+static lean_external_class * g_secret_buf_class = nullptr;
+
+static void secret_buf_finalize(void * p) {
+    lean_secret_buffer * buf = static_cast<lean_secret_buffer *>(p);
+    if (buf->data != nullptr) {
+        if (buf->cap > 0) {
+            lean_memzero_explicit(buf->data, buf->cap);
+        }
+        lean_dealloc(buf->data, buf->cap);
+        buf->data = nullptr;
+        buf->cap  = 0;
+    }
+    lean_dealloc(buf, sizeof(lean_secret_buffer));
+}
+
+static void secret_buf_foreach(void *, b_lean_obj_arg) {
+}
+
+static inline lean_secret_buffer * to_secret_buffer(b_lean_obj_arg b) {
+    lean_assert(lean_is_external(b));
+    return static_cast<lean_secret_buffer *>(lean_get_external_data(b));
+}
+
+extern "C"
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+LEAN_NO_SIMD_ATTR LEAN_EXPORT void lean_scrub_stack(size_t bytes) {
+    volatile uint64_t scrub_words[128];
+    size_t nw = (bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t);
+    if (nw > 128) nw = 128;
+    for (size_t i = 128 - nw; i < 128; i++) {
+        scrub_words[i] = 0;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(scrub_words) : "memory");
+#endif
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_secret_buf_alloc(size_t cap) {
+    lean_secret_buffer * buf = static_cast<lean_secret_buffer *>(lean_alloc_memory(sizeof(lean_secret_buffer)));
+    buf->cap = cap;
+    if (cap > 0) {
+        buf->data = static_cast<uint8_t *>(lean_alloc_memory(cap));
+        lean_memzero_explicit(buf->data, cap);
+    } else {
+        buf->data = nullptr;
+    }
+    return lean_alloc_external(g_secret_buf_class, buf);
+}
+
+extern "C" LEAN_EXPORT size_t lean_secret_buf_size(b_lean_obj_arg b) {
+    return to_secret_buffer(b)->cap;
+}
+
+extern "C" LEAN_EXPORT uint8_t lean_secret_buf_uget(b_lean_obj_arg b, size_t i) {
+    lean_secret_buffer * buf = to_secret_buffer(b);
+    if (LEAN_UNLIKELY(i >= buf->cap)) {
+        return 0;
+    }
+    return buf->data[i];
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_secret_buf_uset(lean_obj_arg b, size_t i, uint8_t v) {
+    lean_assert(lean_is_exclusive(b));
+    lean_secret_buffer * buf = to_secret_buffer(b);
+    if (LEAN_LIKELY(i < buf->cap)) {
+        buf->data[i] = v;
+    }
+    return b;
+}
+
+extern "C" LEAN_SECRET_FN_ATTR LEAN_EXPORT uint64_t lean_secret_buf_ct_eq(b_lean_obj_arg a, b_lean_obj_arg b) {
+    lean_secret_buffer * ba = to_secret_buffer(a);
+    lean_secret_buffer * bb = to_secret_buffer(b);
+    if (ba->cap != bb->cap) {
+        return 0;
+    }
+    uint64_t diff = 0;
+    for (size_t i = 0; i < ba->cap; i++) {
+        diff |= static_cast<uint64_t>(ba->data[i] ^ bb->data[i]);
+    }
+    uint64_t d = lean_ct_barrier_u64(diff);
+    return (((d | (0ULL - d)) >> 63) ^ 1ULL);
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_secret_buf_wipe(lean_obj_arg b) {
+    lean_assert(lean_is_exclusive(b));
+    lean_secret_buffer * buf = to_secret_buffer(b);
+    if (buf->data != nullptr) {
+        if (buf->cap > 0) {
+            lean_memzero_explicit(buf->data, buf->cap);
+        }
+        lean_dealloc(buf->data, buf->cap);
+        buf->data = nullptr;
+        buf->cap  = 0;
+    }
+    lean_dec_ref(b);
+    return lean_box(0);
+}
+
+// =======================================
 // Module initialization
 
 static std::vector<lean_external_class*> * g_ext_classes;
@@ -3012,6 +3124,7 @@ void initialize_object() {
     g_ext_classes_mutex = new mutex();
     g_array_empty       = lean_alloc_array(0, 0);
     mark_persistent(g_array_empty);
+    g_secret_buf_class  = lean_register_external_class(secret_buf_finalize, secret_buf_foreach);
 }
 
 void finalize_object() {

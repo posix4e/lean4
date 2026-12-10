@@ -8,6 +8,7 @@ prelude
 import Lean.Compiler.Options
 import Lean.Compiler.IR
 import Lean.Compiler.LCNF.Passes
+import Lean.Compiler.LCNF.Secret.Check
 import Lean.Compiler.LCNF.ToDecl
 import Lean.Compiler.LCNF.ToImpureType
 import Lean.Compiler.LCNF.Check
@@ -213,11 +214,14 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
   let beforeExtract := manager.monoPassesNoLambda.extract 0 split
   let afterExtract := manager.monoPassesNoLambda.extract split
   withPhase .mono <| Uniqueness.traceLoops sccs
-  let checked ← Uniqueness.needsCheck sccs
+  let uChecked ← Uniqueness.needsCheck sccs <||> Secret.needsUniqueCheck sccs
+  let sChecked ← Secret.needsSecretCheck sccs
+  let checked := uChecked || sChecked
   let sccs ← if checked then
       let sccs ← sccs.mapM fun decls =>
         runPassManagerPart .pure .pure "compilation (LCNF mono)" beforeExtract decls isCheckEnabled
-      withPhase .mono <| Uniqueness.checkAndStrip sccs
+      let sccs ← withPhase .mono <| Uniqueness.checkAndStrip sccs
+      if sChecked then withPhase .mono <| Secret.checkAndStrip sccs else pure sccs
     else
       pure sccs
   for decls in sccs do

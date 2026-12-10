@@ -7,6 +7,13 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.PassManager
+import Lean.Compiler.BorrowedAnnotation
+import Lean.Compiler.LCNF.MonoTypes
+import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.ToImpureType
+import Lean.Compiler.LCNF.Secret.Basic
+import Lean.Compiler.LCNF.Uniqueness.Contract
+import Lean.Compiler.LCNF.Uniqueness.Instrument
 import Init.While
 
 /-!
@@ -194,6 +201,221 @@ def collectSucceedingSets (target : FVarId) (k : Code .impure) :
     | _ => break
   return (sets, k)
 
+def stripBoxed (n : Name) : Name :=
+  if isBoxedName n then n.getPrefix else n
+
+def monoResultForArity (type : Expr) (arity : Nat) : Expr :=
+  match arity, type with
+  | 0, _ => type
+  | n + 1, .forallE _ _ b _ => monoResultForArity b n
+  | _, _ => type.getForallBody
+
+def isSecretInductiveType (env : Environment) (ty : Expr) : Bool :=
+  match ty.getAppFn with
+  | .const n _ => Secret.isSecretType env n && (env.find? n matches some (.inductInfo _))
+  | _ => false
+
+def instantiateForallPrefix (t : Expr) (args : Array Expr) : Expr :=
+  let rec go (i : Nat) (e : Expr) (subst : List Expr) : Expr :=
+    if h : i < args.size then
+      match e with
+      | .forallE _ _ b _ => go (i + 1) b (args[i] :: subst)
+      | _ => e.instantiate subst.toArray
+    else
+      e.instantiate subst.toArray
+  go 0 t []
+
+def oprojMonoType? (env : Environment) (baseTy : Expr) (objIdx : Nat) :
+    CoreM (Option Expr) := do
+  let .const indName _ := baseTy.getAppFn | return none
+  let some (.inductInfo iv) := env.find? indName | return none
+  let [ctorName] := iv.ctors | return none
+  let some (.ctorInfo cv) := env.find? ctorName | return none
+  let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) | return none
+  let typeArgs := baseTy.getAppArgs
+  if typeArgs.size < cv.numParams then return none
+  let mut cur := instantiateForallPrefix cv.type (typeArgs.extract 0 cv.numParams)
+  for j in 0...cv.numFields do
+    let .forallE _ fieldTy body _ := cur | return none
+    if let some (.object i _) := layout.fieldInfo[j]? then
+      if i == objIdx then
+        return some fieldTy
+    cur := body.instantiate1 erasedExpr
+  return none
+
+structure UniqueScanState where
+  uniqueVars : FVarIdHashSet := {}
+  varMono : Std.HashMap FVarId Expr := {}
+  ctorFields : Std.HashMap FVarId (Array (Option Expr)) := {}
+  jpArgs : Std.HashMap FVarId (Array (Option Expr × Bool)) := {}
+
+partial def collectStaticallyUniqueVars (decl : Decl .impure) (code : Code .impure) :
+    CompilerM FVarIdHashSet := do
+  if isBoxedName decl.name then
+    return {}
+  let env ← getEnv
+  let mut initSt : UniqueScanState := {}
+  let debugUnique := Uniqueness.compiler.unique.debug.get (← getOptions)
+  if !debugUnique && (uniqueSigExt.find? env decl.name).isSome then
+    if let some contract ← Uniqueness.getContract? decl.name then
+      if contract.params.size == decl.params.size then
+        for h : i in 0...decl.params.size do
+          if !decl.params[i].borrow && contract.params[i]!.mark == .hard then
+            initSt := { initSt with uniqueVars := initSt.uniqueVars.insert decl.params[i].fvarId }
+  if let some monoDecl ← getMonoDecl? (stripBoxed decl.name) then
+    let n := Nat.min decl.params.size monoDecl.params.size
+    for i in 0...n do
+      let p := decl.params[i]!
+      let mty := monoDecl.params[i]!.type
+      initSt := { initSt with varMono := initSt.varMono.insert p.fvarId mty }
+      if !p.borrow && isSecretInductiveType env mty then
+        initSt := { initSt with uniqueVars := initSt.uniqueVars.insert p.fvarId }
+  let (_, finalSt) ← visit code |>.run initSt
+  return finalSt.uniqueVars
+where
+  visit (c : Code .impure) : StateRefT UniqueScanState CompilerM Unit := do
+    let env ← getEnv
+    match c with
+    | .let ld k =>
+      match ld.value with
+      | .ctor info args | .reuse _ info _ args =>
+        let st ← get
+        let fieldTys := args.map fun
+          | .fvar x => st.varMono[x]?
+          | .erased => none
+        modify fun s => { s with ctorFields := s.ctorFields.insert ld.fvarId fieldTys }
+        if Secret.isSecretCtor env info.name then
+          let ty := mkConst info.name.getPrefix
+          modify fun s => { s with
+            varMono := s.varMono.insert ld.fvarId ty
+            uniqueVars := s.uniqueVars.insert ld.fvarId }
+      | .reset _ orig =>
+        let st ← get
+        if let some ty := st.varMono[orig]? then
+          modify fun s => { s with varMono := s.varMono.insert ld.fvarId ty }
+        if st.uniqueVars.contains orig then
+          modify fun s => { s with uniqueVars := s.uniqueVars.insert ld.fvarId }
+      | .fap fn _ =>
+        let baseFn := stripBoxed fn
+        let retTy? ← match ← getMonoDecl? baseFn with
+          | some md => pure (some (monoResultForArity md.type md.params.size))
+          | none => pure ((monoTypeExt.find? env baseFn).map (·.getForallBody))
+        if let some retTy := retTy? then
+          modify fun s => { s with
+            varMono := s.varMono.insert ld.fvarId retTy
+            uniqueVars := if isSecretInductiveType env retTy then s.uniqueVars.insert ld.fvarId else s.uniqueVars }
+      | .oproj idx base =>
+        let st ← get
+        let ty? ← match st.ctorFields[base]? >>= (·[idx]? |>.join) with
+          | some ty => pure (some ty)
+          | none =>
+            match st.varMono[base]? with
+            | some baseTy => oprojMonoType? env baseTy idx
+            | none => pure none
+        if let some ty := ty? then
+          modify fun s => { s with
+            varMono := s.varMono.insert ld.fvarId ty
+            uniqueVars := if isSecretInductiveType env ty then s.uniqueVars.insert ld.fvarId else s.uniqueVars }
+      | _ => pure ()
+      visit k
+    | .jp jpDecl k =>
+      visit k
+      let st ← get
+      if let some argInfos := st.jpArgs[jpDecl.fvarId]? then
+        for h : i in 0...jpDecl.params.size do
+          if let some (ty?, isUniq) := argInfos[i]? then
+            let p := jpDecl.params[i]
+            if let some ty := ty? then
+              modify fun s => { s with varMono := s.varMono.insert p.fvarId ty }
+            if !p.borrow && (isUniq || ty?.any (isSecretInductiveType env)) then
+              modify fun s => { s with uniqueVars := s.uniqueVars.insert p.fvarId }
+      visit jpDecl.value
+    | .jmp jpId args =>
+      let st ← get
+      let cur := args.map fun
+        | .fvar x => (st.varMono[x]?, st.uniqueVars.contains x)
+        | .erased => (none, false)
+      let merged := match st.jpArgs[jpId]? with
+        | none => cur
+        | some prev =>
+          prev.mapIdx fun i (pty?, puniq) =>
+            let (cty?, cuniq) := cur.getD i (none, false)
+            (pty? <|> cty?, puniq && cuniq)
+      modify fun s => { s with jpArgs := s.jpArgs.insert jpId merged }
+    | .cases cs =>
+      for alt in cs.alts do
+        if let .ctorAlt info _ := alt then
+          if Secret.isSecretCtor env info.name then
+            let ty := mkConst info.name.getPrefix
+            modify fun s => { s with
+              varMono := s.varMono.insert cs.discr ty
+              uniqueVars := s.uniqueVars.insert cs.discr }
+        visit alt.getCode
+    | .uset (k := k) .. | .sset (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .dec (k := k) .. | .del (k := k) .. | .oset (k := k) .. => visit k
+    | .return .. | .unreach .. => pure ()
+
+structure ExpandState where
+  uniqueVars : FVarIdHashSet := {}
+  mutatedVars : FVarIdHashSet := {}
+
+abbrev ExpandM := StateRefT ExpandState CompilerM
+
+partial def processResetContUnique (resetTokenId : FVarId) (code : Code .impure)
+    (origAllocId : FVarId) (alreadyMutated : Bool) : CompilerM (Code .impure × Bool) := do
+  match code with
+  | .dec y n _ _ _ k =>
+    if resetTokenId == y then
+      assert! n == 1
+      return (.del origAllocId k, false)
+    else
+      let (k, m) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+      return (code.updateCont! k, m)
+  | .let decl k =>
+    match decl.value with
+    | .reuse y c u xs =>
+      if resetTokenId != y then
+        let (k, m) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+        return (code.updateCont! k, m)
+      let (succeedingSets, k) ← collectSucceedingSets decl.fvarId k
+      let (_, necessarySets) ←
+        if alreadyMutated then pure (#[], succeedingSets)
+        else partitionSelfSets origAllocId succeedingSets
+      let remappedSets ← remapSets origAllocId necessarySets
+      let reuseId := decl.fvarId
+      eraseLetDecl decl
+      let k ← replaceFVars k (({} : FVarSubst .impure).insert reuseId (.fvar origAllocId)) false
+      let mut out := attachCodeDecls remappedSets k
+      for h : idx in 0...xs.size do
+        let selfSet ← if alreadyMutated then pure false else isSelfOset origAllocId idx xs[idx]
+        if !selfSet then
+          out := .oset origAllocId idx xs[idx] out
+      if u then
+        out := .setTag origAllocId c.cidx out
+      return (out, true)
+    | _ =>
+      let (k, m) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+      return (code.updateCont! k, m)
+  | .cases cs =>
+    let mut anyMut := false
+    let mut alts := Array.emptyWithCapacity cs.alts.size
+    for alt in cs.alts do
+      let (k, m) ← processResetContUnique resetTokenId alt.getCode origAllocId alreadyMutated
+      anyMut := anyMut || m
+      alts := alts.push (alt.updateCode k)
+    return (code.updateAlts! alts, anyMut)
+  | .jp decl k =>
+    let (val, m1) ← processResetContUnique resetTokenId decl.value origAllocId alreadyMutated
+    let decl ← decl.updateValue val
+    let (k, m2) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+    return (code.updateFun! decl k, m1 || m2)
+  | .uset (k := k) .. | .sset (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .del (k := k) .. | .oset (k := k) .. =>
+    let (k, m) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+    return (code.updateCont! k, m)
+  | .jmp .. | .return .. | .unreach .. =>
+    return (code, false)
+
 mutual
 
 /--
@@ -286,14 +508,18 @@ Traverse `code` looking for reset-reuse pairs to expand while `ds` holds the ins
 last branching point.
 -/
 partial def Code.expandResetReuse (code : Code .impure) (ds : Array (CodeDecl .impure))
-    (currentRetType : Expr) : CompilerM (Code .impure) := do
+    (currentRetType : Expr) : ExpandM (Code .impure) := do
   let collectAndGo (code : Code .impure) (ds : Array (CodeDecl .impure)) (k : Code .impure) :=
     let d := code.toCodeDecl!
     k.expandResetReuse (ds.push d) currentRetType
   match code with
   | .let decl k =>
     match decl.value with
-    | .reset nFields origAllocId => expand ds decl nFields origAllocId k
+    | .reset nFields origAllocId =>
+      if (← get).uniqueVars.contains origAllocId then
+        expandUnique ds decl nFields origAllocId k
+      else
+        expand ds decl nFields origAllocId k
     | _ => collectAndGo code ds k
   | .jp decl k =>
     let value ← decl.value.expandResetReuse #[] decl.type
@@ -309,11 +535,28 @@ partial def Code.expandResetReuse (code : Code .impure) (ds : Array (CodeDecl .i
   | .jmp .. | .return .. | .unreach .. =>
     return attachCodeDecls ds code
 where
+  expandUnique (ds : Array (CodeDecl .impure)) (decl : LetDecl .impure) (nFields : Nat)
+      (origAllocId : FVarId) (k : Code .impure) : ExpandM (Code .impure) := do
+    let (ds, mask) ← eraseProjIncFor nFields origAllocId ds
+    let alreadyMutated := (← get).mutatedVars.contains origAllocId
+    let (k, didMutate) ← processResetContUnique decl.fvarId k origAllocId alreadyMutated
+    if didMutate then
+      modify fun s => { s with mutatedVars := s.mutatedVars.insert origAllocId }
+    let mut ds := ds
+    for h : idx in 0...mask.size do
+      if mask[idx].isSome then
+        continue
+      let fieldDecl ← mkLetDecl (← mkFreshBinderName `unused) tobject (.oproj idx origAllocId)
+      ds := ds.push (.let fieldDecl)
+      ds := ds.push (.dec fieldDecl.fvarId 1 true false none)
+    eraseLetDecl decl
+    k.expandResetReuse ds currentRetType
+
   /--
   Expand the reset in `decl` together with its matching `reuse`/`dec`s in its continuation `k`.
   -/
   expand (ds : Array (CodeDecl .impure)) (decl : LetDecl .impure) (nFields : Nat)
-      (origAllocId : FVarId) (k : Code .impure) : CompilerM (Code .impure) := do
+      (origAllocId : FVarId) (k : Code .impure) : ExpandM (Code .impure) := do
     let (ds, mask) ← eraseProjIncFor nFields origAllocId ds
     let isSharedParam ← mkParam (← mkFreshBinderName `isShared) uint8 false
     let k ← processResetCont decl.fvarId k origAllocId isSharedParam.fvarId currentRetType
@@ -370,7 +613,9 @@ end
 
 def Decl.expandResetReuse (decl : Decl .impure) : CompilerM (Decl .impure) := do
   if (← getConfig).resetReuse then
-    let value ← decl.value.mapCodeM (·.expandResetReuse #[] decl.type)
+    let value ← decl.value.mapCodeM fun code => do
+      let uniqueVars ← collectStaticallyUniqueVars decl code
+      code.expandResetReuse #[] decl.type |>.run' { uniqueVars }
     let decl := { decl with value }
     return decl
   else

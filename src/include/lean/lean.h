@@ -85,6 +85,22 @@ extern "C" {
 #define LEAN_ALWAYS_INLINE
 #endif
 
+#if defined(__clang__) || defined(__GNUC__)
+#  if defined(__x86_64__)
+#    define LEAN_NO_SIMD_ATTR __attribute__((target("no-sse,no-mmx")))
+#    define LEAN_SECRET_FN_ATTR __attribute__((zero_call_used_regs("used"), target("no-sse,no-mmx")))
+#  elif defined(__aarch64__)
+#    define LEAN_NO_SIMD_ATTR __attribute__((target("+nofp+nosimd")))
+#    define LEAN_SECRET_FN_ATTR __attribute__((zero_call_used_regs("used"), target("+nofp+nosimd")))
+#  else
+#    define LEAN_NO_SIMD_ATTR
+#    define LEAN_SECRET_FN_ATTR
+#  endif
+#else
+#  define LEAN_NO_SIMD_ATTR
+#  define LEAN_SECRET_FN_ATTR
+#endif
+
 #ifndef assert
 #ifdef NDEBUG
 #define assert(expr)
@@ -133,7 +149,7 @@ void lean_notify_assert(const char * fileName, int line, const char * condition)
 #define LEAN_MAX_CTOR_NUM_OBJS 255
 #define LEAN_MAX_CTOR_SCALARS_SIZE 1023
 
-static inline bool lean_is_big_object_tag(uint8_t tag) {
+static inline LEAN_NO_SIMD_ATTR bool lean_is_big_object_tag(uint8_t tag) {
     return tag == LeanArray || tag == LeanStructArray || tag == LeanScalarArray || tag == LeanString;
 }
 
@@ -363,9 +379,9 @@ typedef struct {
     void *                m_data;
 } lean_external_object;
 
-static inline LEAN_ALWAYS_INLINE uint8_t lean_is_scalar(lean_object * o) { return ((size_t)(o) & 1) == 1; }
-static inline lean_object * lean_box(size_t n) { return (lean_object*)(((size_t)(n) << 1) | 1); }
-static inline size_t lean_unbox(lean_object * o) { return (size_t)(o) >> 1; }
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE uint8_t lean_is_scalar(lean_object * o) { return ((size_t)(o) & 1) == 1; }
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_box(size_t n) { return (lean_object*)(((size_t)(n) << 1) | 1); }
+static inline LEAN_NO_SIMD_ATTR size_t lean_unbox(lean_object * o) { return (size_t)(o) >> 1; }
 
 #if defined(__has_feature)
 #if __has_feature(thread_sanitizer)
@@ -381,7 +397,7 @@ Under TSan we access `m_rc` through sequentially consistent atomics so that the 
 non-atomic single-threaded fast paths are not flagged as data races.
 */
 
-static inline int lean_internal_get_rc(lean_object* o) {
+static inline LEAN_NO_SIMD_ATTR int lean_internal_get_rc(lean_object* o) {
 #ifdef LEAN_TSAN
 #ifdef __cplusplus
     return std::atomic_load_explicit((_Atomic(int)*)(&(o)->m_rc), std::memory_order_seq_cst);
@@ -393,7 +409,7 @@ static inline int lean_internal_get_rc(lean_object* o) {
 #endif
 }
 
-static inline void lean_internal_set_rc(lean_object* o, int rc) {
+static inline LEAN_NO_SIMD_ATTR void lean_internal_set_rc(lean_object* o, int rc) {
 #ifdef LEAN_TSAN
 #ifdef __cplusplus
     std::atomic_store_explicit((_Atomic(int)*)(&(o)->m_rc), rc, std::memory_order_seq_cst);
@@ -405,7 +421,7 @@ static inline void lean_internal_set_rc(lean_object* o, int rc) {
 #endif
 }
 
-static inline void lean_internal_add_rc(lean_object* o, int add) {
+static inline LEAN_NO_SIMD_ATTR void lean_internal_add_rc(lean_object* o, int add) {
 #ifdef LEAN_TSAN
 #ifdef __cplusplus
     std::atomic_fetch_add_explicit((_Atomic(int)*)(&(o)->m_rc), add, std::memory_order_seq_cst);
@@ -421,7 +437,7 @@ static inline void lean_internal_add_rc(lean_object* o, int add) {
 #endif
 }
 
-static inline void lean_internal_sub_rc(lean_object* o, int sub) {
+static inline LEAN_NO_SIMD_ATTR void lean_internal_sub_rc(lean_object* o, int sub) {
 #ifdef LEAN_TSAN
 #ifdef __cplusplus
     std::atomic_fetch_sub_explicit((_Atomic(int)*)(&(o)->m_rc), sub, std::memory_order_seq_cst);
@@ -447,7 +463,7 @@ LEAN_EXPORT LEAN_NORETURN void lean_internal_panic_unreachable(void);
 LEAN_EXPORT LEAN_NORETURN void lean_internal_panic_rc_overflow(void);
 LEAN_EXPORT LEAN_NORETURN void lean_internal_panic_overflow(void);
 
-static inline bool lean_usize_mul_would_overflow(size_t a, size_t b) {
+static inline LEAN_NO_SIMD_ATTR bool lean_usize_mul_would_overflow(size_t a, size_t b) {
 #if defined(__GNUC__) || defined(__clang__)
     size_t r;
     return __builtin_mul_overflow(a, b, &r);
@@ -456,7 +472,7 @@ static inline bool lean_usize_mul_would_overflow(size_t a, size_t b) {
 #endif
 }
 
-static inline bool lean_usize_add_would_overflow(size_t a, size_t b) {
+static inline LEAN_NO_SIMD_ATTR bool lean_usize_add_would_overflow(size_t a, size_t b) {
 #if defined(__GNUC__) || defined(__clang__)
     size_t r;
     return __builtin_add_overflow(a, b, &r);
@@ -465,7 +481,7 @@ static inline bool lean_usize_add_would_overflow(size_t a, size_t b) {
 #endif
 }
 
-static inline size_t lean_usize_mul_checked(size_t a, size_t b) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_mul_checked(size_t a, size_t b) {
 #if defined(__GNUC__) || defined(__clang__)
     size_t r;
     if (LEAN_UNLIKELY(__builtin_mul_overflow(a, b, &r))) {
@@ -480,7 +496,7 @@ static inline size_t lean_usize_mul_checked(size_t a, size_t b) {
 #endif
 }
 
-static inline size_t lean_usize_add_checked(size_t a, size_t b) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_add_checked(size_t a, size_t b) {
 #if defined(__GNUC__) || defined(__clang__)
     size_t r;
     if (LEAN_UNLIKELY(__builtin_add_overflow(a, b, &r))) {
@@ -495,11 +511,11 @@ static inline size_t lean_usize_add_checked(size_t a, size_t b) {
 #endif
 }
 
-static inline size_t lean_align(size_t v, size_t a) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_align(size_t v, size_t a) {
     return (v / a)*a + a * (v % a != 0);
 }
 
-static inline unsigned lean_get_slot_idx(unsigned sz) {
+static inline LEAN_NO_SIMD_ATTR unsigned lean_get_slot_idx(unsigned sz) {
     assert(sz > 0);
     assert(lean_align(sz, LEAN_OBJECT_SIZE_DELTA) == sz);
     return sz / LEAN_OBJECT_SIZE_DELTA - 1;
@@ -524,7 +540,7 @@ LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_object_core(unsigned
 void * malloc(size_t);  // avoid including big `stdlib.h`
 #endif
 
-static inline lean_object * lean_alloc_small_object(unsigned sz) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_alloc_small_object(unsigned sz) {
 #ifdef LEAN_MIMALLOC
     // NOTE: `sz` is known at compile time for most callers, folding the branch below
     sz = lean_align(sz, LEAN_OBJECT_SIZE_DELTA);
@@ -547,7 +563,7 @@ static inline lean_object * lean_alloc_small_object(unsigned sz) {
 #endif
 }
 
-static inline lean_object * lean_alloc_ctor_memory(unsigned sz) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_alloc_ctor_memory(unsigned sz) {
 #ifdef LEAN_MIMALLOC
     unsigned sz1 = lean_align(sz, LEAN_OBJECT_SIZE_DELTA);
     lean_object* r = lean_alloc_small_object(sz);
@@ -570,7 +586,7 @@ static inline lean_object * lean_alloc_ctor_memory(unsigned sz) {
 #endif
 }
 
-static inline unsigned lean_small_object_size(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR unsigned lean_small_object_size(lean_object * o) {
 #ifdef LEAN_MIMALLOC
     return o->m_cs_sz;
 #else
@@ -591,7 +607,7 @@ __attribute__((nothrow))
 void free_sized(void* ptr, size_t);
 #endif
 
-static inline void lean_free_small_object(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR void lean_free_small_object(lean_object * o) {
 #ifdef LEAN_MIMALLOC
     // We must NOT use `m_cs_sz` here as it is repurposed for the deletion list; as `mi_free_size`
     // is no different from `mi_free` at the time of writing, we don't lose anything from that.
@@ -608,17 +624,17 @@ LEAN_EXPORT lean_object * lean_alloc_object(size_t sz);
 LEAN_EXPORT void lean_free_object(lean_object * o);
 
 
-static inline void lean_del_object(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR void lean_del_object(lean_object * o) {
     if (!lean_is_scalar(o)) {
         lean_free_object(o);
     }
 }
 
-static inline uint8_t lean_ptr_tag(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_ptr_tag(lean_object * o) {
     return o->m_tag;
 }
 
-static inline unsigned lean_ptr_other(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR unsigned lean_ptr_other(lean_object * o) {
     return o->m_other;
 }
 /* The object size may be slightly bigger for constructor objects.
@@ -635,24 +651,24 @@ LEAN_EXPORT size_t lean_object_byte_size(lean_object * o);
    the non-salient parts may not be initialized. */
 LEAN_EXPORT size_t lean_object_data_byte_size(lean_object * o);
 
-static inline bool lean_is_mt(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_is_mt(lean_object * o) {
     return lean_internal_get_rc(o) < 0;
 }
 
-static inline bool lean_is_st(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_is_st(lean_object * o) {
     return lean_internal_get_rc(o) > 0;
 }
 
 /* We never update the reference counter of objects stored in compact regions and allocated at initialization time. */
-static inline bool lean_is_persistent(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_is_persistent(lean_object * o) {
     return lean_internal_get_rc(o) == 0;
 }
 
-static inline bool lean_has_rc(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_has_rc(lean_object * o) {
     return lean_internal_get_rc(o) != 0;
 }
 
-static inline _Atomic(int) * lean_get_rc_mt_addr(lean_object* o) {
+static inline LEAN_NO_SIMD_ATTR _Atomic(int) * lean_get_rc_mt_addr(lean_object* o) {
     return (_Atomic(int)*)(&(o->m_rc));
 }
 
@@ -675,7 +691,7 @@ static inline _Atomic(int) * lean_get_rc_mt_addr(lean_object* o) {
    adjust. Read as unsigned, a persistent count (0), a single-threaded count and a stuck count all
    fall below every such count, so one comparison rejects them all. */
 // sync with tests/verif/Verif/runtime/RC.lean (`isUnstuckMt_unsigned`)
-static inline bool lean_is_unstuck_mt(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_is_unstuck_mt(lean_object * o) {
     return (unsigned)lean_internal_get_rc(o) > (unsigned)LEAN_RC_STICKY;
 }
 
@@ -683,7 +699,7 @@ static inline bool lean_is_unstuck_mt(lean_object * o) {
    threshold. Read as unsigned, both fall below every unstuck thread-shared count, so one comparison
    catches both; so would a single-threaded count, which callers must have excluded first. */
 // sync with tests/verif/Verif/runtime/RC.lean (`isNeverFreed_unsigned`)
-static inline bool lean_is_never_freed(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_is_never_freed(lean_object * o) {
     assert(!lean_is_st(o));
     return (unsigned)lean_internal_get_rc(o) <= (unsigned)LEAN_RC_STICKY_DROP;
 }
@@ -711,7 +727,7 @@ static inline bool lean_is_never_freed(lean_object * o) {
 LEAN_EXPORT void lean_inc_ref_huge_n(lean_object * o, size_t n);
 
 // sync with tests/verif/Verif/runtime/RC.lean (`incRefN`)
-static inline void lean_inc_ref_n(lean_object * o, size_t n) {
+static inline LEAN_NO_SIMD_ATTR void lean_inc_ref_n(lean_object * o, size_t n) {
     // A count above this could wrap clean past the sticky range, on either the single-threaded or
     // the thread-shared path, so both are handed to the cold helper. The test is on `n` alone, so a
     // constant count folds it away in either direction; only a non-constant count keeps a runtime
@@ -731,56 +747,56 @@ static inline void lean_inc_ref_n(lean_object * o, size_t n) {
     }
 }
 
-static inline void lean_inc_ref(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR void lean_inc_ref(lean_object * o) {
     lean_inc_ref_n(o, 1);
 }
 
 LEAN_EXPORT void lean_dec_ref_cold(lean_object * o);
 
 // sync with tests/verif/Verif/runtime/RC.lean (`decRef`)
-static inline LEAN_ALWAYS_INLINE void lean_dec_ref(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE void lean_dec_ref(lean_object * o) {
     if (LEAN_LIKELY(lean_internal_get_rc(o) > 1)) {
         lean_internal_sub_rc(o, 1);
     } else if (lean_internal_get_rc(o) != 0) {
         lean_dec_ref_cold(o);
     }
 }
-static inline void LEAN_ALWAYS_INLINE lean_inc(lean_object * o) { if (!lean_is_scalar(o)) lean_inc_ref(o); }
-static inline void lean_inc_n(lean_object * o, size_t n) { if (!lean_is_scalar(o)) lean_inc_ref_n(o, n); }
-static inline void LEAN_ALWAYS_INLINE lean_dec(lean_object * o) { if (!lean_is_scalar(o)) lean_dec_ref(o); }
+static inline LEAN_NO_SIMD_ATTR void LEAN_ALWAYS_INLINE lean_inc(lean_object * o) { if (!lean_is_scalar(o)) lean_inc_ref(o); }
+static inline LEAN_NO_SIMD_ATTR void lean_inc_n(lean_object * o, size_t n) { if (!lean_is_scalar(o)) lean_inc_ref_n(o, n); }
+static inline LEAN_NO_SIMD_ATTR void LEAN_ALWAYS_INLINE lean_dec(lean_object * o) { if (!lean_is_scalar(o)) lean_dec_ref(o); }
 
-static inline bool lean_is_ctor(lean_object * o) { return lean_ptr_tag(o) <= LeanMaxCtorTag; }
-static inline bool lean_is_closure(lean_object * o) { return lean_ptr_tag(o) == LeanClosure; }
-static inline bool lean_is_array(lean_object * o) { return lean_ptr_tag(o) == LeanArray; }
-static inline bool lean_is_sarray(lean_object * o) { return lean_ptr_tag(o) == LeanScalarArray; }
-static inline bool lean_is_string(lean_object * o) { return lean_ptr_tag(o) == LeanString; }
-static inline bool lean_is_mpz(lean_object * o) { return lean_ptr_tag(o) == LeanMPZ; }
-static inline bool lean_is_thunk(lean_object * o) { return lean_ptr_tag(o) == LeanThunk; }
-static inline bool lean_is_task(lean_object * o) { return lean_ptr_tag(o) == LeanTask; }
-static inline bool lean_is_promise(lean_object * o) { return lean_ptr_tag(o) == LeanPromise; }
-static inline bool lean_is_external(lean_object * o) { return lean_ptr_tag(o) == LeanExternal; }
-static inline bool lean_is_ref(lean_object * o) { return lean_ptr_tag(o) == LeanRef; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_ctor(lean_object * o) { return lean_ptr_tag(o) <= LeanMaxCtorTag; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_closure(lean_object * o) { return lean_ptr_tag(o) == LeanClosure; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_array(lean_object * o) { return lean_ptr_tag(o) == LeanArray; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_sarray(lean_object * o) { return lean_ptr_tag(o) == LeanScalarArray; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_string(lean_object * o) { return lean_ptr_tag(o) == LeanString; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_mpz(lean_object * o) { return lean_ptr_tag(o) == LeanMPZ; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_thunk(lean_object * o) { return lean_ptr_tag(o) == LeanThunk; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_task(lean_object * o) { return lean_ptr_tag(o) == LeanTask; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_promise(lean_object * o) { return lean_ptr_tag(o) == LeanPromise; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_external(lean_object * o) { return lean_ptr_tag(o) == LeanExternal; }
+static inline LEAN_NO_SIMD_ATTR bool lean_is_ref(lean_object * o) { return lean_ptr_tag(o) == LeanRef; }
 
-static inline unsigned lean_obj_tag(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR unsigned lean_obj_tag(lean_object * o) {
     if (lean_is_scalar(o)) return lean_unbox(o); else return lean_ptr_tag(o);
 }
 
-static inline lean_object* lean_obj_tag_nat(b_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR lean_object* lean_obj_tag_nat(b_lean_obj_arg o) {
     return lean_box(lean_obj_tag(o));
 }
 
-static inline lean_ctor_object * lean_to_ctor(lean_object * o) { assert(lean_is_ctor(o)); return (lean_ctor_object*)(o); }
-static inline lean_closure_object * lean_to_closure(lean_object * o) { assert(lean_is_closure(o)); return (lean_closure_object*)(o); }
-static inline lean_array_object * lean_to_array(lean_object * o) { assert(lean_is_array(o)); return (lean_array_object*)(o); }
-static inline lean_sarray_object * lean_to_sarray(lean_object * o) { assert(lean_is_sarray(o)); return (lean_sarray_object*)(o); }
-static inline lean_string_object * lean_to_string(lean_object * o) { assert(lean_is_string(o)); return (lean_string_object*)(o); }
-static inline lean_thunk_object * lean_to_thunk(lean_object * o) { assert(lean_is_thunk(o)); return (lean_thunk_object*)(o); }
-static inline lean_task_object * lean_to_task(lean_object * o) { assert(lean_is_task(o)); return (lean_task_object*)(o); }
-static inline lean_promise_object * lean_to_promise(lean_object * o) { assert(lean_is_promise(o)); return (lean_promise_object*)(o); }
-static inline lean_ref_object * lean_to_ref(lean_object * o) { assert(lean_is_ref(o)); return (lean_ref_object*)(o); }
-static inline lean_external_object * lean_to_external(lean_object * o) { assert(lean_is_external(o)); return (lean_external_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_ctor_object * lean_to_ctor(lean_object * o) { assert(lean_is_ctor(o)); return (lean_ctor_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_closure_object * lean_to_closure(lean_object * o) { assert(lean_is_closure(o)); return (lean_closure_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_array_object * lean_to_array(lean_object * o) { assert(lean_is_array(o)); return (lean_array_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_sarray_object * lean_to_sarray(lean_object * o) { assert(lean_is_sarray(o)); return (lean_sarray_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_string_object * lean_to_string(lean_object * o) { assert(lean_is_string(o)); return (lean_string_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_thunk_object * lean_to_thunk(lean_object * o) { assert(lean_is_thunk(o)); return (lean_thunk_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_task_object * lean_to_task(lean_object * o) { assert(lean_is_task(o)); return (lean_task_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_promise_object * lean_to_promise(lean_object * o) { assert(lean_is_promise(o)); return (lean_promise_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_ref_object * lean_to_ref(lean_object * o) { assert(lean_is_ref(o)); return (lean_ref_object*)(o); }
+static inline LEAN_NO_SIMD_ATTR lean_external_object * lean_to_external(lean_object * o) { assert(lean_is_external(o)); return (lean_external_object*)(o); }
 
-static inline bool lean_is_exclusive(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_is_exclusive(lean_object * o) {
     if (LEAN_LIKELY(lean_is_st(o))) {
         return lean_internal_get_rc(o) == 1;
     } else {
@@ -788,7 +804,7 @@ static inline bool lean_is_exclusive(lean_object * o) {
     }
 }
 
-static inline uint8_t lean_is_exclusive_obj(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_is_exclusive_obj(lean_object * o) {
     if (lean_is_scalar(o)) {
         return 1;
     } else {
@@ -796,7 +812,7 @@ static inline uint8_t lean_is_exclusive_obj(lean_object * o) {
     }
 }
 
-static inline bool lean_is_shared(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_is_shared(lean_object * o) {
     if (LEAN_LIKELY(lean_is_st(o))) {
         return lean_internal_get_rc(o) > 1;
     } else {
@@ -804,12 +820,12 @@ static inline bool lean_is_shared(lean_object * o) {
     }
 }
 
-static inline bool lean_is_marked_linear_core(b_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_is_marked_linear_core(b_lean_obj_arg o) {
     return (o->m_other & LEAN_LINEAR_MARK_MASK) != 0;
 }
 
 // Precondition: All objects being marked as linear must be unique at the time of marking.
-static inline void lean_mark_linear_core(u_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR void lean_mark_linear_core(u_lean_obj_arg o) {
     assert(lean_is_exclusive(o));
     o->m_other |= LEAN_LINEAR_MARK_MASK;
 }
@@ -817,7 +833,7 @@ static inline void lean_mark_linear_core(u_lean_obj_arg o) {
 LEAN_EXPORT void lean_mark_mt(lean_object * o);
 LEAN_EXPORT void lean_mark_persistent(lean_object * o);
 
-static inline void lean_set_st_header(lean_object * o, unsigned tag, unsigned other) {
+static inline LEAN_NO_SIMD_ATTR void lean_set_st_header(lean_object * o, unsigned tag, unsigned other) {
     lean_internal_set_rc(o, 1);
     o->m_tag      = tag;
     o->m_other    = other;
@@ -829,7 +845,7 @@ static inline void lean_set_st_header(lean_object * o, unsigned tag, unsigned ot
 
 /* Remark: we don't need a reference counter for objects that are not stored in the heap.
    Thus, we use the area to store the object size for small objects. */
-static inline void lean_set_non_heap_header(lean_object * o, size_t sz, unsigned tag, unsigned other) {
+static inline LEAN_NO_SIMD_ATTR void lean_set_non_heap_header(lean_object * o, size_t sz, unsigned tag, unsigned other) {
     assert(sz > 0);
     assert(sz < (1ull << 16));
     assert(sz == 1 || !lean_is_big_object_tag(tag));
@@ -840,40 +856,40 @@ static inline void lean_set_non_heap_header(lean_object * o, size_t sz, unsigned
 }
 
 /* `lean_set_non_heap_header` for (potentially) big objects such as arrays and strings. */
-static inline void lean_set_non_heap_header_for_big(lean_object * o, unsigned tag, unsigned other) {
+static inline LEAN_NO_SIMD_ATTR void lean_set_non_heap_header_for_big(lean_object * o, unsigned tag, unsigned other) {
     lean_set_non_heap_header(o, 1, tag, other);
 }
 
 /* Constructor objects */
 
-static inline unsigned lean_ctor_num_objs(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR unsigned lean_ctor_num_objs(lean_object * o) {
     assert(lean_is_ctor(o));
     return lean_ptr_other(o);
 }
 
-static inline lean_object ** lean_ctor_obj_cptr(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR lean_object ** lean_ctor_obj_cptr(lean_object * o) {
     assert(lean_is_ctor(o));
     return lean_to_ctor(o)->m_objs;
 }
 
-static inline uint8_t * lean_ctor_scalar_cptr(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR uint8_t * lean_ctor_scalar_cptr(lean_object * o) {
     assert(lean_is_ctor(o));
     return (uint8_t*)(lean_ctor_obj_cptr(o) + lean_ctor_num_objs(o));
 }
 
-static inline lean_object * lean_alloc_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_alloc_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz) {
     assert(tag <= LeanMaxCtorTag && num_objs <= LEAN_MAX_CTOR_NUM_OBJS && scalar_sz <= LEAN_MAX_CTOR_SCALARS_SIZE);
     lean_object * o = lean_alloc_ctor_memory(lean_usize_add_checked(lean_usize_add_checked(sizeof(lean_ctor_object), lean_usize_mul_checked(sizeof(void*), num_objs)), scalar_sz));
     lean_set_st_header(o, tag, num_objs);
     return o;
 }
 
-static inline b_lean_obj_res lean_ctor_get(b_lean_obj_arg o, unsigned i) {
+static inline LEAN_NO_SIMD_ATTR b_lean_obj_res lean_ctor_get(b_lean_obj_arg o, unsigned i) {
     assert(i < lean_ctor_num_objs(o));
     return lean_ctor_obj_cptr(o)[i];
 }
 
-static inline void lean_dec_ref_known(lean_object * o, unsigned objs) {
+static inline LEAN_NO_SIMD_ATTR void lean_dec_ref_known(lean_object * o, unsigned objs) {
     assert(!lean_is_scalar(o));
     if (lean_is_exclusive(o)) {
         for(unsigned i = 0; i < objs; i++) {
@@ -885,17 +901,57 @@ static inline void lean_dec_ref_known(lean_object * o, unsigned objs) {
     }
 }
 
-static inline void lean_ctor_set(b_lean_obj_arg o, unsigned i, lean_obj_arg v) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_ct_barrier_u64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : "+r"(x));
+#endif
+    return x;
+}
+
+static inline LEAN_NO_SIMD_ATTR void lean_memzero_explicit(void * ptr, size_t len) {
+    if (len > 0) {
+        __builtin_memset(ptr, 0, len);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#elif defined(__cplusplus)
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+#else
+        atomic_signal_fence(memory_order_seq_cst);
+#endif
+    }
+}
+
+static inline LEAN_NO_SIMD_ATTR void lean_wipe_free_ctor(lean_object * o, unsigned num_objs, unsigned scalar_sz) {
+    assert(!lean_is_scalar(o));
+    assert(lean_is_exclusive(o));
+    for (unsigned i = 0; i < num_objs; i++) {
+        lean_dec(lean_ctor_get(o, i));
+    }
+    size_t payload_sz = sizeof(void*) * (size_t)num_objs + (size_t)scalar_sz;
+    lean_memzero_explicit((uint8_t*)o + sizeof(lean_ctor_object), payload_sz);
+    lean_free_small_object(o);
+}
+
+LEAN_EXPORT void lean_scrub_stack(size_t bytes);
+
+LEAN_EXPORT lean_obj_res lean_secret_buf_alloc(size_t cap);
+LEAN_EXPORT size_t lean_secret_buf_size(b_lean_obj_arg b);
+LEAN_EXPORT uint8_t lean_secret_buf_uget(b_lean_obj_arg b, size_t i);
+LEAN_EXPORT lean_obj_res lean_secret_buf_uset(lean_obj_arg b, size_t i, uint8_t v);
+LEAN_EXPORT uint64_t lean_secret_buf_ct_eq(b_lean_obj_arg a, b_lean_obj_arg b);
+LEAN_EXPORT lean_obj_res lean_secret_buf_wipe(lean_obj_arg b);
+
+static inline LEAN_NO_SIMD_ATTR void lean_ctor_set(b_lean_obj_arg o, unsigned i, lean_obj_arg v) {
     assert(i < lean_ctor_num_objs(o));
     lean_ctor_obj_cptr(o)[i] = v;
 }
 
-static inline void lean_ctor_set_tag(b_lean_obj_arg o, uint8_t new_tag) {
+static inline LEAN_NO_SIMD_ATTR void lean_ctor_set_tag(b_lean_obj_arg o, uint8_t new_tag) {
     assert(new_tag <= LeanMaxCtorTag);
     o->m_tag = new_tag;
 }
 
-static inline void lean_ctor_release(b_lean_obj_arg o, unsigned i) {
+static inline LEAN_NO_SIMD_ATTR void lean_ctor_release(b_lean_obj_arg o, unsigned i) {
     assert(i < lean_ctor_num_objs(o));
     lean_object ** objs = lean_ctor_obj_cptr(o);
     lean_dec(objs[i]);
@@ -906,27 +962,27 @@ static inline void lean_ctor_release(b_lean_obj_arg o, unsigned i) {
     objs[i] = lean_box(0);
 }
 
-static inline size_t lean_ctor_get_usize(b_lean_obj_arg o, unsigned i) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_ctor_get_usize(b_lean_obj_arg o, unsigned i) {
     assert(i >= lean_ctor_num_objs(o));
     return *((size_t*)(lean_ctor_obj_cptr(o) + i));
 }
 
-static inline uint8_t lean_ctor_get_uint8(b_lean_obj_arg o, unsigned offset) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_ctor_get_uint8(b_lean_obj_arg o, unsigned offset) {
     assert(offset >= lean_ctor_num_objs(o) * sizeof(void*));
     return *((uint8_t*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset));
 }
 
-static inline uint16_t lean_ctor_get_uint16(b_lean_obj_arg o, unsigned offset) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_ctor_get_uint16(b_lean_obj_arg o, unsigned offset) {
     assert(offset >= lean_ctor_num_objs(o) * sizeof(void*));
     return *((uint16_t*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset));
 }
 
-static inline uint32_t lean_ctor_get_uint32(b_lean_obj_arg o, unsigned offset) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_ctor_get_uint32(b_lean_obj_arg o, unsigned offset) {
     assert(offset >= lean_ctor_num_objs(o) * sizeof(void*));
     return *((uint32_t*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset));
 }
 
-static inline uint64_t lean_ctor_get_uint64(b_lean_obj_arg o, unsigned offset) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_ctor_get_uint64(b_lean_obj_arg o, unsigned offset) {
     assert(offset >= lean_ctor_num_objs(o) * sizeof(void*));
     return *((uint64_t*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset));
 }
@@ -941,27 +997,27 @@ static inline float lean_ctor_get_float32(b_lean_obj_arg o, unsigned offset) {
     return *((float*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset));
 }
 
-static inline void lean_ctor_set_usize(b_lean_obj_arg o, unsigned i, size_t v) {
+static inline LEAN_NO_SIMD_ATTR void lean_ctor_set_usize(b_lean_obj_arg o, unsigned i, size_t v) {
     assert(i >= lean_ctor_num_objs(o));
     *((size_t*)(lean_ctor_obj_cptr(o) + i)) = v;
 }
 
-static inline void lean_ctor_set_uint8(b_lean_obj_arg o, unsigned offset, uint8_t v) {
+static inline LEAN_NO_SIMD_ATTR void lean_ctor_set_uint8(b_lean_obj_arg o, unsigned offset, uint8_t v) {
     assert(offset >= lean_ctor_num_objs(o) * sizeof(void*));
     *((uint8_t*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset)) = v;
 }
 
-static inline void lean_ctor_set_uint16(b_lean_obj_arg o, unsigned offset, uint16_t v) {
+static inline LEAN_NO_SIMD_ATTR void lean_ctor_set_uint16(b_lean_obj_arg o, unsigned offset, uint16_t v) {
     assert(offset >= lean_ctor_num_objs(o) * sizeof(void*));
     *((uint16_t*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset)) = v;
 }
 
-static inline void lean_ctor_set_uint32(b_lean_obj_arg o, unsigned offset, uint32_t v) {
+static inline LEAN_NO_SIMD_ATTR void lean_ctor_set_uint32(b_lean_obj_arg o, unsigned offset, uint32_t v) {
     assert(offset >= lean_ctor_num_objs(o) * sizeof(void*));
     *((uint32_t*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset)) = v;
 }
 
-static inline void lean_ctor_set_uint64(b_lean_obj_arg o, unsigned offset, uint64_t v) {
+static inline LEAN_NO_SIMD_ATTR void lean_ctor_set_uint64(b_lean_obj_arg o, unsigned offset, uint64_t v) {
     assert(offset >= lean_ctor_num_objs(o) * sizeof(void*));
     *((uint64_t*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset)) = v;
 }
@@ -978,11 +1034,11 @@ static inline void lean_ctor_set_float32(b_lean_obj_arg o, unsigned offset, floa
 
 /* Closures */
 
-static inline void * lean_closure_fun(lean_object * o) { return lean_to_closure(o)->m_fun; }
-static inline unsigned lean_closure_arity(lean_object * o) { return lean_to_closure(o)->m_arity; }
-static inline unsigned lean_closure_num_fixed(lean_object * o) { return lean_to_closure(o)->m_num_fixed; }
-static inline lean_object ** lean_closure_arg_cptr(lean_object * o) { return lean_to_closure(o)->m_objs; }
-static inline lean_obj_res lean_alloc_closure(void * fun, unsigned arity, unsigned num_fixed) {
+static inline LEAN_NO_SIMD_ATTR void * lean_closure_fun(lean_object * o) { return lean_to_closure(o)->m_fun; }
+static inline LEAN_NO_SIMD_ATTR unsigned lean_closure_arity(lean_object * o) { return lean_to_closure(o)->m_arity; }
+static inline LEAN_NO_SIMD_ATTR unsigned lean_closure_num_fixed(lean_object * o) { return lean_to_closure(o)->m_num_fixed; }
+static inline LEAN_NO_SIMD_ATTR lean_object ** lean_closure_arg_cptr(lean_object * o) { return lean_to_closure(o)->m_objs; }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_alloc_closure(void * fun, unsigned arity, unsigned num_fixed) {
     assert(arity > 0);
     assert(num_fixed < arity);
     lean_closure_object * o = (lean_closure_object*)lean_alloc_object(lean_usize_add_checked(sizeof(lean_closure_object), lean_usize_mul_checked(sizeof(void*), num_fixed)));
@@ -992,19 +1048,19 @@ static inline lean_obj_res lean_alloc_closure(void * fun, unsigned arity, unsign
     o->m_num_fixed = num_fixed;
     return (lean_object*)o;
 }
-static inline b_lean_obj_res lean_closure_get(b_lean_obj_arg o, unsigned i) {
+static inline LEAN_NO_SIMD_ATTR b_lean_obj_res lean_closure_get(b_lean_obj_arg o, unsigned i) {
     assert(i < lean_closure_num_fixed(o));
     return lean_to_closure(o)->m_objs[i];
 }
-static inline void lean_closure_set(u_lean_obj_arg o, unsigned i, lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR void lean_closure_set(u_lean_obj_arg o, unsigned i, lean_obj_arg a) {
     assert(i < lean_closure_num_fixed(o));
     lean_to_closure(o)->m_objs[i] = a;
 }
-static inline size_t lean_closure_byte_size(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_closure_byte_size(lean_object * o) {
     return sizeof(lean_closure_object) + sizeof(void*)*lean_closure_num_fixed(o);
 }
 
-static inline size_t lean_closure_data_byte_size(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_closure_data_byte_size(lean_object * o) {
     // Matches for closures.
     return lean_closure_byte_size(o);
 }
@@ -1030,44 +1086,44 @@ LEAN_EXPORT lean_object* lean_apply_n(lean_object* f, unsigned n, lean_object** 
 LEAN_EXPORT lean_object* lean_apply_m(lean_object* f, unsigned n, lean_object** args);
 
 /* Arrays of objects (low level API) */
-static inline lean_obj_res lean_alloc_array(size_t size, size_t capacity) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_alloc_array(size_t size, size_t capacity) {
     lean_array_object * o = (lean_array_object*)lean_alloc_object(lean_usize_add_checked(sizeof(lean_array_object), lean_usize_mul_checked(sizeof(void*), capacity)));
     lean_set_st_header((lean_object*)o, LeanArray, 0);
     o->m_size = size;
     o->m_capacity = capacity;
     return (lean_object*)o;
 }
-static inline size_t lean_array_size(b_lean_obj_arg o) { return lean_to_array(o)->m_size; }
-static inline size_t lean_array_capacity(b_lean_obj_arg o) { return lean_to_array(o)->m_capacity; }
-static inline size_t lean_array_byte_size(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_array_size(b_lean_obj_arg o) { return lean_to_array(o)->m_size; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_array_capacity(b_lean_obj_arg o) { return lean_to_array(o)->m_capacity; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_array_byte_size(lean_object * o) {
     return sizeof(lean_array_object) + sizeof(void*)*lean_array_capacity(o);
 }
-static inline size_t lean_array_data_byte_size(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_array_data_byte_size(lean_object * o) {
     return sizeof(lean_array_object) + sizeof(void*)*lean_array_size(o);
 }
-static inline lean_object ** lean_array_cptr(lean_object * o) { return lean_to_array(o)->m_data; }
-static inline void lean_array_set_size(u_lean_obj_arg o, size_t sz) {
+static inline LEAN_NO_SIMD_ATTR lean_object ** lean_array_cptr(lean_object * o) { return lean_to_array(o)->m_data; }
+static inline LEAN_NO_SIMD_ATTR void lean_array_set_size(u_lean_obj_arg o, size_t sz) {
     assert(lean_is_array(o));
     assert(lean_is_exclusive(o));
     assert(sz <= lean_array_capacity(o));
     lean_to_array(o)->m_size = sz;
 }
-static inline b_lean_obj_res lean_array_get_core(b_lean_obj_arg o, size_t i) {
+static inline LEAN_NO_SIMD_ATTR b_lean_obj_res lean_array_get_core(b_lean_obj_arg o, size_t i) {
     assert(i < lean_array_size(o));
     return lean_to_array(o)->m_data[i];
 }
-static inline void lean_array_set_core(u_lean_obj_arg o, size_t i, lean_obj_arg v) {
+static inline LEAN_NO_SIMD_ATTR void lean_array_set_core(u_lean_obj_arg o, size_t i, lean_obj_arg v) {
     /* Remark: we use this procedure to update non shared arrays in the heap,
        and when copying objects to compact region at compact.cpp */
     assert(!lean_has_rc(o) || lean_is_exclusive(o));
     assert(i < lean_array_size(o));
     lean_to_array(o)->m_data[i] = v;
 }
-static inline bool lean_array_is_marked_linear(b_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR bool lean_array_is_marked_linear(b_lean_obj_arg o) {
     assert(lean_is_array(o));
     return lean_is_marked_linear_core(o);
 }
-static inline void lean_array_mark_linear_core(u_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR void lean_array_mark_linear_core(u_lean_obj_arg o) {
     assert(lean_is_array(o));
     lean_mark_linear_core(o);
 }
@@ -1077,45 +1133,45 @@ LEAN_EXPORT lean_object * lean_array_to_list(lean_obj_arg a);
 
 /* Arrays of objects (high level API) */
 
-static inline lean_object * lean_array_sz(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_sz(lean_obj_arg a) {
     lean_object * r = lean_box(lean_array_size(a));
     lean_dec(a);
     return r;
 }
 
-static inline lean_object * lean_array_get_size(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_get_size(b_lean_obj_arg a) {
     return lean_box(lean_array_size(a));
 }
 
-static inline lean_object * lean_mk_empty_array() {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_mk_empty_array() {
     return lean_alloc_array(0, 0);
 }
 
-static inline lean_object * lean_mk_empty_array_with_capacity(b_lean_obj_arg capacity) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_mk_empty_array_with_capacity(b_lean_obj_arg capacity) {
     if (!lean_is_scalar(capacity)) lean_internal_panic_out_of_memory();
     return lean_alloc_array(0, lean_unbox(capacity));
 }
 
-static inline lean_object * lean_array_uget(b_lean_obj_arg a, size_t i) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_uget(b_lean_obj_arg a, size_t i) {
     lean_object * r = lean_array_get_core(a, i); lean_inc(r);
     return r;
 }
 
-static inline b_lean_obj_res lean_array_uget_borrowed(b_lean_obj_arg a, size_t i) {
+static inline LEAN_NO_SIMD_ATTR b_lean_obj_res lean_array_uget_borrowed(b_lean_obj_arg a, size_t i) {
     return lean_array_get_core(a, i);
 }
 
-static inline lean_obj_res lean_array_fget(b_lean_obj_arg a, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_array_fget(b_lean_obj_arg a, b_lean_obj_arg i) {
     return lean_array_uget(a, lean_unbox(i));
 }
 
-static inline lean_obj_res lean_array_fget_borrowed(b_lean_obj_arg a, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_array_fget_borrowed(b_lean_obj_arg a, b_lean_obj_arg i) {
     return lean_array_get_core(a, lean_unbox(i));
 }
 
 LEAN_EXPORT lean_obj_res lean_array_get_panic(lean_obj_arg def_val);
 
-static inline lean_object * lean_array_get(b_lean_obj_arg def_val, b_lean_obj_arg a, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_get(b_lean_obj_arg def_val, b_lean_obj_arg a, b_lean_obj_arg i) {
     if (lean_is_scalar(i)) {
         size_t idx = lean_unbox(i);
         if (idx < lean_array_size(a)) {
@@ -1132,7 +1188,7 @@ static inline lean_object * lean_array_get(b_lean_obj_arg def_val, b_lean_obj_ar
 
 LEAN_EXPORT lean_obj_res lean_array_get_borrowed_panic(b_lean_obj_arg def_val);
 
-static inline lean_object * lean_array_get_borrowed(b_lean_obj_arg def_val, b_lean_obj_arg a, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_get_borrowed(b_lean_obj_arg def_val, b_lean_obj_arg a, b_lean_obj_arg i) {
     if (lean_is_scalar(i)) {
         size_t idx = lean_unbox(i);
         if (idx < lean_array_size(a)) {
@@ -1151,23 +1207,23 @@ LEAN_EXPORT lean_obj_res lean_copy_expand_array(lean_obj_arg a, bool expand);
 // profiles. Panics if `a` is marked linear.
 LEAN_EXPORT lean_obj_res lean_copy_expand_array_nonlinear(lean_obj_arg a, bool expand);
 
-static inline lean_obj_res lean_ensure_exclusive_array(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_ensure_exclusive_array(lean_obj_arg a) {
     if (lean_is_exclusive(a)) return a;
     return lean_copy_expand_array_nonlinear(a, false);
 }
 
-static inline lean_obj_res lean_array_mark_linear(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_array_mark_linear(lean_obj_arg a) {
     lean_object * r = lean_ensure_exclusive_array(a);
     lean_array_mark_linear_core(r);
     return r;
 }
 
-static inline lean_obj_res lean_array_propagate_mark(b_lean_obj_arg src, lean_obj_arg dst) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_array_propagate_mark(b_lean_obj_arg src, lean_obj_arg dst) {
     if (!lean_array_is_marked_linear(src)) return dst;
     return lean_array_mark_linear(dst);
 }
 
-static inline lean_object * lean_array_uset(lean_obj_arg a, size_t i, lean_obj_arg v) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_uset(lean_obj_arg a, size_t i, lean_obj_arg v) {
     lean_object * r   = lean_ensure_exclusive_array(a);
     lean_object ** it = lean_array_cptr(r) + i;
     lean_dec(*it);
@@ -1175,13 +1231,13 @@ static inline lean_object * lean_array_uset(lean_obj_arg a, size_t i, lean_obj_a
     return r;
 }
 
-static inline lean_object * lean_array_fset(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_fset(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
     return lean_array_uset(a, lean_unbox(i), v);
 }
 
 LEAN_EXPORT lean_obj_res lean_array_set_panic(lean_obj_arg a, lean_obj_arg v);
 
-static inline lean_object * lean_array_set(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_set(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
     if (lean_is_scalar(i)) {
         size_t idx = lean_unbox(i);
         if (idx < lean_array_size(a))
@@ -1190,7 +1246,7 @@ static inline lean_object * lean_array_set(lean_obj_arg a, b_lean_obj_arg i, lea
     return lean_array_set_panic(a, v);
 }
 
-static inline lean_object * lean_array_pop(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_pop(lean_obj_arg a) {
     lean_object * r  = lean_ensure_exclusive_array(a);
     size_t sz = lean_to_array(r)->m_size;
     lean_object ** last;
@@ -1202,7 +1258,7 @@ static inline lean_object * lean_array_pop(lean_obj_arg a) {
     return r;
 }
 
-static inline lean_object * lean_array_uswap(lean_obj_arg a, size_t i, size_t j) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_uswap(lean_obj_arg a, size_t i, size_t j) {
     lean_object * r   = lean_ensure_exclusive_array(a);
     lean_object ** it = lean_array_cptr(r);
     lean_object * v1  = it[i];
@@ -1211,11 +1267,11 @@ static inline lean_object * lean_array_uswap(lean_obj_arg a, size_t i, size_t j)
     return r;
 }
 
-static inline lean_object * lean_array_fswap(lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_fswap(lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
     return lean_array_uswap(a, lean_unbox(i), lean_unbox(j));
 }
 
-static inline lean_object * lean_array_swap(lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_array_swap(lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
     if (!lean_is_scalar(i) || !lean_is_scalar(j)) return a;
     size_t ui = lean_unbox(i);
     size_t uj = lean_unbox(j);
@@ -1229,7 +1285,7 @@ LEAN_EXPORT lean_object * lean_mk_array(lean_obj_arg n, lean_obj_arg v);
 
 /* Array of scalars */
 
-static inline bool lean_alloc_sarray_would_overflow(unsigned elem_size, size_t capacity) {
+static inline LEAN_NO_SIMD_ATTR bool lean_alloc_sarray_would_overflow(unsigned elem_size, size_t capacity) {
     if (lean_usize_mul_would_overflow(elem_size, capacity)) {
         return true;
     }
@@ -1239,7 +1295,7 @@ static inline bool lean_alloc_sarray_would_overflow(unsigned elem_size, size_t c
     return false;
 }
 
-static inline lean_obj_res lean_alloc_sarray(unsigned elem_size, size_t size, size_t capacity) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_alloc_sarray(unsigned elem_size, size_t size, size_t capacity) {
     if (LEAN_UNLIKELY(elem_size >= LEAN_LINEAR_MARK_MASK))
         lean_internal_panic("scalar array element size is larger than 2^7");
     lean_sarray_object * o = (lean_sarray_object*)lean_alloc_object(lean_usize_add_checked(sizeof(lean_sarray_object), lean_usize_mul_checked(elem_size, capacity)));
@@ -1248,29 +1304,29 @@ static inline lean_obj_res lean_alloc_sarray(unsigned elem_size, size_t size, si
     o->m_capacity = capacity;
     return (lean_object*)o;
 }
-static inline unsigned lean_sarray_elem_size(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR unsigned lean_sarray_elem_size(lean_object * o) {
     assert(lean_is_sarray(o));
     return lean_ptr_other(o) & ~LEAN_LINEAR_MARK_MASK;
 }
-static inline size_t lean_sarray_capacity(lean_object * o) { return lean_to_sarray(o)->m_capacity; }
-static inline size_t lean_sarray_byte_size(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_sarray_capacity(lean_object * o) { return lean_to_sarray(o)->m_capacity; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_sarray_byte_size(lean_object * o) {
     return sizeof(lean_sarray_object) + lean_sarray_elem_size(o)*lean_sarray_capacity(o);
 }
-static inline size_t lean_sarray_size(b_lean_obj_arg o) { return lean_to_sarray(o)->m_size; }
-static inline size_t lean_sarray_data_byte_size(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_sarray_size(b_lean_obj_arg o) { return lean_to_sarray(o)->m_size; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_sarray_data_byte_size(lean_object * o) {
     return sizeof(lean_sarray_object) + lean_sarray_elem_size(o)*lean_sarray_size(o);
 }
-static inline void lean_sarray_set_size(u_lean_obj_arg o, size_t sz) {
+static inline LEAN_NO_SIMD_ATTR void lean_sarray_set_size(u_lean_obj_arg o, size_t sz) {
     assert(lean_is_exclusive(o));
     assert(sz <= lean_sarray_capacity(o));
     lean_to_sarray(o)->m_size = sz;
 }
-static inline uint8_t* lean_sarray_cptr(lean_object * o) { return lean_to_sarray(o)->m_data; }
-static inline bool lean_sarray_is_marked_linear(b_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR uint8_t* lean_sarray_cptr(lean_object * o) { return lean_to_sarray(o)->m_data; }
+static inline LEAN_NO_SIMD_ATTR bool lean_sarray_is_marked_linear(b_lean_obj_arg o) {
     assert(lean_is_sarray(o));
     return lean_is_marked_linear_core(o);
 }
-static inline void lean_sarray_mark_linear_core(u_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR void lean_sarray_mark_linear_core(u_lean_obj_arg o) {
     assert(lean_is_sarray(o));
     lean_mark_linear_core(o);
 }
@@ -1280,28 +1336,28 @@ LEAN_EXPORT lean_obj_res lean_copy_sarray(lean_obj_arg a, size_t cap);
 // profiles. Panics if `a` is marked linear.
 LEAN_EXPORT lean_obj_res lean_copy_sarray_nonlinear(lean_obj_arg a, size_t cap);
 
-static inline lean_obj_res lean_sarray_ensure_exclusive(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_sarray_ensure_exclusive(lean_obj_arg a) {
     if (lean_is_exclusive(a)) return a;
     return lean_copy_sarray_nonlinear(a, lean_sarray_capacity(a));
 }
 
-static inline lean_obj_res lean_sarray_mark_linear(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_sarray_mark_linear(lean_obj_arg a) {
     lean_object * r = lean_sarray_ensure_exclusive(a);
     lean_sarray_mark_linear_core(r);
     return r;
 }
 
-static inline lean_obj_res lean_sarray_propagate_mark(b_lean_obj_arg src, lean_obj_arg dst) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_sarray_propagate_mark(b_lean_obj_arg src, lean_obj_arg dst) {
     if (!lean_sarray_is_marked_linear(src)) return dst;
     return lean_sarray_mark_linear(dst);
 }
 
 LEAN_EXPORT bool lean_sarray_eq_cold(b_lean_obj_arg a1, b_lean_obj_arg a2);
-static inline bool lean_sarray_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR bool lean_sarray_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     assert(lean_sarray_elem_size(a1) == lean_sarray_elem_size(a2));
     return a1 == a2 || (lean_sarray_size(a1) == lean_sarray_size(a2) && lean_sarray_eq_cold(a1, a2));
 }
-static inline uint8_t lean_sarray_dec_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) { return lean_sarray_eq(a1, a2); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_sarray_dec_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) { return lean_sarray_eq(a1, a2); }
 
 /* Remark: expand sarray API after we add better support in the compiler */
 
@@ -1311,22 +1367,22 @@ LEAN_EXPORT lean_obj_res lean_byte_array_mk(lean_obj_arg a);
 LEAN_EXPORT lean_obj_res lean_byte_array_data(lean_obj_arg a);
 LEAN_EXPORT uint64_t lean_byte_array_hash(b_lean_obj_arg a);
 
-static inline lean_obj_res lean_mk_empty_byte_array(b_lean_obj_arg capacity) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_mk_empty_byte_array(b_lean_obj_arg capacity) {
     if (!lean_is_scalar(capacity)) lean_internal_panic_out_of_memory();
     return lean_alloc_sarray(1, 0, lean_unbox(capacity));
 }
 
-static inline lean_obj_res lean_byte_array_size(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_byte_array_size(b_lean_obj_arg a) {
     return lean_box(lean_sarray_size(a));
 }
-static inline uint8_t lean_byte_array_uget(b_lean_obj_arg a, size_t i) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_byte_array_uget(b_lean_obj_arg a, size_t i) {
     assert(i < lean_sarray_size(a));
     return lean_sarray_cptr(a)[i];
 }
 
 LEAN_EXPORT uint8_t lean_byte_array_get_panic(void);
 
-static inline uint8_t lean_byte_array_get(b_lean_obj_arg a, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_byte_array_get(b_lean_obj_arg a, b_lean_obj_arg i) {
     if (lean_is_scalar(i)) {
         size_t idx = lean_unbox(i);
         if (idx < lean_sarray_size(a)) {
@@ -1336,13 +1392,13 @@ static inline uint8_t lean_byte_array_get(b_lean_obj_arg a, b_lean_obj_arg i) {
     /* See lean_array_get */
     return lean_byte_array_get_panic();
 }
-static inline uint8_t lean_byte_array_fget(b_lean_obj_arg a, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_byte_array_fget(b_lean_obj_arg a, b_lean_obj_arg i) {
     return lean_byte_array_uget(a, lean_unbox(i));
 }
 
 LEAN_EXPORT lean_obj_res lean_byte_array_push(lean_obj_arg a, uint8_t b);
 
-static inline lean_object * lean_byte_array_uset(lean_obj_arg a, size_t i, uint8_t v) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_byte_array_uset(lean_obj_arg a, size_t i, uint8_t v) {
     lean_obj_res r = lean_sarray_ensure_exclusive(a);
     uint8_t * it = lean_sarray_cptr(r) + i;
     *it = v;
@@ -1351,7 +1407,7 @@ static inline lean_object * lean_byte_array_uset(lean_obj_arg a, size_t i, uint8
 
 LEAN_EXPORT lean_obj_res lean_byte_array_set_panic(lean_obj_arg a);
 
-static inline lean_obj_res lean_byte_array_set(lean_obj_arg a, b_lean_obj_arg i, uint8_t b) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_byte_array_set(lean_obj_arg a, b_lean_obj_arg i, uint8_t b) {
     if (lean_is_scalar(i)) {
         size_t idx = lean_unbox(i);
         if (idx < lean_sarray_size(a)) {
@@ -1361,13 +1417,13 @@ static inline lean_obj_res lean_byte_array_set(lean_obj_arg a, b_lean_obj_arg i,
     return lean_byte_array_set_panic(a);
 }
 
-static inline lean_obj_res lean_byte_array_fset(lean_obj_arg a, b_lean_obj_arg i, uint8_t b) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_byte_array_fset(lean_obj_arg a, b_lean_obj_arg i, uint8_t b) {
     return lean_byte_array_uset(a, lean_unbox(i), b);
 }
 
 LEAN_EXPORT bool lean_byte_array_lt(b_lean_obj_arg s1, b_lean_obj_arg s2);
 LEAN_EXPORT uint8_t lean_byte_array_compare(b_lean_obj_arg s1, b_lean_obj_arg s2);
-static inline uint8_t lean_byte_array_dec_lt(b_lean_obj_arg s1, b_lean_obj_arg s2) { return lean_byte_array_lt(s1, s2); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_byte_array_dec_lt(b_lean_obj_arg s1, b_lean_obj_arg s2) { return lean_byte_array_lt(s1, s2); }
 
 /* FloatArray (special case of Array of Scalars) */
 
@@ -1435,7 +1491,7 @@ static inline lean_obj_res lean_float_array_set(lean_obj_arg a, b_lean_obj_arg i
 
 /* Strings */
 
-static inline lean_obj_res lean_alloc_string(size_t size, size_t capacity, size_t len) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_alloc_string(size_t size, size_t capacity, size_t len) {
     lean_string_object * o = (lean_string_object*)lean_alloc_object(lean_usize_add_checked(sizeof(lean_string_object), capacity));
     lean_set_st_header((lean_object*)o, LeanString, 0);
     o->m_size = size;
@@ -1444,27 +1500,27 @@ static inline lean_obj_res lean_alloc_string(size_t size, size_t capacity, size_
     return (lean_object*)o;
 }
 LEAN_EXPORT size_t lean_utf8_n_strlen(char const * str, size_t n);
-static inline size_t lean_string_capacity(lean_object * o) { return lean_to_string(o)->m_capacity; }
-static inline size_t lean_string_byte_size(lean_object * o) { return sizeof(lean_string_object) + lean_string_capacity(o); }
+static inline LEAN_NO_SIMD_ATTR size_t lean_string_capacity(lean_object * o) { return lean_to_string(o)->m_capacity; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_string_byte_size(lean_object * o) { return sizeof(lean_string_object) + lean_string_capacity(o); }
 /* instance : inhabited char := ⟨'A'⟩ */
-static inline uint32_t lean_char_default_value() { return 'A'; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_char_default_value() { return 'A'; }
 LEAN_EXPORT lean_obj_res lean_mk_string_unchecked(char const * s, size_t sz, size_t len);
 LEAN_EXPORT lean_obj_res lean_mk_string_from_bytes(char const * s, size_t sz);
 LEAN_EXPORT lean_obj_res lean_mk_string_from_bytes_unchecked(char const * s, size_t sz);
 LEAN_EXPORT lean_obj_res lean_mk_ascii_string_unchecked(char const * s);
 LEAN_EXPORT lean_obj_res lean_mk_string(char const * s);
-static inline char const * lean_string_cstr(b_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR char const * lean_string_cstr(b_lean_obj_arg o) {
     assert(lean_is_string(o));
     return lean_to_string(o)->m_data;
 }
-static inline size_t lean_string_size(b_lean_obj_arg o) { return lean_to_string(o)->m_size; }
-static inline size_t lean_string_len(b_lean_obj_arg o) { return lean_to_string(o)->m_length; }
-static inline size_t lean_string_data_byte_size(lean_object * o) { return sizeof(lean_string_object) + lean_string_size(o); }
-static inline bool lean_string_is_marked_linear(b_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_string_size(b_lean_obj_arg o) { return lean_to_string(o)->m_size; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_string_len(b_lean_obj_arg o) { return lean_to_string(o)->m_length; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_string_data_byte_size(lean_object * o) { return sizeof(lean_string_object) + lean_string_size(o); }
+static inline LEAN_NO_SIMD_ATTR bool lean_string_is_marked_linear(b_lean_obj_arg o) {
     assert(lean_is_string(o));
     return lean_is_marked_linear_core(o);
 }
-static inline void lean_string_mark_linear_core(u_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR void lean_string_mark_linear_core(u_lean_obj_arg o) {
     assert(lean_is_string(o));
     lean_mark_linear_core(o);
 }
@@ -1474,24 +1530,24 @@ LEAN_EXPORT lean_obj_res lean_copy_string(lean_obj_arg s, size_t cap);
 // Panics if `s` is marked linear.
 LEAN_EXPORT lean_obj_res lean_copy_string_nonlinear(lean_obj_arg s, size_t cap);
 
-static inline lean_obj_res lean_string_ensure_exclusive(lean_obj_arg s) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_string_ensure_exclusive(lean_obj_arg s) {
     if (lean_is_exclusive(s)) return s;
     return lean_copy_string_nonlinear(s, lean_string_capacity(s));
 }
 
-static inline lean_obj_res lean_string_mark_linear(lean_obj_arg s) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_string_mark_linear(lean_obj_arg s) {
     lean_object * r = lean_string_ensure_exclusive(s);
     lean_string_mark_linear_core(r);
     return r;
 }
 
-static inline lean_obj_res lean_string_propagate_mark(b_lean_obj_arg src, lean_obj_arg dst) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_string_propagate_mark(b_lean_obj_arg src, lean_obj_arg dst) {
     if (!lean_string_is_marked_linear(src)) return dst;
     return lean_string_mark_linear(dst);
 }
 
 LEAN_EXPORT lean_obj_res lean_string_push_cold(lean_obj_arg s, uint32_t c);
-static inline lean_obj_res lean_string_push(lean_obj_arg s, uint32_t c) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_string_push(lean_obj_arg s, uint32_t c) {
     if (LEAN_LIKELY(lean_is_exclusive(s))) {
         lean_string_object * o = lean_to_string(s);
         size_t sz = o->m_size; /* includes the terminating NUL */
@@ -1526,29 +1582,29 @@ static inline lean_obj_res lean_string_push(lean_obj_arg s, uint32_t c) {
     return lean_string_push_cold(s, c);
 }
 LEAN_EXPORT lean_obj_res lean_string_append(lean_obj_arg s1, b_lean_obj_arg s2);
-static inline lean_obj_res lean_string_length(b_lean_obj_arg s) { return lean_box(lean_string_len(s)); }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_string_length(b_lean_obj_arg s) { return lean_box(lean_string_len(s)); }
 LEAN_EXPORT lean_obj_res lean_string_mk(lean_obj_arg cs);
 LEAN_EXPORT uint32_t  lean_string_utf8_get(b_lean_obj_arg s, b_lean_obj_arg i);
 LEAN_EXPORT uint32_t lean_string_utf8_get_fast_cold(char const * str, size_t i, size_t size, unsigned char c);
-static inline uint32_t lean_string_utf8_get_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_string_utf8_get_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
   char const * str = lean_string_cstr(s);
   size_t idx = lean_unbox(i);
   unsigned char c = (unsigned char)(str[idx]);
   if ((c & 0x80) == 0) return c;
   return lean_string_utf8_get_fast_cold(str, idx, lean_string_size(s), c);
 }
-static inline uint8_t lean_string_get_byte_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_string_get_byte_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
   char const * str = lean_string_cstr(s);
   size_t idx = lean_unbox(i);
   return str[idx];
 }
-static inline uint8_t lean_string_uget_byte_fast(b_lean_obj_arg s, size_t i) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_string_uget_byte_fast(b_lean_obj_arg s, size_t i) {
   return (uint8_t)lean_string_cstr(s)[i];
 }
 
 LEAN_EXPORT lean_obj_res lean_string_utf8_next(b_lean_obj_arg s, b_lean_obj_arg i);
 LEAN_EXPORT lean_obj_res lean_string_utf8_next_fast_cold(size_t i, unsigned char c);
-static inline lean_obj_res lean_string_utf8_next_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_string_utf8_next_fast(b_lean_obj_arg s, b_lean_obj_arg i) {
   char const * str = lean_string_cstr(s);
   size_t idx = lean_unbox(i);
   unsigned char c = (unsigned char)(str[idx]);
@@ -1558,20 +1614,20 @@ static inline lean_obj_res lean_string_utf8_next_fast(b_lean_obj_arg s, b_lean_o
 
 LEAN_EXPORT lean_obj_res lean_string_utf8_prev(b_lean_obj_arg s, b_lean_obj_arg i);
 LEAN_EXPORT lean_obj_res lean_string_utf8_set(lean_obj_arg s, b_lean_obj_arg i, uint32_t c);
-static inline uint8_t lean_string_utf8_at_end(b_lean_obj_arg s, b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_string_utf8_at_end(b_lean_obj_arg s, b_lean_obj_arg i) {
     return !lean_is_scalar(i) || lean_unbox(i) >= lean_string_size(s) - 1;
 }
 LEAN_EXPORT lean_obj_res lean_string_utf8_extract(b_lean_obj_arg s, b_lean_obj_arg b, b_lean_obj_arg e);
-static inline lean_obj_res lean_string_utf8_byte_size(b_lean_obj_arg s) { return lean_box(lean_string_size(s) - 1); }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_string_utf8_byte_size(b_lean_obj_arg s) { return lean_box(lean_string_size(s) - 1); }
 LEAN_EXPORT bool lean_string_eq_cold(b_lean_obj_arg s1, b_lean_obj_arg s2);
-static inline bool lean_string_eq(b_lean_obj_arg s1, b_lean_obj_arg s2) {
+static inline LEAN_NO_SIMD_ATTR bool lean_string_eq(b_lean_obj_arg s1, b_lean_obj_arg s2) {
     return s1 == s2 || (lean_string_size(s1) == lean_string_size(s2) && lean_string_eq_cold(s1, s2));
 }
-static inline bool lean_string_ne(b_lean_obj_arg s1, b_lean_obj_arg s2) { return !lean_string_eq(s1, s2); }
+static inline LEAN_NO_SIMD_ATTR bool lean_string_ne(b_lean_obj_arg s1, b_lean_obj_arg s2) { return !lean_string_eq(s1, s2); }
 LEAN_EXPORT bool lean_string_lt(b_lean_obj_arg s1, b_lean_obj_arg s2);
 LEAN_EXPORT uint8_t lean_string_compare(b_lean_obj_arg s1, b_lean_obj_arg s2);
-static inline uint8_t lean_string_dec_eq(b_lean_obj_arg s1, b_lean_obj_arg s2) { return lean_string_eq(s1, s2); }
-static inline uint8_t lean_string_dec_lt(b_lean_obj_arg s1, b_lean_obj_arg s2) { return lean_string_lt(s1, s2); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_string_dec_eq(b_lean_obj_arg s1, b_lean_obj_arg s2) { return lean_string_eq(s1, s2); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_string_dec_lt(b_lean_obj_arg s1, b_lean_obj_arg s2) { return lean_string_lt(s1, s2); }
 LEAN_EXPORT uint64_t lean_string_hash(b_lean_obj_arg);
 LEAN_EXPORT lean_obj_res lean_string_of_usize(size_t);
 LEAN_EXPORT uint8_t lean_string_memcmp(b_lean_obj_arg s1, b_lean_obj_arg s2, b_lean_obj_arg lstart, b_lean_obj_arg rstart, b_lean_obj_arg len);
@@ -1581,7 +1637,7 @@ LEAN_EXPORT uint64_t lean_slice_hash(b_lean_obj_arg);
 
 /* Thunks */
 
-static inline lean_obj_res lean_mk_thunk(lean_obj_arg c) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_mk_thunk(lean_obj_arg c) {
     lean_thunk_object * o = (lean_thunk_object*)lean_alloc_small_object(sizeof(lean_thunk_object));
     lean_set_st_header((lean_object*)o, LeanThunk, 0);
     o->m_value   = (lean_object*)0;
@@ -1590,7 +1646,7 @@ static inline lean_obj_res lean_mk_thunk(lean_obj_arg c) {
 }
 
 /* Thunk.pure : A -> Thunk A */
-static inline lean_obj_res lean_thunk_pure(lean_obj_arg v) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_thunk_pure(lean_obj_arg v) {
     lean_thunk_object * o = (lean_thunk_object*)lean_alloc_small_object(sizeof(lean_thunk_object));
     lean_set_st_header((lean_object*)o, LeanThunk, 0);
     o->m_value   = v;
@@ -1600,14 +1656,14 @@ static inline lean_obj_res lean_thunk_pure(lean_obj_arg v) {
 
 LEAN_EXPORT lean_object * lean_thunk_get_core(lean_object * t);
 
-static inline b_lean_obj_res lean_thunk_get(b_lean_obj_arg t) {
+static inline LEAN_NO_SIMD_ATTR b_lean_obj_res lean_thunk_get(b_lean_obj_arg t) {
     lean_object * r = lean_to_thunk(t)->m_value;
     if (r) return r;
     return lean_thunk_get_core(t);
 }
 
 /* Primitive for implementing Thunk.get : Thunk A -> A */
-static inline lean_obj_res lean_thunk_get_own(b_lean_obj_arg t) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_thunk_get_own(b_lean_obj_arg t) {
     lean_object * r = lean_thunk_get(t);
     lean_inc(r);
     return r;
@@ -1620,7 +1676,7 @@ LEAN_EXPORT void lean_init_task_manager_using(unsigned num_workers);
 LEAN_EXPORT void lean_finalize_task_manager(void);
 
 /* All priorities above `Task.Priority.max` mean the same; `UINT_MAX` is reserved for synchronous tasks. */
-static inline unsigned lean_task_prio_of_nat(lean_obj_arg prio) {
+static inline LEAN_NO_SIMD_ATTR unsigned lean_task_prio_of_nat(lean_obj_arg prio) {
     if (LEAN_LIKELY(lean_is_scalar(prio) && lean_unbox(prio) < UINT_MAX))
         return (unsigned)lean_unbox(prio);
     lean_dec(prio);
@@ -1629,18 +1685,18 @@ static inline unsigned lean_task_prio_of_nat(lean_obj_arg prio) {
 
 LEAN_EXPORT lean_obj_res lean_task_spawn_core(lean_obj_arg c, unsigned prio, bool keep_alive);
 /* Run a closure `Unit -> A` as a `Task A` */
-static inline lean_obj_res lean_task_spawn(lean_obj_arg c, lean_obj_arg prio) { return lean_task_spawn_core(c, lean_task_prio_of_nat(prio), false); }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_task_spawn(lean_obj_arg c, lean_obj_arg prio) { return lean_task_spawn_core(c, lean_task_prio_of_nat(prio), false); }
 /* Convert a value `a : A` into `Task A` */
 LEAN_EXPORT lean_obj_res lean_task_pure(lean_obj_arg a);
 LEAN_EXPORT lean_obj_res lean_task_bind_core(lean_obj_arg x, lean_obj_arg f, unsigned prio, bool sync, bool keep_alive);
 /* Task.bind (x : Task A) (f : A -> Task B) (prio : Nat) (sync : Bool) : Task B */
-static inline lean_obj_res lean_task_bind(lean_obj_arg x, lean_obj_arg f, lean_obj_arg prio, uint8_t sync) { return lean_task_bind_core(x, f, lean_task_prio_of_nat(prio), sync, false); }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_task_bind(lean_obj_arg x, lean_obj_arg f, lean_obj_arg prio, uint8_t sync) { return lean_task_bind_core(x, f, lean_task_prio_of_nat(prio), sync, false); }
 LEAN_EXPORT lean_obj_res lean_task_map_core(lean_obj_arg f, lean_obj_arg t, unsigned prio, bool sync, bool keep_alive);
 /* Task.map (f : A -> B) (t : Task A) (prio : Nat) (sync : Bool) : Task B */
-static inline lean_obj_res lean_task_map(lean_obj_arg f, lean_obj_arg t, lean_obj_arg prio, uint8_t sync) { return lean_task_map_core(f, t, lean_task_prio_of_nat(prio), sync, false); }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_task_map(lean_obj_arg f, lean_obj_arg t, lean_obj_arg prio, uint8_t sync) { return lean_task_map_core(f, t, lean_task_prio_of_nat(prio), sync, false); }
 LEAN_EXPORT b_lean_obj_res lean_task_get(b_lean_obj_arg t);
 /* Primitive for implementing Task.get : Task A -> A */
-static inline lean_obj_res lean_task_get_own(lean_obj_arg t) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_task_get_own(lean_obj_arg t) {
     lean_object * r = lean_task_get(t);
     lean_inc(r);
     lean_dec(t);
@@ -1662,7 +1718,7 @@ LEAN_EXPORT b_lean_obj_res lean_io_wait_any_core(b_lean_obj_arg task_list);
 
 /* External objects */
 
-static inline lean_object * lean_alloc_external(lean_external_class * cls, void * data) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_alloc_external(lean_external_class * cls, void * data) {
     lean_external_object * o = (lean_external_object*)lean_alloc_small_object(sizeof(lean_external_object));
     lean_set_st_header((lean_object*)o, LeanExternal, 0);
     o->m_class   = cls;
@@ -1670,15 +1726,15 @@ static inline lean_object * lean_alloc_external(lean_external_class * cls, void 
     return (lean_object*)o;
 }
 
-static inline lean_external_class * lean_get_external_class(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR lean_external_class * lean_get_external_class(lean_object * o) {
     return lean_to_external(o)->m_class;
 }
 
-static inline void * lean_get_external_data(lean_object * o) {
+static inline LEAN_NO_SIMD_ATTR void * lean_get_external_data(lean_object * o) {
     return lean_to_external(o)->m_data;
 }
 
-static inline lean_object * lean_set_external_data(lean_object * o, void * data) {
+static inline LEAN_NO_SIMD_ATTR lean_object * lean_set_external_data(lean_object * o, void * data) {
     if (lean_is_exclusive(o)) {
         lean_to_external(o)->m_data = data;
         return o;
@@ -1711,37 +1767,37 @@ LEAN_EXPORT lean_object * lean_nat_big_xor(lean_object * a1, lean_object * a2);
 LEAN_EXPORT lean_obj_res lean_cstr_to_nat(char const * n);
 LEAN_EXPORT lean_obj_res lean_big_usize_to_nat(size_t n);
 LEAN_EXPORT lean_obj_res lean_big_uint64_to_nat(uint64_t n);
-static inline lean_obj_res lean_usize_to_nat(size_t n) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_usize_to_nat(size_t n) {
     if (LEAN_LIKELY(n <= LEAN_MAX_SMALL_NAT))
         return lean_box(n);
     else
         return lean_big_usize_to_nat(n);
 }
-static inline lean_obj_res lean_unsigned_to_nat(unsigned n) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_unsigned_to_nat(unsigned n) {
     return lean_usize_to_nat(n);
 }
-static inline lean_obj_res lean_uint64_to_nat(uint64_t n) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_uint64_to_nat(uint64_t n) {
     if (LEAN_LIKELY(n <= LEAN_MAX_SMALL_NAT))
         return lean_box(n);
     else
         return lean_big_uint64_to_nat(n);
 }
 
-static inline lean_obj_res lean_nat_succ(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_succ(b_lean_obj_arg a) {
     if (LEAN_LIKELY(lean_is_scalar(a)))
         return lean_usize_to_nat(lean_unbox(a) + 1);
     else
         return lean_nat_big_succ(a);
 }
 
-static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_add(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE lean_obj_res lean_nat_add(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2)))
         return lean_usize_to_nat(lean_unbox(a1) + lean_unbox(a2));
     else
         return lean_nat_big_add(a1, a2);
 }
 
-static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_sub(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE lean_obj_res lean_nat_sub(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         size_t n1 = lean_unbox(a1);
         size_t n2 = lean_unbox(a2);
@@ -1754,7 +1810,7 @@ static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_sub(b_lean_obj_arg a1, b_
     }
 }
 
-static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_mul(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE lean_obj_res lean_nat_mul(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         size_t n1 = lean_unbox(a1);
         if (n1 == 0)
@@ -1770,7 +1826,7 @@ static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_mul(b_lean_obj_arg a1, b_
     }
 }
 
-static inline lean_obj_res lean_nat_div(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_div(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         size_t n1 = lean_unbox(a1);
         size_t n2 = lean_unbox(a2);
@@ -1784,7 +1840,7 @@ static inline lean_obj_res lean_nat_div(b_lean_obj_arg a1, b_lean_obj_arg a2) {
 }
 
 // assumes that a1 % a2 = 0
-static inline lean_obj_res lean_nat_div_exact(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_div_exact(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         size_t n1 = lean_unbox(a1);
         size_t n2 = lean_unbox(a2);
@@ -1797,7 +1853,7 @@ static inline lean_obj_res lean_nat_div_exact(b_lean_obj_arg a1, b_lean_obj_arg 
     }
 }
 
-static inline lean_obj_res lean_nat_mod(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_mod(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         size_t n1 = lean_unbox(a1);
         size_t n2 = lean_unbox(a2);
@@ -1810,7 +1866,7 @@ static inline lean_obj_res lean_nat_mod(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline LEAN_ALWAYS_INLINE bool lean_nat_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE bool lean_nat_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         // This comparison is UB according to the standard but allowed as per the
         // GCC documentation and the address sanitizer does not complain about it.
@@ -1820,15 +1876,15 @@ static inline LEAN_ALWAYS_INLINE bool lean_nat_eq(b_lean_obj_arg a1, b_lean_obj_
     }
 }
 
-static inline LEAN_ALWAYS_INLINE uint8_t lean_nat_dec_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE uint8_t lean_nat_dec_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     return lean_nat_eq(a1, a2);
 }
 
-static inline bool lean_nat_ne(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR bool lean_nat_ne(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     return !lean_nat_eq(a1, a2);
 }
 
-static inline LEAN_ALWAYS_INLINE bool lean_nat_le(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE bool lean_nat_le(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         // This comparison is UB according to the standard but allowed as per the
         // GCC documentation and the address sanitizer does not complain about it.
@@ -1838,11 +1894,11 @@ static inline LEAN_ALWAYS_INLINE bool lean_nat_le(b_lean_obj_arg a1, b_lean_obj_
     }
 }
 
-static inline LEAN_ALWAYS_INLINE uint8_t lean_nat_dec_le(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE uint8_t lean_nat_dec_le(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     return lean_nat_le(a1, a2);
 }
 
-static inline LEAN_ALWAYS_INLINE bool lean_nat_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE bool lean_nat_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         // This comparison is UB according to the standard but allowed as per the
         // GCC documentation and the address sanitizer does not complain about it.
@@ -1852,11 +1908,11 @@ static inline LEAN_ALWAYS_INLINE bool lean_nat_lt(b_lean_obj_arg a1, b_lean_obj_
     }
 }
 
-static inline LEAN_ALWAYS_INLINE uint8_t lean_nat_dec_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR LEAN_ALWAYS_INLINE uint8_t lean_nat_dec_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     return lean_nat_lt(a1, a2);
 }
 
-static inline lean_obj_res lean_nat_land(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_land(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         return (lean_object*)((size_t)(a1) & (size_t)(a2));
     } else {
@@ -1864,7 +1920,7 @@ static inline lean_obj_res lean_nat_land(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline lean_obj_res lean_nat_lor(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_lor(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         return (lean_object*)((size_t)(a1) | (size_t)(a2));
     } else {
@@ -1872,7 +1928,7 @@ static inline lean_obj_res lean_nat_lor(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline lean_obj_res lean_nat_lxor(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_lxor(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         return lean_box(lean_unbox(a1) ^ lean_unbox(a2));
     } else {
@@ -1892,9 +1948,9 @@ LEAN_EXPORT lean_obj_res lean_nat_trailing_zeros(b_lean_obj_arg a);
 LEAN_EXPORT size_t lean_nat_size_in_bytes(b_lean_obj_arg a);
 LEAN_EXPORT uint64_t lean_nat_big_hash(b_lean_obj_arg a);
 /* Hash that depends on all bits of `a`. It is `a` itself if `a < 2^64`. */
-static inline uint64_t lean_nat_hash(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint64_t)lean_unbox(a) : lean_nat_big_hash(a); }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_nat_hash(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint64_t)lean_unbox(a) : lean_nat_big_hash(a); }
 
-static inline lean_obj_res lean_nat_shiftl(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_shiftl(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1))) {
         size_t s1 = lean_unbox(a1);
         /* `0 <<< s2 = 0` holds even for shift amounts that do not fit in a machine word. */
@@ -1913,7 +1969,7 @@ static inline lean_obj_res lean_nat_shiftl(b_lean_obj_arg a1, b_lean_obj_arg a2)
     return lean_nat_big_shiftl(a1, a2);
 }
 
-static inline lean_obj_res lean_nat_shiftr(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_shiftr(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         size_t s1 = lean_unbox(a1);
         size_t s2 = lean_unbox(a2);
@@ -1948,7 +2004,7 @@ LEAN_EXPORT lean_object * lean_big_int_to_int(int n);
 LEAN_EXPORT lean_object * lean_big_size_t_to_int(size_t n);
 LEAN_EXPORT lean_object * lean_big_int64_to_int(int64_t n);
 
-static inline lean_obj_res lean_int_to_int(int n) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_to_int(int n) {
     if (sizeof(void*) == 8)
         return lean_box((unsigned)(n));
     else if (LEAN_MIN_SMALL_INT <= n && n <= LEAN_MAX_SMALL_INT)
@@ -1957,14 +2013,14 @@ static inline lean_obj_res lean_int_to_int(int n) {
         return lean_big_int_to_int(n);
 }
 
-static inline lean_obj_res lean_int64_to_int(int64_t n) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int64_to_int(int64_t n) {
     if (LEAN_LIKELY(LEAN_MIN_SMALL_INT <= n && n <= LEAN_MAX_SMALL_INT))
         return lean_box((unsigned)((int)n)); /* NOLINT */
     else
         return lean_big_int64_to_int(n);
 }
 
-static inline int64_t lean_scalar_to_int64(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR int64_t lean_scalar_to_int64(b_lean_obj_arg a) {
     assert(lean_is_scalar(a));
     if (sizeof(void*) == 8)
         return (int)((unsigned)lean_unbox(a)); /* NOLINT */
@@ -1972,7 +2028,7 @@ static inline int64_t lean_scalar_to_int64(b_lean_obj_arg a) {
         return ((int)((size_t)a)) >> 1; /* NOLINT */
 }
 
-static inline int lean_scalar_to_int(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR int lean_scalar_to_int(b_lean_obj_arg a) {
     assert(lean_is_scalar(a));
     if (sizeof(void*) == 8)
         return (int)((unsigned)lean_unbox(a)); /* NOLINT */
@@ -1980,7 +2036,7 @@ static inline int lean_scalar_to_int(b_lean_obj_arg a) {
         return ((int)((size_t)a)) >> 1; /* NOLINT */
 }
 
-static inline lean_obj_res lean_nat_to_int(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_to_int(lean_obj_arg a) {
     if (lean_is_scalar(a)) {
         size_t v = lean_unbox(a);
         if (v <= LEAN_MAX_SMALL_INT)
@@ -1992,7 +2048,7 @@ static inline lean_obj_res lean_nat_to_int(lean_obj_arg a) {
     }
 }
 
-static inline lean_obj_res lean_int_neg(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_neg(b_lean_obj_arg a) {
     if (LEAN_LIKELY(lean_is_scalar(a))) {
         return lean_int64_to_int(-lean_scalar_to_int64(a));
     } else {
@@ -2000,14 +2056,14 @@ static inline lean_obj_res lean_int_neg(b_lean_obj_arg a) {
     }
 }
 
-static inline lean_obj_res lean_int_neg_succ_of_nat(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_neg_succ_of_nat(lean_obj_arg a) {
     lean_obj_res s  = lean_nat_succ(a);    lean_dec(a);
     lean_obj_res i  = lean_nat_to_int(s);  /* Recall that `lean_nat_to_int` consumes the argument */
     lean_obj_res r  = lean_int_neg(i);     lean_dec(i);
     return r;
 }
 
-static inline lean_obj_res lean_int_add(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_add(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         return lean_int64_to_int(lean_scalar_to_int64(a1) + lean_scalar_to_int64(a2));
     } else {
@@ -2015,7 +2071,7 @@ static inline lean_obj_res lean_int_add(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline lean_obj_res lean_int_sub(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_sub(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         return lean_int64_to_int(lean_scalar_to_int64(a1) - lean_scalar_to_int64(a2));
     } else {
@@ -2023,7 +2079,7 @@ static inline lean_obj_res lean_int_sub(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline lean_obj_res lean_int_mul(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_mul(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         return lean_int64_to_int(lean_scalar_to_int64(a1) * lean_scalar_to_int64(a2));
     } else {
@@ -2031,7 +2087,7 @@ static inline lean_obj_res lean_int_mul(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline lean_obj_res lean_int_div(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_div(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         if (sizeof(void*) == 8) {
             /* 64-bit version, we use 64-bit numbers to avoid overflow when v1 == LEAN_MIN_SMALL_INT. */
@@ -2055,7 +2111,7 @@ static inline lean_obj_res lean_int_div(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline lean_obj_res lean_int_div_exact(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_div_exact(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         if (sizeof(void*) == 8) {
             /* 64-bit version, we use 64-bit numbers to avoid overflow when v1 == LEAN_MIN_SMALL_INT. */
@@ -2079,7 +2135,7 @@ static inline lean_obj_res lean_int_div_exact(b_lean_obj_arg a1, b_lean_obj_arg 
     }
 }
 
-static inline lean_obj_res lean_int_mod(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_mod(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         if (sizeof(void*) == 8) {
             /* 64-bit version, we use 64-bit numbers to avoid overflow when v1 == LEAN_MIN_SMALL_INT. */
@@ -2112,7 +2168,7 @@ algorithm in:
 
 */
 
-static inline lean_obj_res lean_int_ediv(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_ediv(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         if (sizeof(void*) == 8) {
             /* 64-bit version, we use 64-bit numbers to avoid overflow when v1 == LEAN_MIN_SMALL_INT. */
@@ -2146,7 +2202,7 @@ static inline lean_obj_res lean_int_ediv(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline lean_obj_res lean_int_emod(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_emod(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         if (sizeof(void*) == 8) {
             /* 64-bit version, we use 64-bit numbers to avoid overflow when v1 == LEAN_MIN_SMALL_INT. */
@@ -2178,7 +2234,7 @@ static inline lean_obj_res lean_int_emod(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline bool lean_int_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR bool lean_int_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         return a1 == a2;
     } else {
@@ -2186,11 +2242,11 @@ static inline bool lean_int_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline bool lean_int_ne(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR bool lean_int_ne(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     return !lean_int_eq(a1, a2);
 }
 
-static inline bool lean_int_le(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR bool lean_int_le(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         return lean_scalar_to_int(a1) <= lean_scalar_to_int(a2);
     } else {
@@ -2198,7 +2254,7 @@ static inline bool lean_int_le(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     }
 }
 
-static inline bool lean_int_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+static inline LEAN_NO_SIMD_ATTR bool lean_int_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
         return lean_scalar_to_int(a1) < lean_scalar_to_int(a2);
     } else {
@@ -2207,7 +2263,7 @@ static inline bool lean_int_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) {
 }
 
 LEAN_EXPORT lean_obj_res lean_big_int_to_nat(lean_obj_arg a);
-static inline lean_obj_res lean_int_to_nat(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int_to_nat(lean_obj_arg a) {
     assert(!lean_int_lt(a, lean_box(0)));
     if (lean_is_scalar(a)) {
         return a;
@@ -2216,7 +2272,7 @@ static inline lean_obj_res lean_int_to_nat(lean_obj_arg a) {
     }
 }
 
-static inline lean_obj_res lean_nat_abs(b_lean_obj_arg i) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_abs(b_lean_obj_arg i) {
     if (lean_int_lt(i, lean_box(0))) {
         return lean_int_to_nat(lean_int_neg(i));
     } else {
@@ -2225,13 +2281,13 @@ static inline lean_obj_res lean_nat_abs(b_lean_obj_arg i) {
     }
 }
 
-static inline uint8_t lean_int_dec_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) { return lean_int_eq(a1, a2); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int_dec_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) { return lean_int_eq(a1, a2); }
 
-static inline uint8_t lean_int_dec_le(b_lean_obj_arg a1, b_lean_obj_arg a2) { return lean_int_le(a1, a2); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int_dec_le(b_lean_obj_arg a1, b_lean_obj_arg a2) { return lean_int_le(a1, a2); }
 
-static inline uint8_t lean_int_dec_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) { return lean_int_lt(a1, a2); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int_dec_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) { return lean_int_lt(a1, a2); }
 
-static inline uint8_t lean_int_dec_nonneg(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int_dec_nonneg(b_lean_obj_arg a) {
     if (LEAN_LIKELY(lean_is_scalar(a)))
         return lean_scalar_to_int(a) >= 0;
     else
@@ -2240,38 +2296,38 @@ static inline uint8_t lean_int_dec_nonneg(b_lean_obj_arg a) {
 
 /* Bool */
 
-static inline uint8_t lean_bool_to_uint8(uint8_t a) { return a; }
-static inline uint16_t lean_bool_to_uint16(uint8_t a) { return (uint16_t)a; }
-static inline uint32_t lean_bool_to_uint32(uint8_t a) { return (uint32_t)a; }
-static inline uint64_t lean_bool_to_uint64(uint8_t a) { return (uint64_t)a; }
-static inline size_t lean_bool_to_usize(uint8_t a) { return (size_t)a; }
-static inline uint8_t lean_bool_to_int8(uint8_t a) { return (uint8_t)(int8_t)a; }
-static inline uint16_t lean_bool_to_int16(uint8_t a) { return (uint16_t)(int16_t)a; }
-static inline uint32_t lean_bool_to_int32(uint8_t a) { return (uint32_t)(int32_t)a; }
-static inline uint64_t lean_bool_to_int64(uint8_t a) { return (uint64_t)(int64_t)a; }
-static inline size_t lean_bool_to_isize(uint8_t a) { return (size_t)(ptrdiff_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_bool_to_uint8(uint8_t a) { return a; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_bool_to_uint16(uint8_t a) { return (uint16_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_bool_to_uint32(uint8_t a) { return (uint32_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_bool_to_uint64(uint8_t a) { return (uint64_t)a; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_bool_to_usize(uint8_t a) { return (size_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_bool_to_int8(uint8_t a) { return (uint8_t)(int8_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_bool_to_int16(uint8_t a) { return (uint16_t)(int16_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_bool_to_int32(uint8_t a) { return (uint32_t)(int32_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_bool_to_int64(uint8_t a) { return (uint64_t)(int64_t)a; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_bool_to_isize(uint8_t a) { return (size_t)(ptrdiff_t)a; }
 
 
 /* UInt8 */
 
 LEAN_EXPORT uint8_t lean_uint8_of_big_nat(b_lean_obj_arg a);
-static inline uint8_t lean_uint8_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint8_t)(lean_unbox(a)) : lean_uint8_of_big_nat(a); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint8_t)(lean_unbox(a)) : lean_uint8_of_big_nat(a); }
 /* Remark: the following function is used to implement the constructor `UInt8.mk`. We can't annotate constructors with `@&` */
-static inline uint8_t lean_uint8_of_nat_mk(lean_obj_arg a) { uint8_t r = lean_uint8_of_nat(a); lean_dec(a); return r; }
-static inline lean_obj_res lean_uint8_to_nat(uint8_t a) { return lean_usize_to_nat((size_t)a); }
-static inline uint8_t lean_uint8_add(uint8_t a1, uint8_t a2) { return a1+a2; }
-static inline uint8_t lean_uint8_sub(uint8_t a1, uint8_t a2) { return a1-a2; }
-static inline uint8_t lean_uint8_mul(uint8_t a1, uint8_t a2) { return 1U*a1*a2; }
-static inline uint8_t lean_uint8_div(uint8_t a1, uint8_t a2) { return a2 == 0 ? 0  : a1/a2; }
-static inline uint8_t lean_uint8_mod(uint8_t a1, uint8_t a2) { return a2 == 0 ? a1 : a1%a2; }
-static inline uint8_t lean_uint8_land(uint8_t a, uint8_t b) { return a & b; }
-static inline uint8_t lean_uint8_lor(uint8_t a, uint8_t b) { return a | b; }
-static inline uint8_t lean_uint8_xor(uint8_t a, uint8_t b) { return a ^ b; }
-static inline uint8_t lean_uint8_shift_left(uint8_t a, uint8_t b) { return a << (b % 8); }
-static inline uint8_t lean_uint8_shift_right(uint8_t a, uint8_t b) { return a >> (b % 8); }
-static inline uint8_t lean_uint8_complement(uint8_t a) { return ~a; }
-static inline uint8_t lean_uint8_neg(uint8_t a) { return -a; }
-static inline uint8_t lean_uint8_log2(uint8_t a) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_of_nat_mk(lean_obj_arg a) { uint8_t r = lean_uint8_of_nat(a); lean_dec(a); return r; }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_uint8_to_nat(uint8_t a) { return lean_usize_to_nat((size_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_add(uint8_t a1, uint8_t a2) { return a1+a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_sub(uint8_t a1, uint8_t a2) { return a1-a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_mul(uint8_t a1, uint8_t a2) { return 1U*a1*a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_div(uint8_t a1, uint8_t a2) { return a2 == 0 ? 0  : a1/a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_mod(uint8_t a1, uint8_t a2) { return a2 == 0 ? a1 : a1%a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_land(uint8_t a, uint8_t b) { return a & b; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_lor(uint8_t a, uint8_t b) { return a | b; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_xor(uint8_t a, uint8_t b) { return a ^ b; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_shift_left(uint8_t a, uint8_t b) { return a << (b % 8); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_shift_right(uint8_t a, uint8_t b) { return a >> (b % 8); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_complement(uint8_t a) { return ~a; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_neg(uint8_t a) { return -a; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_log2(uint8_t a) {
     uint8_t res = 0;
     while (a >= 2) {
         res++;
@@ -2279,37 +2335,37 @@ static inline uint8_t lean_uint8_log2(uint8_t a) {
     }
     return res;
 }
-static inline uint8_t lean_uint8_dec_eq(uint8_t a1, uint8_t a2) { return a1 == a2; }
-static inline uint8_t lean_uint8_dec_lt(uint8_t a1, uint8_t a2) { return a1 < a2; }
-static inline uint8_t lean_uint8_dec_le(uint8_t a1, uint8_t a2) { return a1 <= a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_dec_eq(uint8_t a1, uint8_t a2) { return a1 == a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_dec_lt(uint8_t a1, uint8_t a2) { return a1 < a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_dec_le(uint8_t a1, uint8_t a2) { return a1 <= a2; }
 
 
 /* UInt8 -> other */
-static inline uint16_t lean_uint8_to_uint16(uint8_t a) { return ((uint16_t)a); }
-static inline uint32_t lean_uint8_to_uint32(uint8_t a) { return ((uint32_t)a); }
-static inline uint64_t lean_uint8_to_uint64(uint8_t a) { return ((uint64_t)a); }
-static inline size_t lean_uint8_to_usize(uint8_t a) { return ((size_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint8_to_uint16(uint8_t a) { return ((uint16_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint8_to_uint32(uint8_t a) { return ((uint32_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint8_to_uint64(uint8_t a) { return ((uint64_t)a); }
+static inline LEAN_NO_SIMD_ATTR size_t lean_uint8_to_usize(uint8_t a) { return ((size_t)a); }
 
 /* UInt16 */
 
 LEAN_EXPORT uint16_t lean_uint16_of_big_nat(b_lean_obj_arg a);
-static inline uint16_t lean_uint16_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint16_t)(lean_unbox(a)) : lean_uint16_of_big_nat(a); }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint16_t)(lean_unbox(a)) : lean_uint16_of_big_nat(a); }
 /* Remark: the following function is used to implement the constructor `UInt16.mk`. We can't annotate constructors with `@&` */
-static inline uint16_t lean_uint16_of_nat_mk(lean_obj_arg a) { uint16_t r = lean_uint16_of_nat(a); lean_dec(a); return r; }
-static inline lean_obj_res lean_uint16_to_nat(uint16_t a) { return lean_usize_to_nat((size_t)a); }
-static inline uint16_t lean_uint16_add(uint16_t a1, uint16_t a2) { return a1+a2; }
-static inline uint16_t lean_uint16_sub(uint16_t a1, uint16_t a2) { return a1-a2; }
-static inline uint16_t lean_uint16_mul(uint16_t a1, uint16_t a2) { return 1U*a1*a2; }
-static inline uint16_t lean_uint16_div(uint16_t a1, uint16_t a2) { return a2 == 0 ? 0  : a1/a2; }
-static inline uint16_t lean_uint16_mod(uint16_t a1, uint16_t a2) { return a2 == 0 ? a1 : a1%a2; }
-static inline uint16_t lean_uint16_land(uint16_t a, uint16_t b) { return a & b; }
-static inline uint16_t lean_uint16_lor(uint16_t a, uint16_t b) { return a | b; }
-static inline uint16_t lean_uint16_xor(uint16_t a, uint16_t b) { return a ^ b; }
-static inline uint16_t lean_uint16_shift_left(uint16_t a, uint16_t b) { return a << (b % 16); }
-static inline uint16_t lean_uint16_shift_right(uint16_t a, uint16_t b) { return a >> (b % 16); }
-static inline uint16_t lean_uint16_complement(uint16_t a) { return ~a; }
-static inline uint16_t lean_uint16_neg(uint16_t a) { return -a; }
-static inline uint16_t lean_uint16_log2(uint16_t a) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_of_nat_mk(lean_obj_arg a) { uint16_t r = lean_uint16_of_nat(a); lean_dec(a); return r; }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_uint16_to_nat(uint16_t a) { return lean_usize_to_nat((size_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_add(uint16_t a1, uint16_t a2) { return a1+a2; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_sub(uint16_t a1, uint16_t a2) { return a1-a2; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_mul(uint16_t a1, uint16_t a2) { return 1U*a1*a2; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_div(uint16_t a1, uint16_t a2) { return a2 == 0 ? 0  : a1/a2; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_mod(uint16_t a1, uint16_t a2) { return a2 == 0 ? a1 : a1%a2; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_land(uint16_t a, uint16_t b) { return a & b; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_lor(uint16_t a, uint16_t b) { return a | b; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_xor(uint16_t a, uint16_t b) { return a ^ b; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_shift_left(uint16_t a, uint16_t b) { return a << (b % 16); }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_shift_right(uint16_t a, uint16_t b) { return a >> (b % 16); }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_complement(uint16_t a) { return ~a; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_neg(uint16_t a) { return -a; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_log2(uint16_t a) {
     uint16_t res = 0;
     while (a >= 2) {
         res++;
@@ -2317,36 +2373,36 @@ static inline uint16_t lean_uint16_log2(uint16_t a) {
     }
     return res;
 }
-static inline uint8_t lean_uint16_dec_eq(uint16_t a1, uint16_t a2) { return a1 == a2; }
-static inline uint8_t lean_uint16_dec_lt(uint16_t a1, uint16_t a2) { return a1 < a2; }
-static inline uint8_t lean_uint16_dec_le(uint16_t a1, uint16_t a2) { return a1 <= a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint16_dec_eq(uint16_t a1, uint16_t a2) { return a1 == a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint16_dec_lt(uint16_t a1, uint16_t a2) { return a1 < a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint16_dec_le(uint16_t a1, uint16_t a2) { return a1 <= a2; }
 
 /* UInt16 -> other */
-static inline uint8_t lean_uint16_to_uint8(uint16_t a) { return ((uint8_t)a); }
-static inline uint32_t lean_uint16_to_uint32(uint16_t a) { return ((uint32_t)a); }
-static inline uint64_t lean_uint16_to_uint64(uint16_t a) { return ((uint64_t)a); }
-static inline size_t lean_uint16_to_usize(uint16_t a) { return ((size_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint16_to_uint8(uint16_t a) { return ((uint8_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint16_to_uint32(uint16_t a) { return ((uint32_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint16_to_uint64(uint16_t a) { return ((uint64_t)a); }
+static inline LEAN_NO_SIMD_ATTR size_t lean_uint16_to_usize(uint16_t a) { return ((size_t)a); }
 
 /* UInt32 */
 
 LEAN_EXPORT uint32_t lean_uint32_of_big_nat(b_lean_obj_arg a);
-static inline uint32_t lean_uint32_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint32_t)(lean_unbox(a)) : lean_uint32_of_big_nat(a); }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint32_t)(lean_unbox(a)) : lean_uint32_of_big_nat(a); }
 /* Remark: the following function is used to implement the constructor `UInt32.mk`. We can't annotate constructors with `@&` */
-static inline uint32_t lean_uint32_of_nat_mk(lean_obj_arg a) { uint32_t r = lean_uint32_of_nat(a); lean_dec(a); return r; }
-static inline lean_obj_res lean_uint32_to_nat(uint32_t a) { return lean_usize_to_nat((size_t)a); }
-static inline uint32_t lean_uint32_add(uint32_t a1, uint32_t a2) { return a1+a2; }
-static inline uint32_t lean_uint32_sub(uint32_t a1, uint32_t a2) { return a1-a2; }
-static inline uint32_t lean_uint32_mul(uint32_t a1, uint32_t a2) { return 1U*a1*a2; }
-static inline uint32_t lean_uint32_div(uint32_t a1, uint32_t a2) { return a2 == 0 ? 0  : a1/a2; }
-static inline uint32_t lean_uint32_mod(uint32_t a1, uint32_t a2) { return a2 == 0 ? a1 : a1%a2; }
-static inline uint32_t lean_uint32_land(uint32_t a, uint32_t b) { return a & b; }
-static inline uint32_t lean_uint32_lor(uint32_t a, uint32_t b) { return a | b; }
-static inline uint32_t lean_uint32_xor(uint32_t a, uint32_t b) { return a ^ b; }
-static inline uint32_t lean_uint32_shift_left(uint32_t a, uint32_t b) { return a << (b % 32); }
-static inline uint32_t lean_uint32_shift_right(uint32_t a, uint32_t b) { return a >> (b % 32); }
-static inline uint32_t lean_uint32_complement(uint32_t a) { return ~a; }
-static inline uint32_t lean_uint32_neg(uint32_t a) { return -a; }
-static inline uint32_t lean_uint32_log2(uint32_t a) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_of_nat_mk(lean_obj_arg a) { uint32_t r = lean_uint32_of_nat(a); lean_dec(a); return r; }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_uint32_to_nat(uint32_t a) { return lean_usize_to_nat((size_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_add(uint32_t a1, uint32_t a2) { return a1+a2; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_sub(uint32_t a1, uint32_t a2) { return a1-a2; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_mul(uint32_t a1, uint32_t a2) { return 1U*a1*a2; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_div(uint32_t a1, uint32_t a2) { return a2 == 0 ? 0  : a1/a2; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_mod(uint32_t a1, uint32_t a2) { return a2 == 0 ? a1 : a1%a2; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_land(uint32_t a, uint32_t b) { return a & b; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_lor(uint32_t a, uint32_t b) { return a | b; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_xor(uint32_t a, uint32_t b) { return a ^ b; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_shift_left(uint32_t a, uint32_t b) { return a << (b % 32); }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_shift_right(uint32_t a, uint32_t b) { return a >> (b % 32); }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_complement(uint32_t a) { return ~a; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_neg(uint32_t a) { return -a; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_log2(uint32_t a) {
     uint32_t res = 0;
     while (a >= 2) {
         res++;
@@ -2354,32 +2410,32 @@ static inline uint32_t lean_uint32_log2(uint32_t a) {
     }
     return res;
 }
-static inline uint8_t lean_uint32_dec_eq(uint32_t a1, uint32_t a2) { return a1 == a2; }
-static inline uint8_t lean_uint32_dec_lt(uint32_t a1, uint32_t a2) { return a1 < a2; }
-static inline uint8_t lean_uint32_dec_le(uint32_t a1, uint32_t a2) { return a1 <= a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint32_dec_eq(uint32_t a1, uint32_t a2) { return a1 == a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint32_dec_lt(uint32_t a1, uint32_t a2) { return a1 < a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint32_dec_le(uint32_t a1, uint32_t a2) { return a1 <= a2; }
 
 /* UInt32 -> other */
-static inline uint8_t lean_uint32_to_uint8(uint32_t a) { return ((uint8_t)a); }
-static inline uint16_t lean_uint32_to_uint16(uint32_t a) { return ((uint16_t)a); }
-static inline uint64_t lean_uint32_to_uint64(uint32_t a) { return ((uint64_t)a); }
-static inline size_t lean_uint32_to_usize(uint32_t a) { return ((size_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint32_to_uint8(uint32_t a) { return ((uint8_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint32_to_uint16(uint32_t a) { return ((uint16_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint32_to_uint64(uint32_t a) { return ((uint64_t)a); }
+static inline LEAN_NO_SIMD_ATTR size_t lean_uint32_to_usize(uint32_t a) { return ((size_t)a); }
 
 
 /* UInt64 */
 
 LEAN_EXPORT uint64_t lean_uint64_of_big_nat(b_lean_obj_arg a);
-static inline uint64_t lean_uint64_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint64_t)(lean_unbox(a)) : lean_uint64_of_big_nat(a); }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? (uint64_t)(lean_unbox(a)) : lean_uint64_of_big_nat(a); }
 /* Remark: the following function is used to implement the constructor `UInt64.mk`. We can't annotate constructors with `@&` */
-static inline uint64_t lean_uint64_of_nat_mk(lean_obj_arg a) { uint64_t r = lean_uint64_of_nat(a); lean_dec(a); return r; }
-static inline uint64_t lean_uint64_add(uint64_t a1, uint64_t a2) { return a1+a2; }
-static inline uint64_t lean_uint64_sub(uint64_t a1, uint64_t a2) { return a1-a2; }
-static inline uint64_t lean_uint64_mul(uint64_t a1, uint64_t a2) { return 1U*a1*a2; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_of_nat_mk(lean_obj_arg a) { uint64_t r = lean_uint64_of_nat(a); lean_dec(a); return r; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_add(uint64_t a1, uint64_t a2) { return a1+a2; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_sub(uint64_t a1, uint64_t a2) { return a1-a2; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_mul(uint64_t a1, uint64_t a2) { return 1U*a1*a2; }
 #if !defined(__SIZEOF_INT128__)
-static inline uint64_t lean_uint64_add_mod(uint64_t a, uint64_t b, uint64_t modulus) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_add_mod(uint64_t a, uint64_t b, uint64_t modulus) {
     return a >= modulus - b ? a - (modulus - b) : a + b;
 }
 #endif
-static inline uint64_t lean_uint64_mul_mod(uint64_t a, uint64_t b, uint64_t modulus) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_mul_mod(uint64_t a, uint64_t b, uint64_t modulus) {
     if (modulus == 0) return a * b;
     if (modulus == 1) return 0;
 #if defined(__SIZEOF_INT128__)
@@ -2398,16 +2454,16 @@ static inline uint64_t lean_uint64_mul_mod(uint64_t a, uint64_t b, uint64_t modu
     return result;
 #endif
 }
-static inline uint64_t lean_uint64_div(uint64_t a1, uint64_t a2) { return a2 == 0 ? 0  : a1/a2; }
-static inline uint64_t lean_uint64_mod(uint64_t a1, uint64_t a2) { return a2 == 0 ? a1 : a1%a2; }
-static inline uint64_t lean_uint64_land(uint64_t a, uint64_t b) { return a & b; }
-static inline uint64_t lean_uint64_lor(uint64_t a, uint64_t b) { return a | b; }
-static inline uint64_t lean_uint64_xor(uint64_t a, uint64_t b) { return a ^ b; }
-static inline uint64_t lean_uint64_shift_left(uint64_t a, uint64_t b) { return a << (b % 64); }
-static inline uint64_t lean_uint64_shift_right(uint64_t a, uint64_t b) { return a >> (b % 64); }
-static inline uint64_t lean_uint64_complement(uint64_t a) { return ~a; }
-static inline uint64_t lean_uint64_neg(uint64_t a) { return -a; }
-static inline uint64_t lean_uint64_log2(uint64_t a) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_div(uint64_t a1, uint64_t a2) { return a2 == 0 ? 0  : a1/a2; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_mod(uint64_t a1, uint64_t a2) { return a2 == 0 ? a1 : a1%a2; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_land(uint64_t a, uint64_t b) { return a & b; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_lor(uint64_t a, uint64_t b) { return a | b; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_xor(uint64_t a, uint64_t b) { return a ^ b; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_shift_left(uint64_t a, uint64_t b) { return a << (b % 64); }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_shift_right(uint64_t a, uint64_t b) { return a >> (b % 64); }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_complement(uint64_t a) { return ~a; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_neg(uint64_t a) { return -a; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_log2(uint64_t a) {
     uint64_t res = 0;
     while (a >= 2) {
         res++;
@@ -2415,10 +2471,10 @@ static inline uint64_t lean_uint64_log2(uint64_t a) {
     }
     return res;
 }
-static inline uint8_t lean_uint64_dec_eq(uint64_t a1, uint64_t a2) { return a1 == a2; }
-static inline uint8_t lean_uint64_dec_lt(uint64_t a1, uint64_t a2) { return a1 < a2; }
-static inline uint8_t lean_uint64_dec_le(uint64_t a1, uint64_t a2) { return a1 <= a2; }
-static inline uint64_t lean_uint64_mix_hash(uint64_t h, uint64_t k) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint64_dec_eq(uint64_t a1, uint64_t a2) { return a1 == a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint64_dec_lt(uint64_t a1, uint64_t a2) { return a1 < a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint64_dec_le(uint64_t a1, uint64_t a2) { return a1 <= a2; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_mix_hash(uint64_t h, uint64_t k) {
     uint64_t m = 0xc6a4a7935bd1e995;
     uint64_t r = 47;
     k *= m;
@@ -2428,7 +2484,7 @@ static inline uint64_t lean_uint64_mix_hash(uint64_t h, uint64_t k) {
     h *= m;
     return h;
 }
-static inline uint32_t lean_uint32_mix_hash(uint32_t h, uint32_t k) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_mix_hash(uint32_t h, uint32_t k) {
     k *= 0xcc9e2d51;
     k ^= k >> 15;
     k *= 0x1b873593;
@@ -2438,30 +2494,30 @@ static inline uint32_t lean_uint32_mix_hash(uint32_t h, uint32_t k) {
 }
 
 /* UInt64 -> other */
-static inline uint8_t lean_uint64_to_uint8(uint64_t a) { return ((uint8_t)a); }
-static inline uint16_t lean_uint64_to_uint16(uint64_t a) { return ((uint16_t)a); }
-static inline uint32_t lean_uint64_to_uint32(uint64_t a) { return ((uint32_t)a); }
-static inline size_t lean_uint64_to_usize(uint64_t a) { return ((size_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint64_to_uint8(uint64_t a) { return ((uint8_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint64_to_uint16(uint64_t a) { return ((uint16_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint64_to_uint32(uint64_t a) { return ((uint32_t)a); }
+static inline LEAN_NO_SIMD_ATTR size_t lean_uint64_to_usize(uint64_t a) { return ((size_t)a); }
 
 /* USize */
 
 LEAN_EXPORT size_t lean_usize_of_big_nat(b_lean_obj_arg a);
-static inline size_t lean_usize_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? lean_unbox(a) : lean_usize_of_big_nat(a); }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_of_nat(b_lean_obj_arg a) { return lean_is_scalar(a) ? lean_unbox(a) : lean_usize_of_big_nat(a); }
 /* Remark: the following function is used to implement the constructor `USize.mk`. We can't annotate constructors with `@&` */
-static inline size_t lean_usize_of_nat_mk(lean_obj_arg a) { size_t r = lean_usize_of_nat(a); lean_dec(a); return r; }
-static inline size_t lean_usize_add(size_t a1, size_t a2) { return a1+a2; }
-static inline size_t lean_usize_sub(size_t a1, size_t a2) { return a1-a2; }
-static inline size_t lean_usize_mul(size_t a1, size_t a2) { return a1*a2; }
-static inline size_t lean_usize_div(size_t a1, size_t a2) { return a2 == 0 ? 0  : a1/a2; }
-static inline size_t lean_usize_mod(size_t a1, size_t a2) { return a2 == 0 ? a1 : a1%a2; }
-static inline size_t lean_usize_land(size_t a, size_t b) { return a & b; }
-static inline size_t lean_usize_lor(size_t a, size_t b) { return a | b; }
-static inline size_t lean_usize_xor(size_t a, size_t b) { return a ^ b; }
-static inline size_t lean_usize_shift_left(size_t a, size_t b) { return a << (b %  (sizeof(size_t) * 8)); }
-static inline size_t lean_usize_shift_right(size_t a, size_t b) { return a >> (b % (sizeof(size_t) * 8)); }
-static inline size_t lean_usize_complement(size_t a) { return ~a; }
-static inline size_t lean_usize_neg(size_t a) { return -a; }
-static inline size_t lean_usize_log2(size_t a) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_of_nat_mk(lean_obj_arg a) { size_t r = lean_usize_of_nat(a); lean_dec(a); return r; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_add(size_t a1, size_t a2) { return a1+a2; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_sub(size_t a1, size_t a2) { return a1-a2; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_mul(size_t a1, size_t a2) { return a1*a2; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_div(size_t a1, size_t a2) { return a2 == 0 ? 0  : a1/a2; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_mod(size_t a1, size_t a2) { return a2 == 0 ? a1 : a1%a2; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_land(size_t a, size_t b) { return a & b; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_lor(size_t a, size_t b) { return a | b; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_xor(size_t a, size_t b) { return a ^ b; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_shift_left(size_t a, size_t b) { return a << (b %  (sizeof(size_t) * 8)); }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_shift_right(size_t a, size_t b) { return a >> (b % (sizeof(size_t) * 8)); }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_complement(size_t a) { return ~a; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_neg(size_t a) { return -a; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_log2(size_t a) {
     size_t res = 0;
     while (a >= 2) {
         res++;
@@ -2469,17 +2525,17 @@ static inline size_t lean_usize_log2(size_t a) {
     }
     return res;
 }
-static inline uint8_t lean_usize_dec_eq(size_t a1, size_t a2) { return a1 == a2; }
-static inline uint8_t lean_usize_dec_lt(size_t a1, size_t a2) { return a1 < a2; }
-static inline uint8_t lean_usize_dec_le(size_t a1, size_t a2) { return a1 <= a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_usize_dec_eq(size_t a1, size_t a2) { return a1 == a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_usize_dec_lt(size_t a1, size_t a2) { return a1 < a2; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_usize_dec_le(size_t a1, size_t a2) { return a1 <= a2; }
 
 
 
 /* usize -> other */
-static inline uint8_t lean_usize_to_uint8(size_t a) { return ((uint8_t)a); }
-static inline uint16_t lean_usize_to_uint16(size_t a) { return ((uint16_t)a); }
-static inline uint32_t lean_usize_to_uint32(size_t a) { return ((uint32_t)a); }
-static inline uint64_t lean_usize_to_uint64(size_t a) { return ((uint64_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_usize_to_uint8(size_t a) { return ((uint8_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_usize_to_uint16(size_t a) { return ((uint16_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_usize_to_uint32(size_t a) { return ((uint32_t)a); }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_usize_to_uint64(size_t a) { return ((uint64_t)a); }
 
 /*
  * Previously we compiled all files with -fwrapv so in the following section all potential UB that
@@ -2503,7 +2559,7 @@ static inline uint64_t lean_usize_to_uint64(size_t a) { return ((uint64_t)a); }
 
 /* Int8 */
 LEAN_EXPORT int8_t lean_int8_of_big_int(b_lean_obj_arg a);
-static inline uint8_t lean_int8_of_int(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_of_int(b_lean_obj_arg a) {
     int8_t res;
 
     if (lean_is_scalar(a)) {
@@ -2515,7 +2571,7 @@ static inline uint8_t lean_int8_of_int(b_lean_obj_arg a) {
     return (uint8_t)res;
 }
 
-static inline uint8_t lean_int8_of_nat(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_of_nat(b_lean_obj_arg a) {
     int8_t res;
 
     if (lean_is_scalar(a)) {
@@ -2527,32 +2583,32 @@ static inline uint8_t lean_int8_of_nat(b_lean_obj_arg a) {
     return (uint8_t)res;
 }
 
-static inline lean_obj_res lean_int8_to_int(uint8_t a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int8_to_int(uint8_t a) {
     int8_t arg = (int8_t)a;
     return lean_int64_to_int((int64_t)arg);
 }
 
-static inline uint8_t lean_int8_neg(uint8_t a) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_neg(uint8_t a) {
     // do not cast to `int8_t`, as there underflow is undefined behavior
     return -a;
 }
 
-static inline uint8_t lean_int8_add(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_add(uint8_t a1, uint8_t a2) {
     // do not cast to `int8_t`, as there overflow is undefined behavior
     return a1 + a2;
 }
 
-static inline uint8_t lean_int8_sub(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_sub(uint8_t a1, uint8_t a2) {
     // do not cast to `int8_t`, as there overflow is undefined behavior
     return a1 - a2;
 }
 
-static inline uint8_t lean_int8_mul(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_mul(uint8_t a1, uint8_t a2) {
     // do not cast to `int8_t`, as there overflow is undefined behavior
     return 1U * a1 * a2;
 }
 
-static inline uint8_t lean_int8_div(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_div(uint8_t a1, uint8_t a2) {
     int8_t lhs = (int8_t)a1;
     int8_t rhs = (int8_t)a2;
     if (rhs == 0) return 0;
@@ -2560,7 +2616,7 @@ static inline uint8_t lean_int8_div(uint8_t a1, uint8_t a2) {
     return (uint8_t)((int16_t)lhs / (int16_t)rhs);
 }
 
-static inline uint8_t lean_int8_mod(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_mod(uint8_t a1, uint8_t a2) {
     int8_t lhs = (int8_t)a1;
     int8_t rhs = (int8_t)a2;
     if (rhs == 0) return (uint8_t)lhs;
@@ -2568,67 +2624,67 @@ static inline uint8_t lean_int8_mod(uint8_t a1, uint8_t a2) {
     return (uint8_t)((int16_t)lhs % (int16_t)rhs);
 }
 
-static inline uint8_t lean_int8_land(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_land(uint8_t a1, uint8_t a2) {
     int8_t lhs = (int8_t)a1;
     int8_t rhs = (int8_t)a2;
 
     return (uint8_t)(lhs & rhs);
 }
 
-static inline uint8_t lean_int8_lor(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_lor(uint8_t a1, uint8_t a2) {
     int8_t lhs = (int8_t)a1;
     int8_t rhs = (int8_t)a2;
 
     return (uint8_t)(lhs | rhs);
 }
 
-static inline uint8_t lean_int8_xor(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_xor(uint8_t a1, uint8_t a2) {
     int8_t lhs = (int8_t)a1;
     int8_t rhs = (int8_t)a2;
 
     return (uint8_t)(lhs ^ rhs);
 }
 
-static inline uint8_t lean_int8_shift_right(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_shift_right(uint8_t a1, uint8_t a2) {
     int8_t lhs = (int8_t)a1;
     int8_t rhs = (((int8_t)a2 % 8) + 8) % 8; // this is smod 8
 
     return (uint8_t)(lhs >> rhs);
 }
 
-static inline uint8_t lean_int8_shift_left(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_shift_left(uint8_t a1, uint8_t a2) {
     int8_t rhs = (((int8_t)a2 % 8) + 8) % 8; // this is smod 8
 
     // do not cast to `int8_t`, as there negative `a1` is undefined behavior
     return a1 << (uint8_t)rhs;
 }
 
-static inline uint8_t lean_int8_complement(uint8_t a) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_complement(uint8_t a) {
     int8_t arg = (int8_t)a;
 
     return (uint8_t)(~arg);
 }
 
-static inline uint8_t lean_int8_abs(uint8_t a) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_abs(uint8_t a) {
     // do not cast to `int8_t` to negate, as there underflow is undefined behavior
     return (int8_t)a < 0 ? -a : a;
 }
 
-static inline uint8_t lean_int8_dec_eq(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_dec_eq(uint8_t a1, uint8_t a2) {
     int8_t lhs = (int8_t)a1;
     int8_t rhs = (int8_t)a2;
 
     return lhs == rhs;
 }
 
-static inline uint8_t lean_int8_dec_lt(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_dec_lt(uint8_t a1, uint8_t a2) {
     int8_t lhs = (int8_t)a1;
     int8_t rhs = (int8_t)a2;
 
     return lhs < rhs;
 }
 
-static inline uint8_t lean_int8_dec_le(uint8_t a1, uint8_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int8_dec_le(uint8_t a1, uint8_t a2) {
     int8_t lhs = (int8_t)a1;
     int8_t rhs = (int8_t)a2;
 
@@ -2636,15 +2692,15 @@ static inline uint8_t lean_int8_dec_le(uint8_t a1, uint8_t a2) {
 }
 
 /* Int8 -> other */
-static inline uint16_t lean_int8_to_int16(uint8_t a) { return (uint16_t)(int16_t)(int8_t)a; }
-static inline uint32_t lean_int8_to_int32(uint8_t a) { return (uint32_t)(int32_t)(int8_t)a; }
-static inline uint64_t lean_int8_to_int64(uint8_t a) { return (uint64_t)(int64_t)(int8_t)a; }
-static inline size_t lean_int8_to_isize(uint8_t a) { return (size_t)(ptrdiff_t)(int8_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int8_to_int16(uint8_t a) { return (uint16_t)(int16_t)(int8_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int8_to_int32(uint8_t a) { return (uint32_t)(int32_t)(int8_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int8_to_int64(uint8_t a) { return (uint64_t)(int64_t)(int8_t)a; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_int8_to_isize(uint8_t a) { return (size_t)(ptrdiff_t)(int8_t)a; }
 
 
 /* Int16 */
 LEAN_EXPORT int16_t lean_int16_of_big_int(b_lean_obj_arg a);
-static inline uint16_t lean_int16_of_int(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_of_int(b_lean_obj_arg a) {
     int16_t res;
 
     if (lean_is_scalar(a)) {
@@ -2656,7 +2712,7 @@ static inline uint16_t lean_int16_of_int(b_lean_obj_arg a) {
     return (uint16_t)res;
 }
 
-static inline uint16_t lean_int16_of_nat(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_of_nat(b_lean_obj_arg a) {
     int16_t res;
 
     if (lean_is_scalar(a)) {
@@ -2668,32 +2724,32 @@ static inline uint16_t lean_int16_of_nat(b_lean_obj_arg a) {
     return (uint16_t)res;
 }
 
-static inline lean_obj_res lean_int16_to_int(uint16_t a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int16_to_int(uint16_t a) {
     int16_t arg = (int16_t)a;
     return lean_int64_to_int((int64_t)arg);
 }
 
-static inline uint16_t lean_int16_neg(uint16_t a) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_neg(uint16_t a) {
     // do not cast to `int16_t`, as there underflow is undefined behavior
     return -a;
 }
 
-static inline uint16_t lean_int16_add(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_add(uint16_t a1, uint16_t a2) {
     // do not cast to `int16_t`, as there overflow is undefined behavior
     return a1 + a2;
 }
 
-static inline uint16_t lean_int16_sub(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_sub(uint16_t a1, uint16_t a2) {
     // do not cast to `int16_t`, as there overflow is undefined behavior
     return a1 - a2;
 }
 
-static inline uint16_t lean_int16_mul(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_mul(uint16_t a1, uint16_t a2) {
     // do not cast to `int16_t`, as there overflow is undefined behavior
     return 1U * a1 * a2;
 }
 
-static inline uint16_t lean_int16_div(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_div(uint16_t a1, uint16_t a2) {
     int16_t lhs = (int16_t)a1;
     int16_t rhs = (int16_t)a2;
     if (rhs == 0) return 0;
@@ -2701,7 +2757,7 @@ static inline uint16_t lean_int16_div(uint16_t a1, uint16_t a2) {
     return (uint16_t)((int32_t)lhs / (int32_t)rhs);
 }
 
-static inline uint16_t lean_int16_mod(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_mod(uint16_t a1, uint16_t a2) {
     int16_t lhs = (int16_t)a1;
     int16_t rhs = (int16_t)a2;
     if (rhs == 0) return (uint16_t)lhs;
@@ -2709,67 +2765,67 @@ static inline uint16_t lean_int16_mod(uint16_t a1, uint16_t a2) {
     return (uint16_t)((int32_t)lhs % (int32_t)rhs);
 }
 
-static inline uint16_t lean_int16_land(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_land(uint16_t a1, uint16_t a2) {
     int16_t lhs = (int16_t)a1;
     int16_t rhs = (int16_t)a2;
 
     return (uint16_t)(lhs & rhs);
 }
 
-static inline uint16_t lean_int16_lor(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_lor(uint16_t a1, uint16_t a2) {
     int16_t lhs = (int16_t)a1;
     int16_t rhs = (int16_t)a2;
 
     return (uint16_t)(lhs | rhs);
 }
 
-static inline uint16_t lean_int16_xor(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_xor(uint16_t a1, uint16_t a2) {
     int16_t lhs = (int16_t)a1;
     int16_t rhs = (int16_t)a2;
 
     return (uint16_t)(lhs ^ rhs);
 }
 
-static inline uint16_t lean_int16_shift_right(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_shift_right(uint16_t a1, uint16_t a2) {
     int16_t lhs = (int16_t)a1;
     int16_t rhs = (((int16_t)a2 % 16) + 16) % 16; // this is smod 16
 
     return (uint16_t)(lhs >> rhs);
 }
 
-static inline uint16_t lean_int16_shift_left(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_shift_left(uint16_t a1, uint16_t a2) {
     int16_t rhs = (((int16_t)a2 % 16) + 16) % 16; // this is smod 16
 
     // do not cast to `int16_t`, as there negative `a1` is undefined behavior
     return a1 << (uint16_t)rhs;
 }
 
-static inline uint16_t lean_int16_complement(uint16_t a) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_complement(uint16_t a) {
     int16_t arg = (int16_t)a;
 
     return (uint16_t)(~arg);
 }
 
-static inline uint16_t lean_int16_abs(uint16_t a) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int16_abs(uint16_t a) {
     // do not cast to `int16_t` to negate, as there underflow is undefined behavior
     return (int16_t)a < 0 ? -a : a;
 }
 
-static inline uint8_t lean_int16_dec_eq(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int16_dec_eq(uint16_t a1, uint16_t a2) {
     int16_t lhs = (int16_t)a1;
     int16_t rhs = (int16_t)a2;
 
     return lhs == rhs;
 }
 
-static inline uint8_t lean_int16_dec_lt(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int16_dec_lt(uint16_t a1, uint16_t a2) {
     int16_t lhs = (int16_t)a1;
     int16_t rhs = (int16_t)a2;
 
     return lhs < rhs;
 }
 
-static inline uint8_t lean_int16_dec_le(uint16_t a1, uint16_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int16_dec_le(uint16_t a1, uint16_t a2) {
     int16_t lhs = (int16_t)a1;
     int16_t rhs = (int16_t)a2;
 
@@ -2777,14 +2833,14 @@ static inline uint8_t lean_int16_dec_le(uint16_t a1, uint16_t a2) {
 }
 
 /* Int16 -> other */
-static inline uint8_t lean_int16_to_int8(uint16_t a) { return (uint8_t)(int8_t)(int16_t)a; }
-static inline uint32_t lean_int16_to_int32(uint16_t a) { return (uint32_t)(int32_t)(int16_t)a; }
-static inline uint64_t lean_int16_to_int64(uint16_t a) { return (uint64_t)(int64_t)(int16_t)a; }
-static inline size_t lean_int16_to_isize(uint16_t a) { return (size_t)(ptrdiff_t)(int16_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int16_to_int8(uint16_t a) { return (uint8_t)(int8_t)(int16_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int16_to_int32(uint16_t a) { return (uint32_t)(int32_t)(int16_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int16_to_int64(uint16_t a) { return (uint64_t)(int64_t)(int16_t)a; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_int16_to_isize(uint16_t a) { return (size_t)(ptrdiff_t)(int16_t)a; }
 
 /* Int32 */
 LEAN_EXPORT int32_t lean_int32_of_big_int(b_lean_obj_arg a);
-static inline uint32_t lean_int32_of_int(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_of_int(b_lean_obj_arg a) {
     int32_t res;
 
     if (lean_is_scalar(a)) {
@@ -2796,7 +2852,7 @@ static inline uint32_t lean_int32_of_int(b_lean_obj_arg a) {
     return (uint32_t)res;
 }
 
-static inline uint32_t lean_int32_of_nat(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_of_nat(b_lean_obj_arg a) {
     int32_t res;
 
     if (lean_is_scalar(a)) {
@@ -2808,32 +2864,32 @@ static inline uint32_t lean_int32_of_nat(b_lean_obj_arg a) {
     return (uint32_t)res;
 }
 
-static inline lean_obj_res lean_int32_to_int(uint32_t a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int32_to_int(uint32_t a) {
     int32_t arg = (int32_t)a;
     return lean_int64_to_int((int64_t)arg);
 }
 
-static inline uint32_t lean_int32_neg(uint32_t a) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_neg(uint32_t a) {
     // do not cast to `int32_t`, as there underflow is undefined behavior
     return -a;
 }
 
-static inline uint32_t lean_int32_add(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_add(uint32_t a1, uint32_t a2) {
     // do not cast to `int32_t`, as there overflow is undefined behavior
     return a1 + a2;
 }
 
-static inline uint32_t lean_int32_sub(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_sub(uint32_t a1, uint32_t a2) {
     // do not cast to `int32_t`, as there overflow is undefined behavior
     return a1 - a2;
 }
 
-static inline uint32_t lean_int32_mul(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_mul(uint32_t a1, uint32_t a2) {
     // do not cast to `int32_t`, as there overflow is undefined behavior
     return 1U * a1 * a2;
 }
 
-static inline uint32_t lean_int32_div(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_div(uint32_t a1, uint32_t a2) {
     int32_t lhs = (int32_t)a1;
     int32_t rhs = (int32_t)a2;
     if (rhs == 0) return 0;
@@ -2841,7 +2897,7 @@ static inline uint32_t lean_int32_div(uint32_t a1, uint32_t a2) {
     return (uint32_t)((int64_t)lhs / (int64_t)rhs);
 }
 
-static inline uint32_t lean_int32_mod(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_mod(uint32_t a1, uint32_t a2) {
     int32_t lhs = (int32_t)a1;
     int32_t rhs = (int32_t)a2;
     if (rhs == 0) return (uint32_t)lhs;
@@ -2849,67 +2905,67 @@ static inline uint32_t lean_int32_mod(uint32_t a1, uint32_t a2) {
     return (uint32_t)((int64_t)lhs % (int64_t)rhs);
 }
 
-static inline uint32_t lean_int32_land(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_land(uint32_t a1, uint32_t a2) {
     int32_t lhs = (int32_t)a1;
     int32_t rhs = (int32_t)a2;
 
     return (uint32_t)(lhs & rhs);
 }
 
-static inline uint32_t lean_int32_lor(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_lor(uint32_t a1, uint32_t a2) {
     int32_t lhs = (int32_t)a1;
     int32_t rhs = (int32_t)a2;
 
     return (uint32_t)(lhs | rhs);
 }
 
-static inline uint32_t lean_int32_xor(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_xor(uint32_t a1, uint32_t a2) {
     int32_t lhs = (int32_t)a1;
     int32_t rhs = (int32_t)a2;
 
     return (uint32_t)(lhs ^ rhs);
 }
 
-static inline uint32_t lean_int32_shift_right(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_shift_right(uint32_t a1, uint32_t a2) {
     int32_t lhs = (int32_t)a1;
     int32_t rhs = (((int32_t)a2 % 32) + 32) % 32; // this is smod 32
 
     return (uint32_t)(lhs >> rhs);
 }
 
-static inline uint32_t lean_int32_shift_left(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_shift_left(uint32_t a1, uint32_t a2) {
     int32_t rhs = (((int32_t)a2 % 32) + 32) % 32; // this is smod 32
 
     // do not cast to `int32_t`, as there negative `a1` is undefined behavior
     return a1 << (uint32_t)rhs;
 }
 
-static inline uint32_t lean_int32_complement(uint32_t a) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_complement(uint32_t a) {
     int32_t arg = (int32_t)a;
 
     return (uint32_t)(~arg);
 }
 
-static inline uint32_t lean_int32_abs(uint32_t a) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int32_abs(uint32_t a) {
     // do not cast to `int32_t` to negate, as there underflow is undefined behavior
     return (int32_t)a < 0 ? -a : a;
 }
 
-static inline uint8_t lean_int32_dec_eq(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int32_dec_eq(uint32_t a1, uint32_t a2) {
     int32_t lhs = (int32_t)a1;
     int32_t rhs = (int32_t)a2;
 
     return lhs == rhs;
 }
 
-static inline uint8_t lean_int32_dec_lt(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int32_dec_lt(uint32_t a1, uint32_t a2) {
     int32_t lhs = (int32_t)a1;
     int32_t rhs = (int32_t)a2;
 
     return lhs < rhs;
 }
 
-static inline uint8_t lean_int32_dec_le(uint32_t a1, uint32_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int32_dec_le(uint32_t a1, uint32_t a2) {
     int32_t lhs = (int32_t)a1;
     int32_t rhs = (int32_t)a2;
 
@@ -2917,14 +2973,14 @@ static inline uint8_t lean_int32_dec_le(uint32_t a1, uint32_t a2) {
 }
 
 /* Int32 -> other */
-static inline uint8_t lean_int32_to_int8(uint32_t a) { return (uint8_t)(int8_t)(int32_t)a; }
-static inline uint16_t lean_int32_to_int16(uint32_t a) { return (uint16_t)(int16_t)(int32_t)a; }
-static inline uint64_t lean_int32_to_int64(uint32_t a) { return (uint64_t)(int64_t)(int32_t)a; }
-static inline size_t lean_int32_to_isize(uint32_t a) { return (size_t)(ptrdiff_t)(int32_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int32_to_int8(uint32_t a) { return (uint8_t)(int8_t)(int32_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int32_to_int16(uint32_t a) { return (uint16_t)(int16_t)(int32_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int32_to_int64(uint32_t a) { return (uint64_t)(int64_t)(int32_t)a; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_int32_to_isize(uint32_t a) { return (size_t)(ptrdiff_t)(int32_t)a; }
 
 /* Int64 */
 LEAN_EXPORT int64_t lean_int64_of_big_int(b_lean_obj_arg a);
-static inline uint64_t lean_int64_of_int(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_of_int(b_lean_obj_arg a) {
     int64_t res;
 
     if (lean_is_scalar(a)) {
@@ -2936,7 +2992,7 @@ static inline uint64_t lean_int64_of_int(b_lean_obj_arg a) {
     return (uint64_t)res;
 }
 
-static inline uint64_t lean_int64_of_nat(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_of_nat(b_lean_obj_arg a) {
     int64_t res;
 
     if (lean_is_scalar(a)) {
@@ -2948,32 +3004,32 @@ static inline uint64_t lean_int64_of_nat(b_lean_obj_arg a) {
     return (uint64_t)res;
 }
 
-static inline lean_obj_res lean_int64_to_int_sint(uint64_t a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_int64_to_int_sint(uint64_t a) {
     int64_t arg = (int64_t)a;
     return lean_int64_to_int(arg);
 }
 
-static inline uint64_t lean_int64_neg(uint64_t a) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_neg(uint64_t a) {
     // do not cast to `int64_t`, as there underflow is undefined behavior
     return -a;
 }
 
-static inline uint64_t lean_int64_add(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_add(uint64_t a1, uint64_t a2) {
     // do not cast to `int64_t`, as there overflow is undefined behavior
     return a1 + a2;
 }
 
-static inline uint64_t lean_int64_sub(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_sub(uint64_t a1, uint64_t a2) {
     // do not cast to `int64_t`, as there overflow is undefined behavior
     return a1 - a2;
 }
 
-static inline uint64_t lean_int64_mul(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_mul(uint64_t a1, uint64_t a2) {
     // do not cast to `int64_t`, as there overflow is undefined behavior
     return 1U * a1 * a2;
 }
 
-static inline uint64_t lean_int64_div(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_div(uint64_t a1, uint64_t a2) {
     int64_t lhs = (int64_t)a1;
     int64_t rhs = (int64_t)a2;
     if (rhs == 0) return 0;
@@ -2982,7 +3038,7 @@ static inline uint64_t lean_int64_div(uint64_t a1, uint64_t a2) {
     return (uint64_t)(lhs / rhs);
 }
 
-static inline uint64_t lean_int64_mod(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_mod(uint64_t a1, uint64_t a2) {
     int64_t lhs = (int64_t)a1;
     int64_t rhs = (int64_t)a2;
     if (rhs == 0) return (uint64_t)lhs;
@@ -2991,67 +3047,67 @@ static inline uint64_t lean_int64_mod(uint64_t a1, uint64_t a2) {
     return (uint64_t)(lhs % rhs);
 }
 
-static inline uint64_t lean_int64_land(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_land(uint64_t a1, uint64_t a2) {
     int64_t lhs = (int64_t)a1;
     int64_t rhs = (int64_t)a2;
 
     return (uint64_t)(lhs & rhs);
 }
 
-static inline uint64_t lean_int64_lor(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_lor(uint64_t a1, uint64_t a2) {
     int64_t lhs = (int64_t)a1;
     int64_t rhs = (int64_t)a2;
 
     return (uint64_t)(lhs | rhs);
 }
 
-static inline uint64_t lean_int64_xor(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_xor(uint64_t a1, uint64_t a2) {
     int64_t lhs = (int64_t)a1;
     int64_t rhs = (int64_t)a2;
 
     return (uint64_t)(lhs ^ rhs);
 }
 
-static inline uint64_t lean_int64_shift_right(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_shift_right(uint64_t a1, uint64_t a2) {
     int64_t lhs = (int64_t)a1;
     int64_t rhs = (((int64_t)a2 % 64) + 64) % 64; // this is smod 64
 
     return (uint64_t)(lhs >> rhs);
 }
 
-static inline uint64_t lean_int64_shift_left(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_shift_left(uint64_t a1, uint64_t a2) {
     int64_t rhs = (((int64_t)a2 % 64) + 64) % 64; // this is smod 64
 
     // do not cast to `int64_t`, as there negative `a1` is undefined behavior
     return a1 << (uint64_t)rhs;
 }
 
-static inline uint64_t lean_int64_complement(uint64_t a) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_complement(uint64_t a) {
     int64_t arg = (int64_t)a;
 
     return (uint64_t)(~arg);
 }
 
-static inline uint64_t lean_int64_abs(uint64_t a) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_int64_abs(uint64_t a) {
     // do not cast to `int32_t` to negate, as there underflow is undefined behavior
     return (int64_t)a < 0 ? -a : a;
 }
 
-static inline uint8_t lean_int64_dec_eq(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int64_dec_eq(uint64_t a1, uint64_t a2) {
     int64_t lhs = (int64_t)a1;
     int64_t rhs = (int64_t)a2;
 
     return lhs == rhs;
 }
 
-static inline uint8_t lean_int64_dec_lt(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int64_dec_lt(uint64_t a1, uint64_t a2) {
     int64_t lhs = (int64_t)a1;
     int64_t rhs = (int64_t)a2;
 
     return lhs < rhs;
 }
 
-static inline uint8_t lean_int64_dec_le(uint64_t a1, uint64_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int64_dec_le(uint64_t a1, uint64_t a2) {
     int64_t lhs = (int64_t)a1;
     int64_t rhs = (int64_t)a2;
 
@@ -3059,14 +3115,14 @@ static inline uint8_t lean_int64_dec_le(uint64_t a1, uint64_t a2) {
 }
 
 /* Int64 -> other */
-static inline uint8_t lean_int64_to_int8(uint64_t a) { return (uint8_t)(int8_t)(int64_t)a; }
-static inline uint16_t lean_int64_to_int16(uint64_t a) { return (uint16_t)(int16_t)(int64_t)a; }
-static inline uint32_t lean_int64_to_int32(uint64_t a) { return (uint32_t)(int32_t)(int64_t)a; }
-static inline size_t lean_int64_to_isize(uint64_t a) { return (size_t)(ptrdiff_t)(int64_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_int64_to_int8(uint64_t a) { return (uint8_t)(int8_t)(int64_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_int64_to_int16(uint64_t a) { return (uint16_t)(int16_t)(int64_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_int64_to_int32(uint64_t a) { return (uint32_t)(int32_t)(int64_t)a; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_int64_to_isize(uint64_t a) { return (size_t)(ptrdiff_t)(int64_t)a; }
 
 /* ISize */
 LEAN_EXPORT ptrdiff_t lean_isize_of_big_int(b_lean_obj_arg a);
-static inline size_t lean_isize_of_int(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_of_int(b_lean_obj_arg a) {
     ptrdiff_t res;
 
     if (lean_is_scalar(a)) {
@@ -3078,7 +3134,7 @@ static inline size_t lean_isize_of_int(b_lean_obj_arg a) {
     return (size_t)res;
 }
 
-static inline size_t lean_isize_of_nat(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_of_nat(b_lean_obj_arg a) {
     ptrdiff_t res;
 
     if (lean_is_scalar(a)) {
@@ -3090,32 +3146,32 @@ static inline size_t lean_isize_of_nat(b_lean_obj_arg a) {
     return (size_t)res;
 }
 
-static inline lean_obj_res lean_isize_to_int(size_t a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_isize_to_int(size_t a) {
     ptrdiff_t arg = (ptrdiff_t)a;
     return lean_int64_to_int((int64_t)arg);
 }
 
-static inline size_t lean_isize_neg(size_t a) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_neg(size_t a) {
     // do not cast to `ptrdiff_t`, as there underflow is undefined behavior
     return -a;
 }
 
-static inline size_t lean_isize_add(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_add(size_t a1, size_t a2) {
     // do not cast to `ptrdiff_t`, as there overflow is undefined behavior
     return a1 + a2;
 }
 
-static inline size_t lean_isize_sub(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_sub(size_t a1, size_t a2) {
     // do not cast to `ptrdiff_t`, as there overflow is undefined behavior
     return a1 - a2;
 }
 
-static inline size_t lean_isize_mul(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_mul(size_t a1, size_t a2) {
     // do not cast to `ptrdiff_t`, as there overflow is undefined behavior
     return 1U * a1 * a2;
 }
 
-static inline size_t lean_isize_div(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_div(size_t a1, size_t a2) {
     ptrdiff_t lhs = (ptrdiff_t)a1;
     ptrdiff_t rhs = (ptrdiff_t)a2;
     if (rhs == 0) return 0;
@@ -3124,7 +3180,7 @@ static inline size_t lean_isize_div(size_t a1, size_t a2) {
     return (size_t)(lhs / rhs);
 }
 
-static inline size_t lean_isize_mod(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_mod(size_t a1, size_t a2) {
     ptrdiff_t lhs = (ptrdiff_t)a1;
     ptrdiff_t rhs = (ptrdiff_t)a2;
     if (rhs == 0) return (size_t)lhs;
@@ -3133,28 +3189,28 @@ static inline size_t lean_isize_mod(size_t a1, size_t a2) {
     return (size_t)(lhs % rhs);
 }
 
-static inline size_t lean_isize_land(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_land(size_t a1, size_t a2) {
     ptrdiff_t lhs = (ptrdiff_t)a1;
     ptrdiff_t rhs = (ptrdiff_t)a2;
 
     return (size_t)(lhs & rhs);
 }
 
-static inline size_t lean_isize_lor(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_lor(size_t a1, size_t a2) {
     ptrdiff_t lhs = (ptrdiff_t)a1;
     ptrdiff_t rhs = (ptrdiff_t)a2;
 
     return (size_t)(lhs | rhs);
 }
 
-static inline size_t lean_isize_xor(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_xor(size_t a1, size_t a2) {
     ptrdiff_t lhs = (ptrdiff_t)a1;
     ptrdiff_t rhs = (ptrdiff_t)a2;
 
     return (size_t)(lhs ^ rhs);
 }
 
-static inline size_t lean_isize_shift_right(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_shift_right(size_t a1, size_t a2) {
     ptrdiff_t lhs = (ptrdiff_t)a1;
     ptrdiff_t size = sizeof(ptrdiff_t) * 8;
     ptrdiff_t rhs = (((ptrdiff_t)a2 % size) + size) % size; // this is smod
@@ -3162,7 +3218,7 @@ static inline size_t lean_isize_shift_right(size_t a1, size_t a2) {
     return (size_t)(lhs >> rhs);
 }
 
-static inline size_t lean_isize_shift_left(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_shift_left(size_t a1, size_t a2) {
     ptrdiff_t size = sizeof(ptrdiff_t) * 8;
     ptrdiff_t rhs = (((ptrdiff_t)a2 % size) + size) % size; // this is smod
 
@@ -3170,32 +3226,32 @@ static inline size_t lean_isize_shift_left(size_t a1, size_t a2) {
     return a1 << (size_t)rhs;
 }
 
-static inline size_t lean_isize_complement(size_t a) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_complement(size_t a) {
     ptrdiff_t arg = (ptrdiff_t)a;
 
     return (size_t)(~arg);
 }
 
-static inline size_t lean_isize_abs(size_t a) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_isize_abs(size_t a) {
     // do not cast to `ptrdiff_t` to negate, as there underflow is undefined behavior
     return (ptrdiff_t)a < 0 ? -a : a;
 }
 
-static inline uint8_t lean_isize_dec_eq(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_isize_dec_eq(size_t a1, size_t a2) {
     ptrdiff_t lhs = (ptrdiff_t)a1;
     ptrdiff_t rhs = (ptrdiff_t)a2;
 
     return lhs == rhs;
 }
 
-static inline uint8_t lean_isize_dec_lt(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_isize_dec_lt(size_t a1, size_t a2) {
     ptrdiff_t lhs = (ptrdiff_t)a1;
     ptrdiff_t rhs = (ptrdiff_t)a2;
 
     return lhs < rhs;
 }
 
-static inline uint8_t lean_isize_dec_le(size_t a1, size_t a2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_isize_dec_le(size_t a1, size_t a2) {
     ptrdiff_t lhs = (ptrdiff_t)a1;
     ptrdiff_t rhs = (ptrdiff_t)a2;
 
@@ -3203,10 +3259,10 @@ static inline uint8_t lean_isize_dec_le(size_t a1, size_t a2) {
 }
 
 /* ISize -> other */
-static inline uint8_t lean_isize_to_int8(size_t a) { return (uint8_t)(int8_t)(ptrdiff_t)a; }
-static inline uint16_t lean_isize_to_int16(size_t a) { return (uint16_t)(int16_t)(ptrdiff_t)a; }
-static inline uint32_t lean_isize_to_int32(size_t a) { return (uint32_t)(int32_t)(ptrdiff_t)a; }
-static inline uint64_t lean_isize_to_int64(size_t a) { return (uint64_t)(int64_t)(ptrdiff_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_isize_to_int8(size_t a) { return (uint8_t)(int8_t)(ptrdiff_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_isize_to_int16(size_t a) { return (uint16_t)(int16_t)(ptrdiff_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_isize_to_int32(size_t a) { return (uint32_t)(int32_t)(ptrdiff_t)a; }
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_isize_to_int64(size_t a) { return (uint64_t)(int64_t)(ptrdiff_t)a; }
 
 /* Float */
 
@@ -3228,7 +3284,7 @@ LEAN_EXPORT lean_obj_res lean_float32_frexp(float a);
 
 /* Boxing primitives */
 
-static inline lean_obj_res lean_box_uint32(uint32_t v) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_box_uint32(uint32_t v) {
     if (sizeof(void*) == 4) {
         /* 32-bit implementation */
         lean_obj_res r = lean_alloc_ctor(0, 0, sizeof(uint32_t));
@@ -3240,7 +3296,7 @@ static inline lean_obj_res lean_box_uint32(uint32_t v) {
     }
 }
 
-static inline unsigned lean_unbox_uint32(b_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR unsigned lean_unbox_uint32(b_lean_obj_arg o) {
     if (sizeof(void*) == 4) {
         /* 32-bit implementation */
         return lean_ctor_get_uint32(o, 0);
@@ -3250,23 +3306,23 @@ static inline unsigned lean_unbox_uint32(b_lean_obj_arg o) {
     }
 }
 
-static inline lean_obj_res lean_box_uint64(uint64_t v) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_box_uint64(uint64_t v) {
     lean_obj_res r = lean_alloc_ctor(0, 0, sizeof(uint64_t));
     lean_ctor_set_uint64(r, 0, v);
     return r;
 }
 
-static inline uint64_t lean_unbox_uint64(b_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_unbox_uint64(b_lean_obj_arg o) {
     return lean_ctor_get_uint64(o, 0);
 }
 
-static inline lean_obj_res lean_box_usize(size_t v) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_box_usize(size_t v) {
     lean_obj_res r = lean_alloc_ctor(0, 0, sizeof(size_t));
     lean_ctor_set_usize(r, 0, v);
     return r;
 }
 
-static inline size_t lean_unbox_usize(b_lean_obj_arg o) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_unbox_usize(b_lean_obj_arg o) {
     return lean_ctor_get_usize(o, 0);
 }
 
@@ -3301,19 +3357,19 @@ LEAN_EXPORT lean_object * lean_dbg_trace_if_shared(b_lean_obj_arg s, lean_obj_ar
 LEAN_EXPORT lean_obj_res lean_decode_io_error(int errnum, b_lean_obj_arg fname);
 LEAN_EXPORT lean_obj_res lean_decode_uv_error(int errnum, b_lean_obj_arg fname);
 
-static inline lean_obj_res lean_io_mk_world() { return lean_box(0); }
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_io_mk_world() { return lean_box(0); }
 
-static inline lean_obj_res lean_void_mk(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_void_mk(lean_obj_arg a) {
     lean_dec(a);
     return lean_box(0);
 }
 
-static inline bool lean_io_result_is_ok(b_lean_obj_arg r) { return lean_ptr_tag(r) == 0; }
-static inline bool lean_io_result_is_error(b_lean_obj_arg r) { return lean_ptr_tag(r) == 1; }
-static inline b_lean_obj_res lean_io_result_get_value(b_lean_obj_arg r) { assert(lean_io_result_is_ok(r)); return lean_ctor_get(r, 0); }
-static inline b_lean_obj_res lean_io_result_get_error(b_lean_obj_arg r) { assert(lean_io_result_is_error(r)); return lean_ctor_get(r, 0); }
+static inline LEAN_NO_SIMD_ATTR bool lean_io_result_is_ok(b_lean_obj_arg r) { return lean_ptr_tag(r) == 0; }
+static inline LEAN_NO_SIMD_ATTR bool lean_io_result_is_error(b_lean_obj_arg r) { return lean_ptr_tag(r) == 1; }
+static inline LEAN_NO_SIMD_ATTR b_lean_obj_res lean_io_result_get_value(b_lean_obj_arg r) { assert(lean_io_result_is_ok(r)); return lean_ctor_get(r, 0); }
+static inline LEAN_NO_SIMD_ATTR b_lean_obj_res lean_io_result_get_error(b_lean_obj_arg r) { assert(lean_io_result_is_error(r)); return lean_ctor_get(r, 0); }
 
-static inline lean_obj_res lean_io_result_take_value(lean_obj_arg r) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_io_result_take_value(lean_obj_arg r) {
     assert(lean_io_result_is_ok(r));
     lean_object* v = lean_ctor_get(r, 0);
     lean_inc(v);
@@ -3323,12 +3379,12 @@ static inline lean_obj_res lean_io_result_take_value(lean_obj_arg r) {
 
 LEAN_EXPORT void lean_io_result_show_error(b_lean_obj_arg r);
 LEAN_EXPORT void lean_io_mark_end_initialization(void);
-static inline lean_obj_res lean_io_result_mk_ok(lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_io_result_mk_ok(lean_obj_arg a) {
     lean_object * r = lean_alloc_ctor(0, 1, 0);
     lean_ctor_set(r, 0, a);
     return r;
 }
-static inline lean_obj_res lean_io_result_mk_error(lean_obj_arg e) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_io_result_mk_error(lean_obj_arg e) {
     lean_object * r = lean_alloc_ctor(1, 1, 0);
     lean_ctor_set(r, 0, e);
     return r;
@@ -3369,17 +3425,17 @@ LEAN_EXPORT lean_obj_res lean_st_ref_take(b_lean_obj_arg);
 LEAN_EXPORT lean_obj_res lean_st_ref_swap(b_lean_obj_arg, lean_obj_arg);
 
 /* pointer address unsafe primitive  */
-static inline size_t lean_ptr_addr(b_lean_obj_arg a) { return (size_t)a; }
+static inline LEAN_NO_SIMD_ATTR size_t lean_ptr_addr(b_lean_obj_arg a) { return (size_t)a; }
 
 /* Name primitives */
 LEAN_EXPORT uint8_t lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2);
 
-static inline uint64_t lean_name_hash_ptr(b_lean_obj_arg n) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_name_hash_ptr(b_lean_obj_arg n) {
     assert(!lean_is_scalar(n));
     return lean_ctor_get_uint64(n, sizeof(lean_object*)*2);
 }
 
-static inline uint64_t lean_name_hash(b_lean_obj_arg n) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_name_hash(b_lean_obj_arg n) {
     if (lean_is_scalar(n))
         return 1723;
     else
@@ -3719,15 +3775,15 @@ static inline float lean_float32_maximum_number(float a, float b) {
 }
 
 /* Efficient C implementations of defns used by the compiler */
-static inline size_t lean_hashmap_mk_idx(lean_obj_arg sz, uint64_t hash) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_hashmap_mk_idx(lean_obj_arg sz, uint64_t hash) {
     return (size_t)(hash & (lean_unbox(sz) - 1));
 }
 
-static inline size_t lean_hashset_mk_idx(lean_obj_arg sz, uint64_t hash) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_hashset_mk_idx(lean_obj_arg sz, uint64_t hash) {
     return (size_t)(hash & (lean_unbox(sz) - 1));
 }
 
-static inline uint64_t lean_expr_data(lean_obj_arg expr) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_expr_data(lean_obj_arg expr) {
     return lean_ctor_get_uint64(expr, lean_ctor_num_objs(expr)*sizeof(void*));
 }
 
@@ -3743,67 +3799,67 @@ static inline uint64_t lean_expr_data(lean_obj_arg expr) {
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #endif
 
-static inline lean_obj_res lean_get_max_ctor_num_objs(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_get_max_ctor_num_objs(lean_obj_arg _unit) {
     return lean_box(LEAN_MAX_CTOR_NUM_OBJS);
 }
 
-static inline lean_obj_res lean_get_max_ctor_scalars_size(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_get_max_ctor_scalars_size(lean_obj_arg _unit) {
     return lean_box(LEAN_MAX_CTOR_SCALARS_SIZE);
 }
 
-static inline lean_obj_res lean_get_usize_size(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_get_usize_size(lean_obj_arg _unit) {
     return lean_box(sizeof(size_t));
 }
 
-static inline lean_obj_res lean_get_max_ctor_tag(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_get_max_ctor_tag(lean_obj_arg _unit) {
     return lean_box(LeanMaxCtorTag);
 }
 
-static inline uint8_t lean_strict_or(uint8_t b1, uint8_t b2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_strict_or(uint8_t b1, uint8_t b2) {
     return b1 || b2;
 }
 
-static inline uint8_t lean_strict_and(uint8_t b1, uint8_t b2) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_strict_and(uint8_t b1, uint8_t b2) {
     return b1 && b2;
 }
 
-static inline lean_obj_res lean_version_get_major(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_version_get_major(lean_obj_arg _unit) {
     return lean_box(LEAN_VERSION_MAJOR);
 }
 
-static inline lean_obj_res lean_version_get_minor(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_version_get_minor(lean_obj_arg _unit) {
     return lean_box(LEAN_VERSION_MINOR);
 }
 
-static inline lean_obj_res lean_version_get_patch(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_version_get_patch(lean_obj_arg _unit) {
     return lean_box(LEAN_VERSION_PATCH);
 }
 
-static inline uint8_t lean_version_get_is_release(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_version_get_is_release(lean_obj_arg _unit) {
     return LEAN_VERSION_IS_RELEASE;
 }
 
-static inline lean_obj_res lean_version_get_special_desc(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_version_get_special_desc(lean_obj_arg _unit) {
     return lean_mk_string(LEAN_SPECIAL_VERSION_DESC);
 }
 
-static inline lean_obj_res lean_system_platform_target(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_system_platform_target(lean_obj_arg _unit) {
     return lean_mk_string(LEAN_PLATFORM_TARGET);
 }
 
-static inline uint8_t lean_internal_is_stage0(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_internal_is_stage0(lean_obj_arg _unit) {
     return LEAN_IS_STAGE0;
 }
 
-static inline lean_obj_res lean_nat_pred(b_lean_obj_arg n) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_nat_pred(b_lean_obj_arg n) {
     return lean_nat_sub(n, lean_box(1));
 }
 
-static inline lean_obj_res lean_manual_get_root(lean_obj_arg _unit) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_manual_get_root(lean_obj_arg _unit) {
     return lean_mk_string(LEAN_MANUAL_ROOT);
 }
 
-static inline lean_obj_res lean_runtime_hold(b_lean_obj_arg a) {
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_runtime_hold(b_lean_obj_arg a) {
     return lean_box(0);
 }
 
@@ -3824,7 +3880,7 @@ typedef struct {
 
 LEAN_EXPORT lean_object* lean_obj_once_cold(lean_object** loc, lean_once_cell_t* tok, lean_object* (*init)(void));
 
-static inline lean_object* lean_obj_once(lean_object** loc, lean_once_cell_t* tok, lean_object* (*init)(void)) {
+static inline LEAN_NO_SIMD_ATTR lean_object* lean_obj_once(lean_object** loc, lean_once_cell_t* tok, lean_object* (*init)(void)) {
     if (LEAN_LIKELY(tok->state == 1)) {
         return *loc;
     }
@@ -3833,7 +3889,7 @@ static inline lean_object* lean_obj_once(lean_object** loc, lean_once_cell_t* to
 
 LEAN_EXPORT uint8_t lean_uint8_once_cold(uint8_t* loc, lean_once_cell_t* tok, uint8_t (*init)(void));
 
-static inline uint8_t lean_uint8_once(uint8_t* loc, lean_once_cell_t* tok, uint8_t (*init)(void)) {
+static inline LEAN_NO_SIMD_ATTR uint8_t lean_uint8_once(uint8_t* loc, lean_once_cell_t* tok, uint8_t (*init)(void)) {
     if (LEAN_LIKELY(tok->state == 1)) {
         return *loc;
     }
@@ -3842,7 +3898,7 @@ static inline uint8_t lean_uint8_once(uint8_t* loc, lean_once_cell_t* tok, uint8
 
 LEAN_EXPORT uint16_t lean_uint16_once_cold(uint16_t* loc, lean_once_cell_t* tok, uint16_t (*init)(void));
 
-static inline uint16_t lean_uint16_once(uint16_t* loc, lean_once_cell_t* tok, uint16_t (*init)(void)) {
+static inline LEAN_NO_SIMD_ATTR uint16_t lean_uint16_once(uint16_t* loc, lean_once_cell_t* tok, uint16_t (*init)(void)) {
     if (LEAN_LIKELY(tok->state == 1)) {
         return *loc;
     }
@@ -3851,7 +3907,7 @@ static inline uint16_t lean_uint16_once(uint16_t* loc, lean_once_cell_t* tok, ui
 
 LEAN_EXPORT uint32_t lean_uint32_once_cold(uint32_t* loc, lean_once_cell_t* tok, uint32_t (*init)(void));
 
-static inline uint32_t lean_uint32_once(uint32_t* loc, lean_once_cell_t* tok, uint32_t (*init)(void)) {
+static inline LEAN_NO_SIMD_ATTR uint32_t lean_uint32_once(uint32_t* loc, lean_once_cell_t* tok, uint32_t (*init)(void)) {
     if (LEAN_LIKELY(tok->state == 1)) {
         return *loc;
     }
@@ -3860,7 +3916,7 @@ static inline uint32_t lean_uint32_once(uint32_t* loc, lean_once_cell_t* tok, ui
 
 LEAN_EXPORT uint64_t lean_uint64_once_cold(uint64_t* loc, lean_once_cell_t* tok, uint64_t (*init)(void));
 
-static inline uint64_t lean_uint64_once(uint64_t* loc, lean_once_cell_t* tok, uint64_t (*init)(void)) {
+static inline LEAN_NO_SIMD_ATTR uint64_t lean_uint64_once(uint64_t* loc, lean_once_cell_t* tok, uint64_t (*init)(void)) {
     if (LEAN_LIKELY(tok->state == 1)) {
         return *loc;
     }
@@ -3869,7 +3925,7 @@ static inline uint64_t lean_uint64_once(uint64_t* loc, lean_once_cell_t* tok, ui
 
 LEAN_EXPORT size_t lean_usize_once_cold(size_t* loc, lean_once_cell_t* tok, size_t (*init)(void));
 
-static inline size_t lean_usize_once(size_t* loc, lean_once_cell_t* tok, size_t (*init)(void)) {
+static inline LEAN_NO_SIMD_ATTR size_t lean_usize_once(size_t* loc, lean_once_cell_t* tok, size_t (*init)(void)) {
     if (LEAN_LIKELY(tok->state == 1)) {
         return *loc;
     }
