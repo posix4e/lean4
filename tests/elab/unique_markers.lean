@@ -100,3 +100,51 @@ def tracedUnread (n : Nat) : BaseIO Nat := do
   let b ← newBuf 8
   let b := dbgTraceIfShared (toString n) b
   return (setB b 0 1).size
+
+/-!
+A marker's tag is read back by the binder's name. A parameter whose name could be taken for
+something else in a tag is tagged by its position instead: one named `result` (the tag of the
+function's result), one with a character of the tag's syntax in its name, and one that shares its
+name with another parameter. Before, sharing a value passed to a `@*` parameter named `result`
+was accepted.
+-/
+@[noinline] def mkB (n : Nat) : @* ByteArray := (ByteArray.emptyWithCapacity n).push 0
+
+@[inline] def setR (result : @* ByteArray) (v : UInt8) : ByteArray := result.push v
+
+/--
+error: `setR` needs `argument 1` unique (`@*`), but in `namedResult` the value passed may have another reference
+-/
+#guard_msgs in
+def namedResult (n : Nat) : Nat :=
+  let b := mkB n
+  let b1 := setR b 1
+  b1.size + b.size
+
+@[inline] def setH («x#1» : @* ByteArray) (v : UInt8) : @* ByteArray := «x#1».push v
+
+/--
+error: `setH` needs `argument 1` unique (`@*`), but in `namedWithHash` the value passed may have another reference
+---
+error: the result of `setH` is declared unique (`@*`), but in `namedWithHash` it may have another reference
+-/
+#guard_msgs in
+def namedWithHash (n : Nat) : Nat :=
+  let b := mkB n
+  let b1 := setH b 1
+  b1.size + b.size
+
+set_option linter.unusedVariables false in
+@[inline] def setTwo (b : ByteArray) (b : @* ByteArray) (v : UInt8) : @* ByteArray := b.push v
+
+/--
+error: `setTwo` needs `argument 2` unique (`@*`), but in `namedTwice` the value passed may have another reference
+---
+error: the result of `setTwo` is declared unique (`@*`), but in `namedTwice` it may have another reference
+-/
+#guard_msgs in
+def namedTwice (n : Nat) : Nat :=
+  let a := mkB n
+  let b := mkB n
+  let b1 := setTwo a b 1
+  b1.size + b.size

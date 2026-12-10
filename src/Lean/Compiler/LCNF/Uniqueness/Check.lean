@@ -490,7 +490,7 @@ private def callKnown (x : FVarId) (f : Name) (c : Contract) (args : Array (Arg 
     else if ts.mark == .cond then
       condOk := false
     else
-      addError (callee? := f) (passed? := args[i]) s!"`{f}` needs `{binderLabel c.binderNames[i]! i}` unique (`@*`), but in `{root}` the value passed may have another reference"
+      addError (callee? := f) (passed? := args[i]) s!"`{f}` needs `{binderLabel c.binderNames[i]! i c.binderNames}` unique (`@*`), but in `{root}` the value passed may have another reference"
   let mut bound : Array (Nat × Shape) := #[]
   for h : i in *...args.size do
     let ts := c.params[i]!

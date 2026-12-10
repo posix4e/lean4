@@ -29,9 +29,18 @@ public section
 
 namespace Lean.Compiler.LCNF.Uniqueness
 
-/-- How a binder is named in messages and marker tags. -/
-def binderLabel (binder : Name) (index : Nat) : String :=
-  if binder.isAnonymous || binder.hasMacroScopes then s!"argument {index + 1}" else toString binder
+/--
+How a binder is named in messages and marker tags. A tag is read back by name, so a name that
+could be taken for something else there is replaced by the binder's position: `result` (the tag of
+the declaration's result), a name with a character the tag's syntax uses, and a name that another
+binder of the same declaration (`binders`) also has.
+-/
+def binderLabel (binder : Name) (index : Nat) (binders : Array Name := #[]) : String :=
+  let s := toString binder
+  let ownName := !binder.isAnonymous && !binder.hasMacroScopes && s != "result"
+    && !(s.any fun c => c == '#' || c == '/' || c == ' ')
+    && (binders.filter (· == binder)).size ≤ 1
+  if ownName then s else s!"argument {index + 1}"
 
 structure Tag where
   decl : Name
@@ -72,7 +81,7 @@ def shape? (t : Tag) : CoreM (Option TShape) := do
   let some c ← getContract? t.decl | return none
   let ts? := if t.label == "result" then some c.result else
     c.params.size.fold (init := none) fun i _ acc =>
-      if binderLabel c.binderNames[i]! i == t.label then some c.params[i]! else acc
+      if binderLabel c.binderNames[i]! i c.binderNames == t.label then some c.params[i]! else acc
   return ts?.map fun ts => t.path.foldl (init := ts) fun ts i =>
     match ts with
     | .node _ kids => kids[i]?.getD .plain
