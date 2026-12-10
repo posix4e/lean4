@@ -31,7 +31,12 @@ Runs at the end of the `.mono` phase (right after `Uniqueness.checkAndStrip` and
 2. Runs fail-closed constant-time taint analysis on every `@[secret]` function (following
    compiler-synthesized batch/loop helpers to fixed point), rejecting secret control-flow splits,
    division/remainder, floating-point ops, `Nat`/`Int` bignum ops on secrets, secret shift counts,
-   secret memory indexing, and calls to non-`@[secret]` functions with secret arguments.
+   secret memory indexing, calls to non-`@[secret]` functions with secret arguments, and `@pub`
+   results that are neither public nor declassified.
+   Every other function of a checked batch that mentions a `@[secret]` type gets the same analysis
+   with a narrower notion of secret: a value of a `@[secret]` type is an opaque handle it may pass
+   on, and what it reads out of one (a field, a `SecretBuffer` byte or verdict) is secret and must
+   not reach a branch, a variable-time operation, a non-`@[secret]` callee, or its own result.
 3. Strips `lcDeclassify` (and `lcDeclassify._redArg`) into `CT.barrier64` on fixed-width words (or
    identity substitution after barrier).
 -/
@@ -267,6 +272,11 @@ where
 
 private structure Ctx where
   root : Name
+  /--
+  `false` when `root` is not `@[secret]`: taint then starts only where the contents of a
+  `@[secret]` value are read, and values of `@[secret]` types themselves stay public handles.
+  -/
+  secretMode : Bool := true
   batch : Array (Decl .pure)
   inHelper? : Option Name := none
   stack : List Name := []
@@ -291,8 +301,31 @@ private abbrev CheckM := ReaderT Ctx <| StateRefT St CompilerM
 private def addError (msg : String) : CheckM Unit :=
   modify fun s => if s.errors.contains msg then s else { s with errors := s.errors.push msg }
 
+/--
+Reports that the function being checked does `what`. `secretHint` is the advice for a `@[secret]`
+function; any other function is told to become `@[secret]` or declassify.
+-/
+private def addViolation (what : String) (secretHint : String := "") : CheckM Unit := do
+  let ctx ← read
+  if ctx.secretMode then
+    addError s!"`@[secret]` function `{ctx.root}` {what}{secretHint}"
+  else
+    addError s!"function `{ctx.root}` {what}; mark `{ctx.root}` as `@[secret]` or use explicit `declassify%`"
+
+/-- Taint of a value the analysis knows nothing about. -/
+private def unknownTaint : CheckM Taint :=
+  return if (← read).secretMode then .sec else .pub
+
 private def taintOf (x : FVarId) : CheckM Taint := do
-  return ((← get).taints.get? x).getD .sec
+  match (← get).taints.get? x with
+  | some t => return t
+  | none => unknownTaint
+
+/-- Whether a value of mono type `type` is a `@[secret]` object rather than data read out of one. -/
+private def isSecretHandleType (env : Environment) (type : Expr) : Bool :=
+  match type.getAppFn with
+  | .const n _ => isSecretTypeOrBuf env n
+  | _ => false
 
 private def bindTaint (x : FVarId) (t : Taint) : CheckM Unit :=
   modify fun s => { s with taints := s.taints.insert x t }
@@ -336,7 +369,7 @@ private def findSynthesizedHelper? (f : Name) : CheckM (Option (Decl .pure × Bo
 mutual
 
 private partial def evalLet (ldecl : LetDecl .pure) (tail : Bool) : CheckM (Option Taint) := do
-  let root := (← read).root
+  let secretMode := (← read).secretMode
   let env ← getEnv
   match ldecl.value with
   | .lit (.str s) =>
@@ -344,18 +377,20 @@ private partial def evalLet (ldecl : LetDecl .pure) (tail : Bool) : CheckM (Opti
     return some .pub
   | .lit _ | .erased =>
     return some .pub
-  | .proj _ idx s =>
+  | .proj typeName idx s =>
+    if !secretMode && isSecretTypeOrBuf env typeName then
+      return some .sec
     return some ((← taintOf s).field idx)
   | .fvar f args =>
     if args.isEmpty then
       return some (← taintOf f)
     if (← taintOf f).anySec then
-      addError s!"`@[secret]` function `{root}` performs an indirect call through a secret function value"
+      addViolation "performs an indirect call through a secret function value"
     let argTaints ← args.mapM argTaint
     if argTaints.any Taint.anySec then
-      addError s!"`@[secret]` function `{root}` passes a secret value to an indirect closure call"
+      addViolation "passes a secret value to an indirect closure call"
       return some .sec
-    return some (if exprMentionsSecretType env ldecl.type then .sec else .pub)
+    return some (if secretMode && exprMentionsSecretType env ldecl.type then .sec else .pub)
   | .const f _ args =>
     if isDeclassifyConst f then
       return some .pub
@@ -366,7 +401,7 @@ private partial def evalLet (ldecl : LetDecl .pure) (tail : Bool) : CheckM (Opti
             return some (← argTaint valArg)
       let argTaints ← args.mapM argTaint
       if argTaints.any Taint.anySec then
-        addError s!"`@[secret]` function `{root}` calls non-`@[secret]` function `{f}` with a secret argument"
+        addViolation s!"calls non-`@[secret]` function `{f}` with a secret argument"
         return some .sec
       return some .pub
     if let some (.ctorInfo ctor) := env.find? f then
@@ -376,18 +411,20 @@ private partial def evalLet (ldecl : LetDecl .pure) (tail : Bool) : CheckM (Opti
     if isDivModPrim f then
       let argTaints ← args.mapM argTaint
       if argTaints.any Taint.anySec then
-        addError s!"`@[secret]` function `{root}` uses variable-latency division/remainder `{f}` on a secret value"
+        addViolation s!"uses variable-latency division/remainder `{f}` on a secret value"
         return some .sec
       return some .pub
     if isFloatPrim f then
-      addError s!"`@[secret]` function `{root}` uses floating-point operation `{f}`, which is not constant-time"
+      if !secretMode && !(← args.mapM argTaint).any Taint.anySec then
+        return some .pub
+      addViolation s!"uses floating-point operation `{f}`, which is not constant-time"
       return some .sec
     if isFixedWidthShiftPrim f then
       let countSec ← match args[1]? with
         | some a => pure (← argTaint a).anySec
         | none => pure false
       if countSec then
-        addError s!"`@[secret]` function `{root}` shifts by a secret shift count in `{f}`; shift amounts must be public"
+        addViolation s!"shifts by a secret shift count in `{f}`" "; shift amounts must be public"
         return some .sec
       let valSec ← match args[0]? with
         | some a => pure (← argTaint a).anySec
@@ -400,20 +437,20 @@ private partial def evalLet (ldecl : LetDecl .pure) (tail : Bool) : CheckM (Opti
           if (← argTaint a).anySec then
             badIdx := true
       if badIdx then
-        addError s!"`@[secret]` function `{root}` indexes memory (`{f}`) with a secret index"
+        addViolation s!"indexes memory (`{f}`) with a secret index"
         return some .sec
       if f == ``SecretBuffer.uget || f == ``SecretBuffer.uset then
         return some .sec
       let argTaints ← args.mapM argTaint
       let anyArgSec := argTaints.any Taint.anySec
       if isMutWrite && anyArgSec then
-        addError s!"`@[secret]` function `{root}` writes secret data into variable-capacity container via `{f}`; use `SecretBuffer` instead"
+        addViolation s!"writes secret data into variable-capacity container via `{f}`" "; use `SecretBuffer` instead"
         return some .sec
       return some (if anyArgSec then .sec else .pub)
     if isBignumPrim f then
       let argTaints ← args.mapM argTaint
       if argTaints.any Taint.anySec then
-        addError s!"`@[secret]` function `{root}` uses arbitrary-precision `Nat`/`Int` operation `{f}` on a secret value; use fixed-width `UInt64`/`USize` arithmetic instead"
+        addViolation s!"uses arbitrary-precision `Nat`/`Int` operation `{f}` on a secret value" "; use fixed-width `UInt64`/`USize` arithmetic instead"
         return some .sec
       return some .pub
     if isSafeCTScalarPrim f then
@@ -426,25 +463,32 @@ private partial def evalLet (ldecl : LetDecl .pure) (tail : Bool) : CheckM (Opti
         if (sig?.bind (·.paramPub[i]?)).getD false && argTaints[i].anySec then
           let pName := (sig?.bind (·.paramNames[i]?)).getD .anonymous
           let pLabel := if pName.isAnonymous || pName.isInternal then s!"parameter #{i + 1}" else s!"`{pName}`"
-          addError s!"`@[secret]` function `{root}` passes a secret value to `@pub` {pLabel} of `{f}`"
+          addViolation s!"passes a secret value to `@pub` {pLabel} of `{f}`"
       if (sig?.map (·.resultPub)).getD false || secretPubResultExt.isTagged env f then
         return some .pub
-      if f == ``SecretBuffer.alloc || f == ``SecretBuffer.ctEq then
+      if f == ``SecretBuffer.ctEq then
         return some .sec
+      if f == ``SecretBuffer.alloc then
+        return some (← unknownTaint)
       if isBuiltinSecretFn f then
         return some (if argTaints.any Taint.anySec then .sec else .pub)
-      if exprMentionsSecretType env ldecl.type || argTaints.any Taint.anySec || args.isEmpty then
+      if argTaints.any Taint.anySec then
+        return some .sec
+      if secretMode && (exprMentionsSecretType env ldecl.type || args.isEmpty) then
         return some .sec
       return some .pub
     if let some (hdecl, inBatch) ← findSynthesizedHelper? f then
-      if inBatch then
+      if inBatch && secretMode then
         modify fun s => { s with taggedHelpers := s.taggedHelpers.insert hdecl.name }
       return ← callHelper hdecl args tail
     let argTaints ← args.mapM argTaint
     if argTaints.any Taint.anySec then
-      addError s!"`@[secret]` function `{root}` calls non-`@[secret]` function `{f}` with a secret argument"
+      addViolation s!"calls non-`@[secret]` function `{f}` with a secret argument"
       return some .sec
-    return some (if exprMentionsSecretType env ldecl.type then .sec else .pub)
+    if secretMode then
+      return some (if exprMentionsSecretType env ldecl.type then .sec else .pub)
+    let readsSecret := (env.getProjectionFnInfo? f).any fun info => isSecretCtor env info.ctorName
+    return some (if readsSecret then .sec else .pub)
 
 private partial def callHelper (hdecl : Decl .pure) (args : Array (Arg .pure)) (tail : Bool) :
     CheckM (Option Taint) := do
@@ -454,13 +498,14 @@ private partial def callHelper (hdecl : Decl .pure) (args : Array (Arg .pure)) (
   let h := hdecl.name
   let argTaints ← args.mapM fun a => return Taint.capDepth 4 (← argTaint a)
   if args.size != hdecl.params.size then
-    -- Partial/over application of a lifted helper: analyze fail-closed with `.sec` for missing params.
+    -- Partial/over application of a lifted helper: missing params are analyzed as unknown values.
     let ctx ← read
     if ctx.stack.contains h then
       return some .sec
     let saved ← get
+    let unknown ← unknownTaint
     for idx in *...hdecl.params.size do
-      let t := if idx < argTaints.size then argTaints[idx]! else .sec
+      let t := if idx < argTaints.size then argTaints[idx]! else unknown
       bindTaint hdecl.params[idx]!.fvarId t
     withReader (fun c => { c with inHelper? := some h, stack := h :: c.stack }) do
       walkCode body
@@ -481,6 +526,7 @@ private partial def callHelper (hdecl : Decl .pure) (args : Array (Arg .pure)) (
     modify fun s => { s with helperAsked := s.helperAsked.insert h }
     return (← get).helperResults.find? h
   let saved ← get
+  let unknown ← unknownTaint
   let mut entry := argTaints
   let mut result? : Option Taint := none
   repeat
@@ -495,7 +541,7 @@ private partial def callHelper (hdecl : Decl .pure) (args : Array (Arg .pure)) (
       helperAsked := saved.helperAsked.erase h
       helperExits := #[] }
     for idx in *...hdecl.params.size do
-      bindTaint hdecl.params[idx]!.fvarId (entry[idx]?.getD .sec)
+      bindTaint hdecl.params[idx]!.fvarId (entry[idx]?.getD unknown)
     withReader (fun c => { c with inHelper? := some h, stack := h :: c.stack }) do
       walkCode body
     let st ← get
@@ -530,12 +576,14 @@ private partial def walkCode (code : Code .pure) : CheckM Unit := do
       | .return y => y == ldecl.fvarId
       | _ => false
     let some t ← evalLet ldecl tail | return
-    bindTaint ldecl.fvarId t
+    let isHandle := !(← read).secretMode && isSecretHandleType (← getEnv) ldecl.type
+    bindTaint ldecl.fvarId (if isHandle then .pub else t)
     walkCode k
   | .fun fdecl k =>
     let saved ← get
+    let unknown ← unknownTaint
     for p in fdecl.params do
-      bindTaint p.fvarId (if p.type.isErased then .pub else .sec)
+      bindTaint p.fvarId (if p.type.isErased then .pub else unknown)
     withReader (fun c => { c with inHelper? := some fdecl.binderName }) do
       walkCode fdecl.value
     let st ← get
@@ -568,15 +616,17 @@ private partial def walkCode (code : Code .pure) : CheckM Unit := do
         jpTaints := s.jpTaints.insert j merged
         jpReached := s.jpReached.insert j }
   | .cases c =>
-    let discrTaint ← taintOf c.discr
+    let env ← getEnv
+    let readsSecret := !(← read).secretMode && isSecretTypeOrBuf env c.typeName
+    let discrTaint ← if readsSecret then pure .sec else taintOf c.discr
     let secretBranch := c.alts.size > 1 && discrTaint.isTagSec
     if secretBranch then
-      let root := (← read).root
       let vname ← describeFVar c.discr
+      let hint := "; use `CT.select64` / `CT.mask64` or explicit `declassify%`"
       if vname == "<expr>" then
-        addError s!"`@[secret]` function `{root}` branches on a secret value; use `CT.select64` / `CT.mask64` or explicit `declassify%`"
+        addViolation "branches on a secret value" hint
       else
-        addError s!"`@[secret]` function `{root}` branches on secret value `{vname}`; use `CT.select64` / `CT.mask64` or explicit `declassify%`"
+        addViolation s!"branches on secret value `{vname}`" hint
     let savedTaints := (← get).taints
     for alt in c.alts do
       modify fun s => { s with taints := savedTaints }
@@ -585,6 +635,7 @@ private partial def walkCode (code : Code .pure) : CheckM Unit := do
         for h : j in *...params.size do
           let ft :=
             if params[j].type.isErased then .pub
+            else if readsSecret && isSecretHandleType env params[j].type then .pub
             else if secretBranch then .sec
             else discrTaint.field j
           bindTaint params[j].fvarId ft
@@ -614,12 +665,30 @@ private def checkSecretFn (decl : Decl .pure) (batch : Array (Decl .pure)) :
   let ctx : Ctx := { root := decl.name, batch }
   let (_, st) ← (walkCode code).run ctx |>.run { taints := initTaints }
   let env ← getEnv
+  let mut errors := st.errors
+  if (sig?.map (·.resultMarkedPub)).getD false && st.topExits.any (·.anySec) then
+    errors := errors.push s!"`@[secret]` function `{decl.name}` returns a secret value as its `@pub` result; use explicit `declassify%` if the release is intended"
   let resultIsPub :=
-    st.errors.isEmpty &&
+    errors.isEmpty &&
     !st.topExits.isEmpty &&
     st.topExits.all (!·.anySec) &&
     !exprMentionsSecretType env decl.type.getForallBody
-  return (st.errors, st.taggedHelpers, resultIsPub)
+  return (errors, st.taggedHelpers, resultIsPub)
+
+/-- Analyzes a function that is not `@[secret]`. -/
+private def checkSecretReader (decl : Decl .pure) (batch : Array (Decl .pure)) :
+    CompilerM (Array String) := do
+  let .code code := decl.value | return #[]
+  let mut initTaints : FVarIdMap Taint := {}
+  for p in decl.params do
+    initTaints := initTaints.insert p.fvarId .pub
+  let ctx : Ctx := { root := decl.name, batch, secretMode := false }
+  let (_, st) ← (walkCode code).run ctx |>.run { taints := initTaints }
+  let mut errors := st.errors
+  -- Callers treat the result as public unless it is itself a `@[secret]` handle.
+  if st.topExits.any (·.anySec) then
+    errors := errors.push s!"function `{decl.name}` returns a value derived from a field of a `@[secret]` type; mark `{decl.name}` as `@[secret]` or use explicit `declassify%`"
+  return errors
 
 /-! ## Stripping `lcDeclassify` into `CT.barrier64` / identity -/
 
@@ -719,7 +788,8 @@ def needsSecretCheck (sccs : Array (Array (Decl .pure))) : CompilerM Bool := do
 
 /--
 Validates `@[secret]` heap-type `@*`/`@&` contracts, runs fail-closed constant-time taint analysis
-on `@[secret]` declarations (tagging compiler-synthesized batch helpers in `secretFnExt`), and
+on `@[secret]` declarations (tagging compiler-synthesized batch helpers in `secretFnExt`), checks
+that the other declarations mentioning `@[secret]` types do not use what they read out of one, and
 strips `lcDeclassify` markers.
 -/
 def checkAndStrip (sccs : Array (Array (Decl .pure))) :
@@ -744,6 +814,13 @@ def checkAndStrip (sccs : Array (Array (Decl .pure))) :
           allErrors := allErrors.push e
       for h in tagged do
         helpersToTag := helpersToTag.insert h
+  -- Synthesized helpers are judged where a user function calls them, with the taints of that call.
+  for decl in batch do
+    let env ← getEnv
+    if isUserCheckedDecl env decl.name && !isSecretFn env decl.name && declNeedsSecret env decl then
+      for e in (← checkSecretReader decl batch) do
+        unless allErrors.contains e do
+          allErrors := allErrors.push e
   for h in helpersToTag do
     modifyEnv (secretFnExt.tag · h)
   for e in allErrors do

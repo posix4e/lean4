@@ -351,3 +351,137 @@ error: `@[secret]` function `badCallNonSecret` calls non-`@[secret]` function `n
 @[secret]
 def badCallNonSecret (a : @& Fe) : UInt64 :=
   nonSecretHelper a.a0
+
+/-! ## Positive cases: justified `@pub` results -/
+
+/-! A `@pub` result released through `declassify%`. -/
+@[secret, noinline]
+def feIsZeroPub (a : @& Fe) : @pub Bool :=
+  let z := declassify% "is zero" (CT.isZero64 (a.a0 ||| a.a1 ||| a.a2 ||| a.a3))
+  z == 1
+
+/-! A `@pub` result computed only from a `@pub` parameter and constants. -/
+@[secret, noinline]
+def pubRound (x : UInt64) (n : @pub UInt64) : @pub UInt64 :=
+  let _ := CT.barrier64 x
+  (n + 7) &&& 0xFF
+
+/-! Branching on justified `@pub` results is public control flow. -/
+@[secret]
+def usePubResults (a : @& Fe) (k : UInt64) (n : @pub UInt64) : UInt64 :=
+  if feIsZeroPub a then
+    if pubRound k n == 0 then k else k + 1
+  else
+    k ^^^ 1
+
+/-! ## Positive cases: functions without `@[secret]` that never look inside a secret -/
+
+/-! Passing a borrowed secret on to a `@[secret]` function without projecting. -/
+def forwardFe (a : @& Fe) : Bool :=
+  feCtEq a a
+
+def forwardFeBranch (a b : @& Fe) (n : UInt64) : UInt64 :=
+  if feCtEq a b then n / 3 else n % 5
+
+/-! Building a secret from public words and handing it over. -/
+def buildAndSquare (x : UInt64) : @* Fe :=
+  feSqr (mkFe x 0 0 0)
+
+/-! Projecting and immediately declassifying. -/
+def peekLimbDeclassified (a : @& Fe) : Bool :=
+  declassify% "limb zero" (a.a0) == 0
+
+/-- info: true -/
+#guard_msgs in
+#eval forwardFe (mkFe 1 2 3 4)
+
+/-- info: 3 -/
+#guard_msgs in
+#eval forwardFeBranch (mkFe 1 2 3 4) (mkFe 1 2 3 4) 9
+
+/-- info: false -/
+#guard_msgs in
+#eval peekLimbDeclassified (mkFe 1 2 3 4)
+
+/-- info: true -/
+#guard_msgs in
+#eval feIsZeroPub (mkFe 0 0 0 0)
+
+/-! ## Negative case 8: a `@pub` result must be public or declassified -/
+
+/--
+error: `@[secret]` function `launder` returns a secret value as its `@pub` result; use explicit `declassify%` if the release is intended
+-/
+#guard_msgs in
+@[secret, noinline]
+def launder (x : UInt64) : @pub UInt64 :=
+  x
+
+@[secret]
+def leakViaLaunder (k : UInt64) : UInt64 :=
+  if launder k == 0 then 1 else 2
+
+/--
+error: `@[secret]` function `launderLimb` returns a secret value as its `@pub` result; use explicit `declassify%` if the release is intended
+-/
+#guard_msgs in
+@[secret, noinline]
+def launderLimb (a : @& Fe) (n : @pub UInt64) : @pub UInt64 :=
+  a.a0 + n
+
+/-! ## Negative case 9: fields of a `@[secret]` type are secret outside `@[secret]` functions too -/
+
+/--
+error: function `leakLimbEq` returns a value derived from a field of a `@[secret]` type; mark `leakLimbEq` as `@[secret]` or use explicit `declassify%`
+-/
+#guard_msgs in
+def leakLimbEq (a : @& Fe) : Bool :=
+  a.a0 == 0
+
+/--
+error: function `leakLimbBranch` branches on a secret value; mark `leakLimbBranch` as `@[secret]` or use explicit `declassify%`
+-/
+#guard_msgs in
+def leakLimbBranch (a : @& Fe) : UInt64 :=
+  if a.a1 == 7 then 1 else 2
+
+/--
+error: function `leakLimbDiv` uses variable-latency division/remainder `UInt64.div` on a secret value; mark `leakLimbDiv` as `@[secret]` or use explicit `declassify%`
+-/
+#guard_msgs in
+def leakLimbDiv (a : @& Fe) (n : UInt64) : @* Fe :=
+  mkFe (a.a0 / n) 0 0 0
+
+/--
+error: function `leakLimbIdx` uses arbitrary-precision `Nat`/`Int` operation `USize.toNat` on a secret value; mark `leakLimbIdx` as `@[secret]` or use explicit `declassify%`
+---
+error: function `leakLimbIdx` indexes memory (`Array.get!Internal`) with a secret index; mark `leakLimbIdx` as `@[secret]` or use explicit `declassify%`
+-/
+#guard_msgs in
+def leakLimbIdx (a : @& Fe) (xs : Array UInt64) : @* Fe :=
+  mkFe xs[a.a2.toUSize.toNat]! 0 0 0
+
+/--
+error: function `leakLimbCall` calls non-`@[secret]` function `nonSecretHelper` with a secret argument; mark `leakLimbCall` as `@[secret]` or use explicit `declassify%`
+-/
+#guard_msgs in
+def leakLimbCall (a : @& Fe) : @* Fe :=
+  mkFe (nonSecretHelper a.a3) 0 0 0
+
+/--
+error: function `leakBufByte` branches on a secret value; mark `leakBufByte` as `@[secret]` or use explicit `declassify%`
+-/
+#guard_msgs in
+def leakBufByte (b : @& SecretBuffer) : UInt64 :=
+  if SecretBuffer.uget b 0 == 0 then 1 else 2
+
+/-! The read is followed into the loop helper and reported at the user function. -/
+/--
+error: function `leakLimbLoop` returns a value derived from a field of a `@[secret]` type; mark `leakLimbLoop` as `@[secret]` or use explicit `declassify%`
+-/
+#guard_msgs in
+def leakLimbLoop (a : @& Fe) (n : Nat) : UInt64 := Id.run do
+  let mut acc := 0
+  for i in [:n] do
+    acc := acc + a.a0 + i.toUInt64
+  return acc
