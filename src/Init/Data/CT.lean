@@ -15,8 +15,12 @@ namespace CT
 /--
 Identity in the kernel (`rfl`); lowers to a register value barrier in C so upstream bitwise masks
 cannot be folded into secret-dependent branches.
+
+Each application stays where it is written: two barriers on the same value are not merged, and a
+barrier on a constant is not moved out of the function, so nothing built on one can be folded
+through it.
 -/
-@[extern "lean_ct_barrier_u64"]
+@[never_extract, extern "lean_ct_barrier_u64"]
 def barrier64 (x : UInt64) : UInt64 := x
 
 /--
@@ -79,8 +83,11 @@ and `0 : UInt64` otherwise.
 @[extern "lean_secret_buf_ct_eq", unique_prim]
 opaque ctEq (a b : @& SecretBuffer) : UInt64
 
-/-- Explicitly zeroizes and consumes uniquely owned `b` immediately. -/
+/--
+Zeroizes uniquely owned `b` in place and returns it. A buffer is also zeroized when its last
+reference is dropped, so a `wipe` whose result is not used changes nothing that can be observed.
+-/
 @[extern "lean_secret_buf_wipe", unique_prim]
-opaque wipe (b : @* SecretBuffer) : Unit
+opaque wipe (b : @* SecretBuffer) : @* SecretBuffer
 
 end SecretBuffer

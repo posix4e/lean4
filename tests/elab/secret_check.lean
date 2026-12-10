@@ -167,8 +167,8 @@ def secretBufRoundtrip (v0 v1 : UInt8) : Bool :=
   let b2 := SecretBuffer.uset b2 2 (r0 ^^^ r1)
   let b2 := SecretBuffer.uset b2 3 0xA5
   let eqWord := declassify% "eq" (SecretBuffer.ctEq b1 b2)
-  let () := SecretBuffer.wipe b1
-  let () := SecretBuffer.wipe b2
+  let _ := SecretBuffer.wipe b1
+  let _ := SecretBuffer.wipe b2
   eqWord == 1
 
 /-- info: true -/

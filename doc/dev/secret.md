@@ -146,7 +146,7 @@ opaque SecretBuffer.uset (b : @* SecretBuffer) (i : @pub USize) (v : UInt8)
 opaque SecretBuffer.ctEq (a b : @& SecretBuffer) : UInt64
 
 @[extern "lean_secret_buf_wipe", secret]
-opaque SecretBuffer.wipe (b : @* SecretBuffer) : Unit
+opaque SecretBuffer.wipe (b : @* SecretBuffer) : @* SecretBuffer
 ```
 
 - Capacity is fixed at creation (`alloc`), so **no operation ever silently reallocates and leaves an unwiped copy**.
