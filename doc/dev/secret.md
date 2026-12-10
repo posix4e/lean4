@@ -4,6 +4,16 @@ Status: design specification / RFC, layered cleanly beside `uniqueness-v2` (`doc
 Kernel impact: none (zero kernel changes; annotations live in compiler side-tables and erase before kernel type-checking).
 Unannotated code impact: byte-identical C output, zero runtime overhead.
 
+### Where `secret-v1` differs from this specification today
+
+Sections 1 to 5 describe the design. The implementation on `secret-v1` does not yet meet it in these places:
+
+- **`@pub` on a result is not checked.** `@[secret, noinline] def launder (x : UInt64) : @pub UInt64 := x` is accepted, and a caller may then branch on its result ([lean-unique#1](https://github.com/posix4e/lean-unique/issues/1)).
+- **Functions without `@[secret]` are not checked.** `def leak (a : @& Fe) : Bool := a.a0 == 0` is accepted ([lean-unique#1](https://github.com/posix4e/lean-unique/issues/1)).
+- **Not every drop is a wipe, and an `inc` can be emitted on a secret.** Returning one field of a unique pair of secrets (`def takeA (p : @* Pair) : @* Fe := p.a`) compiles to `lean_inc_ref(a); lean_dec_ref(p);`, and the sibling field is freed without being zeroed. (Dropping the whole pair does wipe its direct secret fields before the parent cell.) ([lean-unique#2](https://github.com/posix4e/lean-unique/issues/2)).
+- **No continuous integration runs on this branch.** A local run of the full suite passes 5,138 of 5,140 tests; `elab/1021.lean` has a stale expected output and one Lake cache-transfer test fails for a reason not yet found ([lean-unique#3](https://github.com/posix4e/lean-unique/issues/3)).
+- **The binary audit in section 6 is a checker verdict, not a proof.** `secrecy-audit` has no soundness theorem and reports "clean" on some programs that branch on a secret ([winnow-lean#159](https://github.com/winnowwallet/winnow-lean/issues/159)).
+
 ## 1. Motivation and Separation of Concerns
 
 Proofs in Lean 4's kernel establish what a function computes on mathematical values. When that function handles cryptographic keys, nonces, or field/scalar elements (`SecpCt`), four properties of the compiled machine code determine whether secrets stay confidential at run time:
@@ -28,8 +38,8 @@ Proofs in Lean 4's kernel establish what a function computes on mathematical val
 | **Core invariant** | Single reference (`m_rc == 1`) | Single reference (`m_rc == 1`, lent via `@&`) *and* constant-time + zeroized |
 | **Primary workloads** | Zero-copy arrays, `qsort`, `unionfind`, DMA `Region`s | Field/scalar/group arithmetic (`Fe`, `Sc`, `Point`), keys, nonces, `SecretBuffer` |
 | **Branching allowed?** | Yes (arbitrary branches on unique data) | No branches/indices on secret values (unless `declassify%`) |
-| **`m_rc > 1` sharing?** | No (`m_rc == 1` enforced statically) | **Forbidden** (`@*` move/in-place or `@&` `keepsNothing` borrow only; `0` `inc` ever) |
-| **Heap free & reuse** | Normal `lean_free_object`; runtime `isShared` kept | **Unconditional `lean_wipe_free_ctor`** (`0` RC checks, `0` `lock subl`) + **`isShared` elided** |
+| **`m_rc > 1` sharing?** | No (`m_rc == 1` enforced statically) | **Forbidden** (`@*` move/in-place or `@&` `keepsNothing` borrow only; intended: no `inc`, see the gaps listed above) |
+| **Heap free & reuse** | Normal `lean_free_object`; runtime `isShared` kept | **`lean_wipe_free_ctor` when a whole owned secret is dropped** (`0` RC checks, `0` `lock subl` on that path) + **`isShared` elided** |
 
 ---
 
@@ -52,7 +62,7 @@ Marking an inductive/structure type `@[secret]` records its compile-time constru
 
 - **Eligibility:** Every constructor of a `@[secret]` inductive type must have fixed compile-time scalar/object size (`CtorInfo.size`, `CtorInfo.usize`, `CtorInfo.ssize`); dynamic variable-capacity containers (`Array`, `ByteArray`, `String`) are rejected on `@[secret]` with a diagnostic pointing to `SecretBuffer` (section 2.4). Recursive fields of `@[secret]` types wipe recursively when released.
 - **Uniqueness requirement (`@[secret]` $\implies$ `@*` / `@&`):** Every parameter of a `@[secret]` heap type must be written `@* T` (unique owner) or `@& T` (lent reader, verified by `Lend.lean` to keep no reference), and every returned `@[secret]` heap value must carry `@* T`. Unannotated shared `(x : Fe)` or `: Fe` signatures are rejected at compile time so `m_rc > 1` never arises on a secret object.
-- **Effect on RC lowering:** Because `Uniqueness/Check.lean` proves `m_rc == 1` at every drop, every `del` and every `dec` on an owned `@[secret]` variable unconditionally lowers to `lean_wipe_free_ctor(o, num_objs, scalar_sz)` — no `if (lean_is_exclusive(o))` branch, no `lean_dec_ref`, and no deferred freeing (section 4.1).
+- **Effect on RC lowering:** The uniqueness checker rejects sharing of a secret, so the design is that every `del` and every `dec` on an owned `@[secret]` variable lowers to `lean_wipe_free_ctor(o, num_objs, scalar_sz)` — no `if (lean_is_exclusive(o))` branch, no `lean_dec_ref`, and no deferred freeing (section 4.1). Field projection out of a unique aggregate does not follow this yet (see the gaps listed above).
 - **Effect on constant hoisting:** `extractClosed` and `detectSimpleGround` never hoist a constructor of a `@[secret]` type into a persistent static `m_rc == 0` global (`static const lean_ctor_object`), unless explicitly marked `@pub`, so secret temporaries never become immortal read-only `.rodata`/`.data` objects.
 - **Effect on taint:** Any parameter or projection of a `@[secret]` type carries secret taint inside `@[secret]` functions.
 
@@ -234,7 +244,7 @@ static inline void lean_wipe_free_ctor(lean_object * o, unsigned num_objs, unsig
 
 Why compile-time `(num_objs, scalar_sz)` + `@*` (`m_rc == 1`) makes this tiny and exact:
 1. As `lean.h` line 624 notes (`"The runtime does not track the size of the scalar size area"`), `lean_free_object` does not know a constructor's scalar byte size without querying allocator page metadata, whereas `ExplicitRC.lean` (`VarInfo.ctorInfo`) already knows the exact `CtorInfo` (`size`, `usize`, `ssize`) of every `@[secret]` structure.
-2. Because `@[secret]` requires `@*` unique ownership (`m_rc == 1` proved statically, `0` `inc` ever emitted), **there is no `if (lean_is_exclusive(o))` fallback to `lean_dec_ref`**! Every `dec` and `del` on an owned `@[secret]` constructor emits `lean_wipe_free_ctor(x, objs, scalarBytes)` directly (and recursively wipes `@*` secret child fields before zeroing the parent cell).
+2. Because `@[secret]` requires `@*` unique ownership (sharing is rejected by the uniqueness checker), a drop of a whole owned `@[secret]` constructor needs no `if (lean_is_exclusive(o))` fallback to `lean_dec_ref`: it emits `lean_wipe_free_ctor(x, objs, scalarBytes)` directly, after wiping the constructor's direct `@[secret]` child fields. Projecting one field out of the aggregate does not take this path (see the gaps listed above).
   - Multi-constructor `@[secret]` inductives emit a small generated tag-switch wipe helper `l_<Type>___wipe(lean_object*)` using each constructor's exact `CtorInfo`.
   - On a `reset` + `reuse` fast path where `c₁` and `c₂` have identical sizes (`mayReuse` already enforces `c₁.size == c₂.size && c₁.usize == c₂.usize && c₁.ssize == c₂.ssize`), every scalar/object slot is immediately overwritten in place by the new constructor's fields — zero extra wipe or allocation needed!
 
@@ -292,12 +302,12 @@ Because `uniqueness-v2` already solved side-table signature recording (`uniqueSi
 
 ## 6. Stage-1 Compiler Implementation Results (`secret-v1` on `uniqueness-v2`)
 
-Implemented on branch `secret-v1` (worktree `/Users/posix4e/code/lean4-secret` off `uniqueness-v2` at `13de0516`):
+Implemented on branch `secret-v1` (off `uniqueness-v2` at `13de0516`). The build and byte-identity counts below are from the author's machine and are not checked by CI:
 
 - **Clean compiler bootstrap (`stage0` + `stage1`):** `8,655 / 8,655` build targets succeed with `0` errors and `0` warnings.
 - **Byte-identical C on unannotated code:** `1,371 / 1,371` unannotated `Init`, `Std`, and `Lake` C module bodies match `stage0` (`0` diffs), and all six `uniqueness-v2` regression suites (`unique_check`, `unique_written`, `unique_boundaries`, `unique_example`, `unique_positions`, `unique_prims`) pass.
 - **`@[secret]` positive & negative suites (`tests/elab/secret_check.lean`, `tests/compile/secret_zeroize.lean`):** verifies compile-time rejection of all 7 violation classes (variable-capacity `ByteArray`/`Array` on `@[secret]`, unannotated shared `Fe` without `@*`/`@&`, `@* Fe` duplication, secret `if`/`match` branches, secret `div`/`mod`/`Nat.add`, secret `Array`/`SecretBuffer` indexing, and calls to non-`@[secret]` functions) and both native `-O3` and `--run` interpreter execution of `Fe` + `SecretBuffer`.
-- **Binary-level x86-64 `-O3` verification (`clang -O3` with no CLI vector-disable flags, lifted by `machine-checked` and audited by `secrecy-audit --depth 8`):**
+- **Binary-level x86-64 `-O3` audit (the `secrecy-audit` column is the verdict of an unproved checker; `clang -O3` with no CLI vector-disable flags, lifted by `machine-checked` and audited by `secrecy-audit --depth 8`):**
 
 | Compiled Symbol (`stage1` C $\to$ Clang 23 `-O3` x86-64 ELF) | Bytes | Insns | SSE/XMM | `isShared` / `jcc` | `lock` | Wipe Stores (`movq $0`) | Zeroed GPRs | `secrecy-audit` | Stack Spills (`call` / `ret`) |
 |---|---:|---:|---:|---:|---:|---:|---:|:---:|---|
@@ -356,5 +366,5 @@ l_feConsumeWipe:
 
 The compiler (`@[secret]` on `@*`) and the `Lean -> C -> Asm -> Lean` binary lifter/measurement suite belong in **two separate tools connected by a lightweight symbol manifest**:
 
-- **Inside `lean4` (`@[secret]` + `@*`):** enforces source-level contracts (`m_rc == 1` ownership + `@&` lending, fail-closed `.mono` taint checking, unconditional `lean_wipe_free_ctor`, elided `isShared`, hoisted `lean_alloc_ctor`, and `LEAN_SECRET_FN_ATTR`). Lean stops at `.c`.
+- **Inside `lean4` (`@[secret]` + `@*`):** enforces source-level contracts (`m_rc == 1` ownership + `@&` lending, `.mono` taint checking of `@[secret]` functions, `lean_wipe_free_ctor` on drops of whole owned secrets, elided `isShared`, hoisted `lean_alloc_ctor`, and `LEAN_SECRET_FN_ATTR`). Lean stops at `.c`.
 - **Standalone binary measurement & audit tool in `LeanNative` / `silo-os` (alongside `verify-app`):** audits and measures the **actual linked Mach-O / ELF binary** produced by Xcode or `build-bare` — catching platform build-flag hazards (missing `-DNDEBUG`, Mach-O vs. ELF register allocation, ABI callee-saved spill differences, `-O3` DSE, `PSTATE.DIT` / `DOIT` initialization) without bundling gigabytes of ARM64/x86-64 ISA semantics into `lean4`. Emitting a small `.secret.json` manifest (or `.note.lean.secret` section) from `EmitC` lets the external `LeanNative` tool auto-discover every `@[secret]` symbol and its parameter shapes in CI.
