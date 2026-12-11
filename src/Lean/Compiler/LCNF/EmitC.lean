@@ -28,6 +28,11 @@ import Lean.Compiler.LCNF.PrettyPrinter
 
 namespace Lean.Compiler.LCNF
 
+public register_builtin_option compiler.secret.analyzerAttrs : Bool := {
+  defValue := false
+  descr := "(compiler) emit Clang static analyzer ownership attributes for `@[secret]` values"
+}
+
 def leanMainFn := "_lean_main"
 
 namespace ImpureType
@@ -139,6 +144,10 @@ structure Context where
   Owned `@[secret]` constructor variables in the current function for unconditional wipe-on-free.
   -/
   secretWipeMap : Std.HashMap FVarId SecretWipeInfo := {}
+  /--
+  Whether to emit Clang static analyzer ownership attributes for `@[secret]` values.
+  -/
+  analyzerAttrs : Bool := false
 
 structure State where
   buf : String := ""
@@ -302,6 +311,8 @@ def emitFileHeader : EmitM Unit := do
   emit "// Imports:"
   env.imports.forM fun m => emit (" " ++ toString m)
   emitLn ""
+  if (← read).analyzerAttrs then
+    emitLn "#define LEAN_SECRET_ANALYZER_ATTRS 1"
   emitLn "#include <lean/lean.h>"
   emitLns [
     "#if defined(__clang__)",
@@ -485,6 +496,108 @@ def secretWipeInfoForType? (env : Environment) (typeName : Name) :
         refCtors := refCtors.push { info := layout.ctorInfo, secretChildren := kids }
     if refCtors.isEmpty then return none
     return some (.multi resolved hasScalar refCtors)
+
+def forallParamTypes (type : Expr) (arity : Nat) : Array Expr :=
+  go arity type #[]
+where
+  go (n : Nat) (t : Expr) (acc : Array Expr) : Array Expr :=
+    match n, t.consumeMData with
+    | 0, _ => acc
+    | n + 1, .forallE _ d b _ => go n b (acc.push d)
+    | _, _ => acc
+
+def isSecretBufExpr (e : Expr) : Bool :=
+  match e.consumeMData.getAppFn.consumeMData with
+  | .const n _ => n == `SecretBuffer || n == `SecretBufferPointed
+  | .proj `Subtype 0 inner =>
+    match inner.consumeMData.getAppFn.consumeMData with
+    | .const n _ => n == `SecretBufferPointed
+    | _ => false
+  | _ => false
+
+/--
+Return `true` when every runtime value of `typeName` is a heap-allocated `@[secret]` object.
+Inductives with scalar nullary constructors are excluded from function-level
+`ownership_takes`/`ownership_returns` attributes because passing a tagged scalar (`lean_box(0)`)
+to an `ownership_takes` parameter is rejected by Clang `unix.Malloc`; their heap constructors
+still emit `lean_alloc_secret_ctor` and `lean_wipe_free_ctor`.
+-/
+def isAlwaysHeapSecretType (env : Environment) (typeName : Name) : CoreM Bool := do
+  match ← secretWipeInfoForType? env typeName with
+  | some (.single _) => return true
+  | some (.multi _ hasScalar _) => return !hasScalar
+  | none => return false
+
+def isSecretHeapTypeForAttr (env : Environment) (monoTy? : Option Expr) (kernelTy? : Option Expr)
+    (impTy : Expr) : CoreM Bool := do
+  if impTy.isScalar || impTy.isVoid || impTy.isErased then
+    return false
+  if let some mty := monoTy? then
+    if isSecretBufExpr mty then
+      return true
+    if let .const typeName _ := mty.consumeMData.getAppFn.consumeMData then
+      if ← isAlwaysHeapSecretType env typeName then
+        return true
+  if let some kty := kernelTy? then
+    if isSecretBufExpr kty then
+      return true
+    if let .const typeName _ := kty.consumeMData.getAppFn.consumeMData then
+      if ← isAlwaysHeapSecretType env typeName then
+        return true
+  return false
+
+def secretOwnershipAttrs (sig : Signature .impure) : EmitM String := do
+  unless (← read).analyzerAttrs do
+    return ""
+  if sig.params.isEmpty || isBoxedName sig.name then
+    return ""
+  let env ← getEnv
+  let extC := isExternC env sig.name
+  let (monoParamTys, monoRetTy?) : Array Expr × Option Expr :=
+    match (← getMonoDecl? sig.name) with
+    | some md => (md.params.map (·.type), some (monoResultForArity md.type md.params.size))
+    | none =>
+      match monoTypeExt.find? env sig.name with
+      | some mt => (forallParamTypes mt sig.params.size, some (monoResultForArity mt sig.params.size))
+      | none => (#[], none)
+  let (kernelParamTys, kernelRetTy?) : Array Expr × Option Expr :=
+    match env.find? sig.name with
+    | some ci =>
+      let kt := ci.type
+      let kps := forallParamTypes kt sig.params.size
+      if kps.size == sig.params.size then
+        (kps, some (monoResultForArity kt sig.params.size))
+      else
+        (#[], none)
+    | none => (#[], none)
+  let mut cIdx : Nat := 0
+  let mut takesIdxs : Array Nat := #[]
+  for h : i in 0...sig.params.size do
+    let p := sig.params[i]
+    if p.type.isVoid then
+      continue
+    if extC && p.type.isErased then
+      continue
+    cIdx := cIdx + 1
+    unless p.borrow do
+      if ← isSecretHeapTypeForAttr env monoParamTys[i]? kernelParamTys[i]? p.type then
+        takesIdxs := takesIdxs.push cIdx
+  let returnsSecret ← isSecretHeapTypeForAttr env monoRetTy? kernelRetTy? sig.type
+  if takesIdxs.isEmpty && !returnsSecret then
+    return ""
+  let both := !takesIdxs.isEmpty && returnsSecret
+  let mut out := ""
+  for idx in takesIdxs do
+    if both then
+      out := out ++ s!"LEAN_SECRET_OWNERSHIP_TAKES_PASS({idx}) "
+    else
+      out := out ++ s!"LEAN_SECRET_OWNERSHIP_TAKES({idx}) "
+  if returnsSecret then
+    if both then
+      out := out ++ "LEAN_SECRET_OWNERSHIP_RETURNS_PASS "
+    else
+      out := out ++ "LEAN_SECRET_OWNERSHIP_RETURNS "
+  return out
 
 structure SecretWipeScanState where
   varMono : Std.HashMap FVarId Expr := {}
@@ -801,6 +914,7 @@ where
     let ps := sig.params
     let env ← getEnv
 
+    let analyzerAttrStr ← secretOwnershipAttrs sig
     if ps.isEmpty then
       if isExternal then
         emit "extern "
@@ -808,6 +922,7 @@ where
         emit "LEAN_EXPORT "
     else if !isExternal then
       emit "LEAN_EXPORT "
+    emit analyzerAttrStr
     emit <| sig.type.toCType ++ " " ++ cppBaseName
     unless ps.isEmpty do
       emit "("
@@ -881,8 +996,13 @@ def emitLetDecl (decl : LetDecl .impure) : EmitM Unit := do
   | .lit v => emitLit v
   | .erased => emitErased
 where
-  emitAllocCtor (info : CtorInfo) : EmitM Unit :=
-    emitCApp3 "lean_alloc_ctor" info.cidx info.size (ctorScalarSizeExpression info.usize info.ssize)
+  emitAllocCtor (info : CtorInfo) : EmitM Unit := do
+    let allocFn :=
+      if (← read).analyzerAttrs && Secret.isSecretCtor (← getEnv) info.name then
+        "lean_alloc_secret_ctor"
+      else
+        "lean_alloc_ctor"
+    emitCApp3 allocFn info.cidx info.size (ctorScalarSizeExpression info.usize info.ssize)
 
   emitCtorSetArgs (targetId : FVarId) (args : Array (Arg .impure)) : EmitM Unit := do
     for h : i in 0...args.size do
@@ -1453,14 +1573,17 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           let code ← if isSecret || scrubBytes?.isSome then hoistScalarCtorAllocs code else pure code
           emitCode code
 
+    let analyzerAttrStr ← secretOwnershipAttrs decl.toSignature
     if let some scrubBytes := scrubBytes? then
       let bodyName := baseName ++ "___secret_body"
       emit "static __attribute__((noinline)) LEAN_SECRET_FN_ATTR "
+      emit analyzerAttrStr
       emit decl.type.toCType; emit " "; emit bodyName
       emitParamList
       emitBody
 
       emit "LEAN_SECRET_FN_ATTR LEAN_EXPORT "
+      emit analyzerAttrStr
       emit decl.type.toCType; emit " "; emit baseName
       emitParamList
       withEmitBlock do
@@ -1479,6 +1602,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       else
         -- make the symbol visible to the interpreter for native execution
         emit "LEAN_EXPORT "
+      emit analyzerAttrStr
 
       emit decl.type.toCType; emit " "
 
@@ -1713,9 +1837,10 @@ public def emitCForDecls (modName : Name) (decls : Array Name) : CoreM String :=
   let env ← getEnv
   let indexMap := getImpureDeclIndices env decls
   let localDecls := localDecls.qsort fun l r => indexMap[l.name]! < indexMap[r.name]!
+  let analyzerAttrs := compiler.secret.analyzerAttrs.get (← getOptions)
   let (_, { buf, .. }) ←
     main
-      |>.run { localDecls, otherModuleDecls, modName }
+      |>.run { localDecls, otherModuleDecls, modName, analyzerAttrs }
       |>.run {}
       |>.run (phase := .impure)
   return buf

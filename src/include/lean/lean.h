@@ -101,6 +101,25 @@ extern "C" {
 #  define LEAN_SECRET_FN_ATTR
 #endif
 
+#if defined(LEAN_SECRET_ANALYZER_ATTRS) && defined(__clang__)
+#  define LEAN_SECRET_OWNERSHIP_RETURNS __attribute__((ownership_returns(lean_secret)))
+#  define LEAN_SECRET_OWNERSHIP_TAKES(idx) __attribute__((ownership_takes(lean_secret, idx)))
+/* Apple Clang <= 21 crashes in MallocChecker when one function carries both ownership_takes and
+   ownership_returns for the same family; upstream Clang >= 22 handles pass-through functions. */
+#  if !defined(__apple_build_version__) && __clang_major__ >= 22
+#    define LEAN_SECRET_OWNERSHIP_RETURNS_PASS __attribute__((ownership_returns(lean_secret)))
+#    define LEAN_SECRET_OWNERSHIP_TAKES_PASS(idx) __attribute__((ownership_takes(lean_secret, idx)))
+#  else
+#    define LEAN_SECRET_OWNERSHIP_RETURNS_PASS
+#    define LEAN_SECRET_OWNERSHIP_TAKES_PASS(idx)
+#  endif
+#else
+#  define LEAN_SECRET_OWNERSHIP_RETURNS
+#  define LEAN_SECRET_OWNERSHIP_TAKES(idx)
+#  define LEAN_SECRET_OWNERSHIP_RETURNS_PASS
+#  define LEAN_SECRET_OWNERSHIP_TAKES_PASS(idx)
+#endif
+
 #ifndef assert
 #ifdef NDEBUG
 #define assert(expr)
@@ -739,7 +758,9 @@ static inline LEAN_NO_SIMD_ATTR void lean_inc_ref_n(lean_object * o, size_t n) {
     if (LEAN_LIKELY(lean_is_st(o))) {
         lean_internal_add_rc(o, n);
     } else if (lean_is_unstuck_mt(o)) {
-#ifdef __cplusplus
+#if defined(LEAN_SECRET_ANALYZER_ATTRS) && defined(__clang_analyzer__)
+        o->m_rc = (int)((unsigned)o->m_rc - (unsigned)n);
+#elif defined(__cplusplus)
         std::atomic_fetch_sub_explicit(lean_get_rc_mt_addr(o), n, std::memory_order_relaxed);
 #else
         atomic_fetch_sub_explicit(lean_get_rc_mt_addr(o), n, memory_order_relaxed);
@@ -884,6 +905,10 @@ static inline LEAN_NO_SIMD_ATTR lean_object * lean_alloc_ctor(unsigned tag, unsi
     return o;
 }
 
+static inline LEAN_NO_SIMD_ATTR LEAN_SECRET_OWNERSHIP_RETURNS lean_object * lean_alloc_secret_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz) {
+    return lean_alloc_ctor(tag, num_objs, scalar_sz);
+}
+
 static inline LEAN_NO_SIMD_ATTR b_lean_obj_res lean_ctor_get(b_lean_obj_arg o, unsigned i) {
     assert(i < lean_ctor_num_objs(o));
     return lean_ctor_obj_cptr(o)[i];
@@ -921,7 +946,7 @@ static inline LEAN_NO_SIMD_ATTR void lean_memzero_explicit(void * ptr, size_t le
     }
 }
 
-static inline LEAN_NO_SIMD_ATTR void lean_wipe_free_ctor(lean_object * o, unsigned num_objs, unsigned scalar_sz) {
+static inline LEAN_NO_SIMD_ATTR LEAN_SECRET_OWNERSHIP_TAKES(1) void lean_wipe_free_ctor(lean_object * o, unsigned num_objs, unsigned scalar_sz) {
     assert(!lean_is_scalar(o));
     assert(lean_is_exclusive(o));
     for (unsigned i = 0; i < num_objs; i++) {
@@ -946,12 +971,12 @@ static inline LEAN_NO_SIMD_ATTR void lean_wipe_release_ctor(lean_object * o, uns
 
 LEAN_EXPORT void lean_scrub_stack(size_t bytes);
 
-LEAN_EXPORT lean_obj_res lean_secret_buf_alloc(size_t cap);
+LEAN_EXPORT LEAN_SECRET_OWNERSHIP_RETURNS lean_obj_res lean_secret_buf_alloc(size_t cap);
 LEAN_EXPORT size_t lean_secret_buf_size(b_lean_obj_arg b);
 LEAN_EXPORT uint8_t lean_secret_buf_uget(b_lean_obj_arg b, size_t i);
-LEAN_EXPORT lean_obj_res lean_secret_buf_uset(lean_obj_arg b, size_t i, uint8_t v);
+LEAN_EXPORT LEAN_SECRET_OWNERSHIP_TAKES_PASS(1) LEAN_SECRET_OWNERSHIP_RETURNS_PASS lean_obj_res lean_secret_buf_uset(lean_obj_arg b, size_t i, uint8_t v);
 LEAN_EXPORT uint64_t lean_secret_buf_ct_eq(b_lean_obj_arg a, b_lean_obj_arg b);
-LEAN_EXPORT lean_obj_res lean_secret_buf_wipe(lean_obj_arg b);
+LEAN_EXPORT LEAN_SECRET_OWNERSHIP_TAKES_PASS(1) LEAN_SECRET_OWNERSHIP_RETURNS_PASS lean_obj_res lean_secret_buf_wipe(lean_obj_arg b);
 
 static inline LEAN_NO_SIMD_ATTR void lean_ctor_set(b_lean_obj_arg o, unsigned i, lean_obj_arg v) {
     assert(i < lean_ctor_num_objs(o));
