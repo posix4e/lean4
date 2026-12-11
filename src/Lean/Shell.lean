@@ -553,7 +553,7 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
       writeFileAtomically c fun out => do
         profileitIO "C code generation" opts.leanOpts do
           let data ← Compiler.LCNF.emitC mainModuleName
-            |>.toIO' { fileName, fileMap := default } { env }
+            |>.toIO' { fileName, fileMap := default, options := opts.leanOpts } { env }
           out.write data.toUTF8
     if let some bc := opts.bcFileName? then
       initLLVM
