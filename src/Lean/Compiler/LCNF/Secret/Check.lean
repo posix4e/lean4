@@ -185,10 +185,21 @@ private def isSecretMonoHeapType (type : Expr) : CoreM Bool := do
   | .const n _ => isSecretHeapConst n
   | _ => return false
 
-private partial def checkLocalSecretNoDup (decl : Decl .pure) : CompilerM Unit := do
-  let .code code := decl.value | return
+private def constArity? (batch : Array (Decl .pure)) (f : Name) : CompilerM (Option Nat) := do
+  if let some d := batch.find? (·.name == f) then
+    return some d.params.size
+  if let some sig ← getImpureSignature? f then
+    return some sig.params.size
+  if let some d ← getMonoDecl? f then
+    return some d.params.size
+  if let some bits ← Uniqueness.getLends? f then
+    return some bits.size
+  return none
+
+private partial def checkLocalSecretNoDup (batch : Array (Decl .pure)) (decl : Decl .pure) : CompilerM Bool := do
+  let .code code := decl.value | return false
   let env ← getEnv
-  unless declNeedsSecret env decl do return
+  unless declNeedsSecret env decl do return false
   let mut secretVars : FVarIdSet := {}
   for p in decl.params do
     if (← isSecretMonoHeapType p.type) then
@@ -197,6 +208,7 @@ private partial def checkLocalSecretNoDup (decl : Decl .pure) : CompilerM Unit :
   let errs ← checkACode env decl.name acode secretVars |>.run #[]
   for msg in errs.2 do
     logError msg
+  return !errs.2.isEmpty
 where
   addDupErr (msg : String) : StateRefT (Array String) CompilerM Unit :=
     modify fun es => if es.contains msg then es else es.push msg
@@ -210,30 +222,44 @@ where
         secretVars := secretVars.insert ldecl.fvarId
       match ldecl.value with
       | .const f _ args =>
-        if env.find? f matches some (.ctorInfo _) then
-          let mut seen : FVarIdSet := {}
-          for a in args do
-            if let .fvar x := a then
-              if Std.TreeSet.contains secretVars x then
-                if Std.TreeSet.contains seen x || Std.TreeSet.contains live x then
-                  addDupErr s!"in `{root}`, `@[secret]` value cannot be shared or duplicated across `{f}`; `@[secret]` values have unique ownership (`m_rc == 1`)"
-                seen := seen.insert x
-        else if env.contains f && !isDeclassifyConst f && f != ``dbgTraceIfShared then
-          let mut consumed : FVarIdSet := {}
-          for h : i in *...args.size do
-            if let .fvar x := args[i] then
-              if Std.TreeSet.contains secretVars x then
-                let lent ← liftM (Uniqueness.lendsAt {} f i)
-                if !lent then
-                  if Std.TreeSet.contains consumed x || Std.TreeSet.contains live x then
-                    addDupErr s!"in `{root}`, `@[secret]` value cannot be shared across `{f}`; lend via `@&` or move uniquely via `@*`"
-                  consumed := consumed.insert x
-          for h : i in *...args.size do
-            if let .fvar x := args[i] then
-              if Std.TreeSet.contains secretVars x && Std.TreeSet.contains consumed x then
-                let lent ← liftM (Uniqueness.lendsAt {} f i)
-                if lent then
-                  addDupErr s!"in `{root}`, `@[secret]` value cannot be simultaneously consumed and borrowed in `{f}`"
+        if let some (.ctorInfo ci) := env.find? f then
+          if args.size < ci.numParams + ci.numFields then
+            for a in args do
+              if let .fvar x := a then
+                if Std.TreeSet.contains secretVars x then
+                  addDupErr s!"in `{root}`, `@[secret]` value cannot be captured by a closure (`{f}`)"
+          else
+            let mut seen : FVarIdSet := {}
+            for a in args do
+              if let .fvar x := a then
+                if Std.TreeSet.contains secretVars x then
+                  if Std.TreeSet.contains seen x || Std.TreeSet.contains live x then
+                    addDupErr s!"in `{root}`, `@[secret]` value cannot be shared or duplicated across `{f}`; `@[secret]` values have unique ownership (`m_rc == 1`)"
+                  seen := seen.insert x
+        else if !isDeclassifyConst f && f != ``dbgTraceIfShared then
+          let arity? ← liftM (constArity? batch f)
+          if arity?.any (args.size < ·) then
+            -- After `lambdaLifting`, closures are partial applications `.const f _ args`.
+            for a in args do
+              if let .fvar x := a then
+                if Std.TreeSet.contains secretVars x then
+                  addDupErr s!"in `{root}`, `@[secret]` value cannot be captured by a closure (`{f}`)"
+          else if env.contains f || arity?.isSome then
+            let mut consumed : FVarIdSet := {}
+            for h : i in *...args.size do
+              if let .fvar x := args[i] then
+                if Std.TreeSet.contains secretVars x then
+                  let lent ← liftM (Uniqueness.lendsAt {} f i)
+                  if !lent then
+                    if Std.TreeSet.contains consumed x || Std.TreeSet.contains live x then
+                      addDupErr s!"in `{root}`, `@[secret]` value cannot be shared across `{f}`; lend via `@&` or move uniquely via `@*`"
+                    consumed := consumed.insert x
+            for h : i in *...args.size do
+              if let .fvar x := args[i] then
+                if Std.TreeSet.contains secretVars x && Std.TreeSet.contains consumed x then
+                  let lent ← liftM (Uniqueness.lendsAt {} f i)
+                  if lent then
+                    addDupErr s!"in `{root}`, `@[secret]` value cannot be simultaneously consumed and borrowed in `{f}`"
       | .fvar _ args =>
         for a in args do
           if let .fvar x := a then
@@ -792,6 +818,66 @@ on `@[secret]` declarations (tagging compiler-synthesized batch helpers in `secr
 that the other declarations mentioning `@[secret]` types do not use what they read out of one, and
 strips `lcDeclassify` markers.
 -/
+private partial def stampSecretCode (batch : Array (Decl .pure)) (code : Code .pure) :
+    CompilerM (Code .pure) := do
+  match code with
+  | .let decl k =>
+    let isPartialOrConst ← match decl.value with
+      | .const f _ args =>
+        if args.isEmpty then pure true
+        else if let some (.ctorInfo ci) := (← getEnv).find? f then
+          pure (args.size < ci.numParams + ci.numFields)
+        else
+          pure ((← constArity? batch f).any (args.size < ·))
+      | .lit _ | .erased => pure true
+      | _ => pure false
+    let decl ← if !isPartialOrConst && !decl.isUnique && (← isSecretMonoHeapType decl.type) then
+        decl.updateOwn .unique
+      else pure decl
+    return code.updateLet! decl (← stampSecretCode batch k)
+  | .fun fdecl k =>
+    let fdecl ← fdecl.updateValue (← stampSecretCode batch fdecl.value)
+    return code.updateFun! fdecl (← stampSecretCode batch k)
+  | .jp jdecl k =>
+    let params ← jdecl.params.mapM fun p => do
+      if !p.borrow && !p.isUnique && (← isSecretMonoHeapType p.type) then
+        p.updateOwn .unique
+      else pure p
+    let val ← stampSecretCode batch jdecl.value
+    let jdecl ← jdecl.update jdecl.type params val
+    return code.updateFun! jdecl (← stampSecretCode batch k)
+  | .cases c =>
+    let alts ← c.alts.mapM fun alt => do
+      match alt with
+      | .alt ctorName params k =>
+        let params ← params.mapM fun p => do
+          if !p.borrow && !p.isUnique && (← isSecretMonoHeapType p.type) then
+            p.updateOwn .unique
+          else pure p
+        return .alt ctorName params (← stampSecretCode batch k)
+      | .default k =>
+        return .default (← stampSecretCode batch k)
+    return code.updateAlts! alts
+  | .jmp .. | .return _ | .unreach _ => return code
+
+private def stampSecretDecl (batch : Array (Decl .pure)) (decl : Decl .pure) :
+    CompilerM (Decl .pure) := do
+  if Uniqueness.isFailedDecl (← getEnv) decl.name then return decl
+  let params ← decl.params.mapM fun p => do
+    if !p.borrow && !p.isUnique && (← isSecretMonoHeapType p.type) then
+      p.updateOwn .unique
+    else pure p
+  let resultOwn ←
+    if !decl.params.isEmpty && decl.resultOwn != .unique &&
+        (← isSecretMonoHeapType decl.type.getForallBody) then
+      pure .unique
+    else
+      pure decl.resultOwn
+  let value ← match decl.value with
+    | .code code => pure (.code (← stampSecretCode batch code))
+    | v => pure v
+  return { decl with params, resultOwn, value }
+
 def checkAndStrip (sccs : Array (Array (Decl .pure))) :
     CompilerM (Array (Array (Decl .pure))) := do
   for scc in sccs do
@@ -800,8 +886,10 @@ def checkAndStrip (sccs : Array (Array (Decl .pure))) :
       Uniqueness.computeLends scc
   let batch := sccs.flatten
   for decl in batch do
-    checkSecretOwnershipSig decl
-    checkLocalSecretNoDup decl
+    let sigFailed ← checkSecretOwnershipSig decl
+    let dupFailed ← checkLocalSecretNoDup batch decl
+    if sigFailed || dupFailed then
+      Uniqueness.markFailedDecl decl.name
   let mut allErrors : Array String := #[]
   let mut helpersToTag : NameSet := {}
   for decl in batch do
@@ -809,6 +897,10 @@ def checkAndStrip (sccs : Array (Array (Decl .pure))) :
       let (errs, tagged, resPub) ← checkSecretFn decl batch
       if resPub then
         modifyEnv (secretPubResultExt.tag · decl.name)
+      if !errs.isEmpty then
+        Uniqueness.markFailedDecl decl.name
+        for h in tagged do
+          Uniqueness.markFailedDecl h
       for e in errs do
         unless allErrors.contains e do
           allErrors := allErrors.push e
@@ -818,13 +910,18 @@ def checkAndStrip (sccs : Array (Array (Decl .pure))) :
   for decl in batch do
     let env ← getEnv
     if isUserCheckedDecl env decl.name && !isSecretFn env decl.name && declNeedsSecret env decl then
-      for e in (← checkSecretReader decl batch) do
+      let errs ← checkSecretReader decl batch
+      if !errs.isEmpty then
+        Uniqueness.markFailedDecl decl.name
+      for e in errs do
         unless allErrors.contains e do
           allErrors := allErrors.push e
   for h in helpersToTag do
     modifyEnv (secretFnExt.tag · h)
   for e in allErrors do
     logError e
-  sccs.mapM (·.mapM stripDeclassifyDecl)
+  let sccs ← sccs.mapM (·.mapM stripDeclassifyDecl)
+  let batch' := sccs.flatten
+  sccs.mapM (·.mapM (stampSecretDecl batch'))
 
 end Lean.Compiler.LCNF.Secret

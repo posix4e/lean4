@@ -103,6 +103,11 @@ def findLetDecl? (fvarId : FVarId) : CompilerM (Option (LetDecl pu)) := do
 def findFunDecl? (fvarId : FVarId) : CompilerM (Option (FunDecl pu)) := do
   return ((← get).lctx.funDecls pu)[fvarId]?
 
+def getOwnership (pu : Purity) (fvarId : FVarId) : CompilerM Ownership := do
+  if let some p ← findParam? (pu := pu) fvarId then return p.own
+  if let some d ← findLetDecl? (pu := pu) fvarId then return d.own
+  return .shared
+
 def findLetValue? (fvarId : FVarId) : CompilerM (Option (LetValue pu)) := do
   let some { value, .. } ← findLetDecl? fvarId | return none
   return some value
@@ -378,7 +383,7 @@ Helper functions for creating LCNF local declarations.
 def mkParam (binderName : Name) (type : Expr) (borrow : Bool) : CompilerM (Param pu) := do
   let fvarId ← mkFreshFVarId
   let binderName ← ensureNotAnonymous binderName `_y
-  let param := { fvarId, binderName, type, borrow }
+  let param := { fvarId, binderName, type, own := if borrow then .borrowed else .shared }
   modifyLCtx fun lctx => lctx.addParam param
   return param
 
@@ -413,15 +418,29 @@ private unsafe def updateParamImp (p : Param pu) (type : Expr) : CompilerM (Para
 
 @[implemented_by updateParamImp] opaque Param.update (p : Param pu) (type : Expr) : CompilerM (Param pu)
 
-private unsafe def updateParamBorrowImp (p : Param pu) (borrow : Bool) : CompilerM (Param pu) := do
-  if borrow = p.borrow then
+private unsafe def updateParamOwnImp (p : Param pu) (own : Ownership) : CompilerM (Param pu) := do
+  if own == p.own then
     return p
   else
-    let p := { p with borrow }
+    let p := { p with own }
     modifyLCtx fun lctx => lctx.addParam p
     return p
 
-@[implemented_by updateParamBorrowImp] opaque Param.updateBorrow (p : Param pu) (borrow : Bool) : CompilerM (Param pu)
+@[implemented_by updateParamOwnImp] opaque Param.updateOwn (p : Param pu) (own : Ownership) : CompilerM (Param pu)
+
+def Param.updateBorrow (p : Param pu) (borrow : Bool) : CompilerM (Param pu) :=
+  let own := if borrow then .borrowed else if p.own == .borrowed then .shared else p.own
+  p.updateOwn own
+
+private unsafe def updateLetDeclOwnImp (decl : LetDecl pu) (own : Ownership) : CompilerM (LetDecl pu) := do
+  if own == decl.own then
+    return decl
+  else
+    let decl := { decl with own }
+    modifyLCtx fun lctx => lctx.addLetDecl decl
+    return decl
+
+@[implemented_by updateLetDeclOwnImp] opaque LetDecl.updateOwn (decl : LetDecl pu) (own : Ownership) : CompilerM (LetDecl pu)
 
 private unsafe def updateLetDeclImp (decl : LetDecl pu) (type : Expr) (value : LetValue pu) : CompilerM (LetDecl pu) := do
   if ptrEq type decl.type && ptrEq value decl.value then

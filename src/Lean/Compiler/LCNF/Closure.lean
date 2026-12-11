@@ -141,7 +141,7 @@ mutual
         else if let some letDecl ← findLetDecl? fvarId then
           collectType letDecl.type
           if ctx.abstract letDecl.fvarId then
-            modify fun s => { s with params := s.params.push <| { letDecl with borrow := false } }
+            modify fun s => { s with params := s.params.push <| { letDecl with own := .shared } }
           else
             collectLetValue letDecl.value
             modify fun s => { s with decls := s.decls.push <| .let letDecl }

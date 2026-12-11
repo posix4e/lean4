@@ -6,6 +6,7 @@ Author: Leonardo de Moura
 */
 #include <atomic>
 #include <bit>
+#include <cstring>
 #include <string>
 #include <algorithm>
 #include <vector>
@@ -2981,9 +2982,16 @@ extern "C" LEAN_EXPORT object * lean_dbg_sleep(uint32 ms, obj_arg fn) {
     return lean_apply_1(fn, lean_box(0));
 }
 
+static lean_external_class * g_secret_buf_class = nullptr;
+
 extern "C" LEAN_EXPORT object * lean_dbg_trace_if_shared(b_obj_arg s, obj_arg a) {
     if (!lean_is_scalar(a) && !lean_is_exclusive(a)) {
-        io_eprintln(mk_string(std::string("shared RC ") + lean_string_cstr(s)));
+        char const * cstr = lean_string_cstr(s);
+        io_eprintln(mk_string(std::string("shared RC ") + cstr));
+        if (std::strncmp(cstr, "claim:", 6) == 0 &&
+            (lean_is_ctor(a) || (g_secret_buf_class != nullptr && lean_is_external(a) && lean_get_external_class(a) == g_secret_buf_class))) {
+            lean_internal_panic((std::string("false uniqueness claim on shared object: ") + cstr).c_str());
+        }
     }
     return a;
 }
@@ -3000,8 +3008,6 @@ struct lean_secret_buffer {
     size_t    cap;
     uint8_t * data;
 };
-
-static lean_external_class * g_secret_buf_class = nullptr;
 
 static void secret_buf_finalize(void * p) {
     lean_secret_buffer * buf = static_cast<lean_secret_buffer *>(p);

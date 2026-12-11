@@ -994,3 +994,29 @@ def svc1 : Svc1 (Option Dec1) where
 /-- info: 1 -/
 #guard_msgs in
 #eval (svc1.receive none 1).2
+
+/-! ## Non-secret `@*` return in-place reuse (`expandUnique`) and one-way downgrade -/
+
+structure Box2 where
+  a : UInt64
+  b : UInt64
+
+@[noinline] def mkBox2 (x : UInt64) : @* Box2 :=
+  { a := x, b := x + 1 }
+
+@[noinline] def bumpFreshBox2 (x : UInt64) : @* Box2 :=
+  let b := mkBox2 x
+  { b with a := b.a + 1 }
+
+/-- info: 11 -/
+#guard_msgs in
+#eval (bumpFreshBox2 10).a
+
+/-! Downgrading a non-secret `@*` handle to shared is legal when not passed to `@*` afterward. -/
+#guard_msgs in
+@[noinline] def downgradeUniquePair (b : @* ByteArray) : ByteArray × ByteArray :=
+  (b, b)
+
+/-- info: 2 -/
+#guard_msgs in
+#eval let p := downgradeUniquePair (mkB 3); p.1.size + p.2.size

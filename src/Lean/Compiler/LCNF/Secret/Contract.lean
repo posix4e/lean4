@@ -354,13 +354,17 @@ partial def allSecretHeapHardUnique (type : Expr) (inheritedHard : Bool := false
   let hard := inheritedHard || p.hasUnique
   if (← Meta.isProp p.expr) then return true
   match p.expr with
-  | .forallE _ d b _ =>
+  | .forallE bName d b _ =>
     let domOk ← do
       let pd := peelAllMarks d
       if pd.hasBorrowed then pure true
       else allSecretHeapHardUnique d false stack
-    let b' := if b.hasLooseBVars then b.instantiate1 (mkConst ``Unit.unit) else b
-    return domOk && (← allSecretHeapHardUnique b' false stack)
+    if !domOk then return false
+    if b.hasLooseBVars then
+      Meta.withLocalDeclD bName d fun fvar =>
+        allSecretHeapHardUnique (b.instantiate1 fvar) false stack
+    else
+      allSecretHeapHardUnique b false stack
   | .proj ``Subtype 0 inner =>
     if let .const ``SecretBufferPointed _ := inner.getAppFn then
       return hard
@@ -387,11 +391,27 @@ partial def allSecretHeapHardUnique (type : Expr) (inheritedHard : Bool := false
       return true
     | _ => return true
 
+/-- Whether `declName` is a compiler-generated auxiliary declaration for an inductive type
+(eliminators, `ctorIdx`, `casesOn`, `recOn`, `noConfusion`, and their `_redArg`/`_impl` helpers),
+including during `addAndCompile` before `markAuxRecursor` / `addToCompletionBlackList` are applied. -/
+partial def isInductiveAuxDecl (env : Environment) (declName : Name) : Bool :=
+  isAuxRecursor env declName ||
+  isNoConfusion env declName ||
+  match declName with
+  | .str p "_redArg" | .str p "_impl" | .str p "_boxed" =>
+    isInductiveAuxDecl env p
+  | .str p "ctorElim" | .str p "ctorIdx" | .str p "casesOn" | .str p "recOn" | .str p "below" =>
+    (env.find? p matches some (.inductInfo _))
+  | .str p "elim" =>
+    (env.find? p matches some (.ctorInfo _))
+  | _ => false
+
 /-- Whether `declName` is a user declaration whose signature must obey `@*` / `@&` on `@[secret]` types. -/
 def isUserCheckedDecl (env : Environment) (declName : Name) : Bool :=
   env.contains declName &&
   !isBuiltinSecretFn declName &&
   !env.isProjectionFn declName &&
+  !isInductiveAuxDecl env declName &&
   Meta.allowCompletion env declName
 
 /--
@@ -400,36 +420,44 @@ value: parameters of `@[secret]` heap types must carry `@*` or `@&` (with `Uniqu
 confirming `@&` keeps no reference), and return types containing `@[secret]` heap types must carry
 `@*`.
 -/
-def checkSecretOwnershipSig (decl : Decl .pure) : CompilerM Unit := do
-  let env ← getEnv
-  unless isUserCheckedDecl env decl.name do return
-  let some info := env.find? decl.name | return
-  let uType := markedType env info
-  let errs ← withIsolatedMeta do
-    let mut errs : Array MessageData := #[]
-    let mut curr := uType
-    let mut idx := 0
-    while (peelAllMarks curr).expr.isForall do
-      let .forallE bName dom body _ := (peelAllMarks curr).expr | break
-      if let some secName ← findSecretHeapType? dom then
-        let p := peelAllMarks dom
-        let label := if bName.isAnonymous || bName.isInternal then s!"parameter #{idx + 1}" else s!"`{bName}`"
-        if p.hasBorrowed then
-          if decl.value matches .code .. && idx < decl.params.size then
-            unless (← liftM (Uniqueness.lendsAt {} decl.name idx)) do
-              errs := errs.push m!"parameter {label} of `@[secret]` type `{.ofConstName secName}` in `{.ofConstName decl.name}` is marked `@&`, but `{.ofConstName decl.name}` keeps or returns a reference to it"
-        else
-          unless (← allSecretHeapHardUnique dom false) do
-            errs := errs.push m!"parameter {label} of `@[secret]` type `{.ofConstName secName}` in `{.ofConstName decl.name}` must be marked `@*` (unique owner) or `@&` (non-escaping borrow); shared reference-counted `@[secret]` values are forbidden"
-      curr := if body.hasLooseBVars then body.instantiate1 (mkConst ``Unit.unit) else body
-      idx := idx + 1
+private partial def checkSecretOwnershipSigWalk (decl : Decl .pure) (curr : Expr) (idx : Nat)
+    (errs : Array MessageData) : MetaM (Array MessageData) := do
+  let peeled := peelAllMarks curr
+  match peeled.expr with
+  | .forallE bName dom body _ =>
+    let mut errs := errs
+    if let some secName ← findSecretHeapType? dom then
+      let p := peelAllMarks dom
+      let label := if bName.isAnonymous || bName.isInternal then s!"parameter #{idx + 1}" else s!"`{bName}`"
+      if p.hasBorrowed then
+        if decl.value matches .code .. && idx < decl.params.size then
+          unless (← liftM (Uniqueness.lendsAt {} decl.name idx)) do
+            errs := errs.push m!"parameter {label} of `@[secret]` type `{.ofConstName secName}` in `{.ofConstName decl.name}` is marked `@&`, but `{.ofConstName decl.name}` keeps or returns a reference to it"
+      else
+        unless (← allSecretHeapHardUnique dom false) do
+          errs := errs.push m!"parameter {label} of `@[secret]` type `{.ofConstName secName}` in `{.ofConstName decl.name}` must be marked `@*` (unique owner) or `@&` (non-escaping borrow); shared reference-counted `@[secret]` values are forbidden"
+    if body.hasLooseBVars then
+      Meta.withLocalDeclD bName dom fun fvar =>
+        checkSecretOwnershipSigWalk decl (body.instantiate1 fvar) (idx + 1) errs
+    else
+      checkSecretOwnershipSigWalk decl body (idx + 1) errs
+  | _ =>
+    let mut errs := errs
     if let some secName ← findSecretHeapType? curr then
       let p := peelAllMarks curr
       if p.hasBorrowed || !(← allSecretHeapHardUnique curr false) then
         errs := errs.push m!"return type of `{.ofConstName decl.name}` contains `@[secret]` type `{.ofConstName secName}` without `@*`; returned `@[secret]` values must be uniquely owned (`@*`)"
     return errs
+
+def checkSecretOwnershipSig (decl : Decl .pure) : CompilerM Bool := do
+  let env ← getEnv
+  unless isUserCheckedDecl env decl.name do return false
+  let some info := env.find? decl.name | return false
+  let uType := markedType env info
+  let errs ← withIsolatedMeta (checkSecretOwnershipSigWalk decl uType 0 #[])
   for err in errs do
     logError err
+  return !errs.isEmpty
 
 /-! ## Fast demand predicates (zero `MetaM` / zero `NGen` on unannotated modules) -/
 
@@ -473,7 +501,9 @@ partial def codeMentionsSecret (env : Environment) (code : Code .pure) : Bool :=
   | .jmp .. | .return _ | .unreach _ => false
 
 def declNeedsSecret (env : Environment) (decl : Decl .pure) : Bool :=
-  if isSecretFn env decl.name || (secretSigExt.find? env decl.name).isSome then
+  if isInductiveAuxDecl env decl.name then
+    false
+  else if isSecretFn env decl.name || (secretSigExt.find? env decl.name).isSome then
     true
   else if exprMentionsSecretType env decl.type || decl.params.any (fun p => exprMentionsSecretType env p.type) then
     true

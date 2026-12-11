@@ -32,10 +32,6 @@ builtin_initialize secretFnExt : TagDeclarationExtension ←
 builtin_initialize secretScrubExt : MapDeclarationExtension Nat ←
   mkMapDeclarationExtension (asyncMode := .sync)
 
-/-- For the batch currently in `.impure`: variables proven uniquely owned (`m_rc == 1`) at `reset` / `dec`. -/
-builtin_initialize uniqueOwnedDeclExt : TagDeclarationExtension ←
-  mkTagDeclarationExtension (asyncMode := .sync)
-
 def isSecretType (env : Environment) (typeName : Name) : Bool :=
   secretTypeExt.isTagged env typeName
 

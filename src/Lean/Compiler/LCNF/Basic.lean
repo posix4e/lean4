@@ -62,12 +62,26 @@ def Purity.withAssertPurity [Inhabited α] (is : Purity) (should : Purity)
 
 scoped macro "purity_tac" : tactic => `(tactic| first | with_reducible rfl | assumption)
 
+inductive Ownership where
+  | shared
+  | borrowed
+  | unique
+  deriving Inhabited, BEq, DecidableEq, Repr, Hashable
+
 structure Param (pu : Purity) where
   fvarId     : FVarId
   binderName : Name
   type       : Expr
-  borrow     : Bool
+  own        : Ownership := .shared
   deriving Inhabited, BEq
+
+@[inline]
+def Param.borrow (p : Param pu) : Bool :=
+  p.own == .borrowed
+
+@[inline]
+def Param.isUnique (p : Param pu) : Bool :=
+  p.own == .unique
 
 def Param.toExpr (p : Param pu) : Expr :=
   .fvar p.fvarId
@@ -369,7 +383,12 @@ structure LetDecl (pu : Purity) where
   binderName : Name
   type : Expr
   value : LetValue pu
+  own : Ownership := .shared
   deriving Inhabited, BEq
+
+@[inline]
+def LetDecl.isUnique (d : LetDecl pu) : Bool :=
+  d.own == .unique
 
 mutual
 
@@ -432,7 +451,8 @@ def FunDecl.updateBinderName : FunDecl pu → Name → FunDecl pu
 @[inline]
 def FunDecl.toParam (decl : FunDecl pu) (borrow : Bool) : Param pu :=
   match decl with
-  | .mk fvarId binderName _ type .. => ⟨fvarId, binderName, type, borrow⟩
+  | .mk fvarId binderName _ type .. =>
+    { fvarId, binderName, type, own := if borrow then .borrowed else .shared }
 
 @[inline]
 def Cases.typeName : Cases pu → Name
@@ -1009,6 +1029,7 @@ structure Signature (pu : Purity) where
   exhaust resources or output a looping computation.
   -/
   safe : Bool := true
+  resultOwn : Ownership := .shared
   deriving Inhabited, BEq
 
 /--

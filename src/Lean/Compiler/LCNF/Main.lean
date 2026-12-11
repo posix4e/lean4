@@ -197,6 +197,7 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
 
   -- Compiling the dependencies above replaced it.
   Uniqueness.setBatch declNames
+  Uniqueness.resetFailedDecls
   if (← isTracingEnabledFor `Compiler.unique.ngen) then
     addTrace `Compiler.unique.ngen m!"batch {(← getNGen).idx} {declNames}"
   let decls := markRecDecls decls

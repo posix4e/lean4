@@ -47,12 +47,16 @@ instance : MonadFVarSubst ToImpureM .pure true where
 instance : MonadFVarSubstState ToImpureM .pure where
   modifySubst f := modify fun s => { s with subst := f s.subst }
 
+def clampOwn (own : Ownership) (type : Expr) : Ownership :=
+  if own == .unique && !type.isPossibleRef then .shared else own
+
 def Param.toImpure (p : Param .pure) : ToImpureM (Param .impure) := do
   let type ← toImpureType p.type
   if type.isVoid || type.isErased then
     addSubst p.fvarId .erased
 
-  let p := { p with type }
+  let own := clampOwn p.own type
+  let p := { p with type, own }
   modifyLCtx fun lctx => lctx.addParam p
   return p
 
@@ -60,8 +64,11 @@ def Param.toImpure (p : Param .pure) : ToImpureM (Param .impure) := do
 def lowerSpillObjs (base : FVarId) (depth : Nat) : CompilerM (Array (LetDecl .impure)) := do
   let mut decls := #[]
   let mut curr := base
+  let baseOwn ← getOwnership .impure base
+  let spillOwn := if baseOwn == .unique then .unique else .shared
   for _ in 0...depth do
     let decl ← mkLetDecl (← mkFreshBinderName `_spill) ImpureType.object (.oproj spillLinkIdx curr)
+    let decl ← decl.updateOwn spillOwn
     decls := decls.push decl
     curr := decl.fvarId
   return decls
@@ -132,7 +139,7 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
   match value with
   | .lit litValue =>
     let type := litValueImpureType litValue
-    let decl := ⟨decl.fvarId, decl.binderName, type, .lit litValue⟩
+    let decl := ⟨decl.fvarId, decl.binderName, type, .lit litValue, .shared⟩
     continueLet decl
   | .proj typeName i fvarId =>
     if let some info ← hasTrivialImpureStructure? typeName then
@@ -151,7 +158,7 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
         let ⟨result, type⟩ := lowerProj fvarId spills ctorInfo fields[i]!
         match result with
         | .erased => continueErased decl.fvarId
-        | _ => return attachLetDecls spills (← continueLet ⟨decl.fvarId, decl.binderName, type, result⟩)
+        | _ => return attachLetDecls spills (← continueLet ⟨decl.fvarId, decl.binderName, type, result, clampOwn decl.own type⟩)
       | .erased =>
         addSubst decl.fvarId .erased
         k.toImpure
@@ -172,7 +179,7 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
       else
         let type ← nameToImpureType ctorVal.induct
         if type.isScalar then
-          let decl := ⟨decl.fvarId, decl.binderName, type, .lit (.impureTypeScalarNumLit type ctorVal.cidx)⟩
+          let decl := ⟨decl.fvarId, decl.binderName, type, .lit (.impureTypeScalarNumLit type ctorVal.cidx), .shared⟩
           let res ← continueLet decl
           return res
 
@@ -207,7 +214,7 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
             | some .erased => loop (i + 1)
             | none => k.toImpure
           loop 0
-        let decl := ⟨decl.fvarId, decl.binderName, ctorInfo.type, .ctor ctorInfo objArgs⟩
+        let decl := ⟨decl.fvarId, decl.binderName, ctorInfo.type, .ctor ctorInfo objArgs, clampOwn decl.own ctorInfo.type⟩
         modifyLCtx fun lctx => lctx.addLetDecl decl
         return attachLetDecls spills (.let decl (← lowerNonObjectFields))
     | some (.defnInfo ..) | some (.opaqueInfo ..) => mkFap name irArgs
@@ -220,7 +227,7 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
   | .fvar fvarId irArgs =>
     let irArgs ← irArgs.mapM (·.toImpure)
     let type := (← toImpureType decl.type).boxed
-    let decl := ⟨decl.fvarId, decl.binderName, type, .fvar fvarId irArgs⟩
+    let decl := ⟨decl.fvarId, decl.binderName, type, .fvar fvarId irArgs, clampOwn decl.own type⟩
     continueLet decl
   | .erased =>
     continueErased decl.fvarId
@@ -235,10 +242,12 @@ where
     k.toImpure
 
   mkFap (name : Name) (args : Array (Arg .impure)) : ToImpureM (Code .impure) := do
-    continueLet ⟨decl.fvarId, decl.binderName, ← toImpureType decl.type, .fap name args⟩
+    let type ← toImpureType decl.type
+    let own := if args.isEmpty then .shared else clampOwn decl.own type
+    continueLet ⟨decl.fvarId, decl.binderName, type, .fap name args, own⟩
 
   mkPap (name : Name) (args : Array (Arg .impure)) : ToImpureM (Code .impure) := do
-    continueLet ⟨decl.fvarId, decl.binderName, ImpureType.object, .pap name args⟩
+    continueLet ⟨decl.fvarId, decl.binderName, ImpureType.object, .pap name args, .shared⟩
 
   mkOverApplication (name : Name) (numParams : Nat) (args : Array (Arg .impure)) :
       ToImpureM (Code .impure) := do
@@ -246,7 +255,7 @@ where
     let firstArgs := args.extract 0 numParams
     let restArgs := args.extract numParams args.size
     let auxDecl ← mkLetDecl (.str decl.binderName "overap") ImpureType.object (.fap name firstArgs)
-    let resDecl := ⟨decl.fvarId, decl.binderName, type, .fvar auxDecl.fvarId restArgs⟩
+    let resDecl := ⟨decl.fvarId, decl.binderName, type, .fvar auxDecl.fvarId restArgs, clampOwn decl.own type⟩
     modifyLCtx fun lctx => lctx.addLetDecl resDecl
     return .let auxDecl (.let resDecl (← k.toImpure))
 
@@ -321,7 +330,7 @@ partial def Alt.toImpure (discr : FVarId) (alt : Alt .pure) : ToImpureM (Alt .im
             addSubst param.fvarId .erased
             loop (i + 1)
           | _ =>
-            let decl := ⟨param.fvarId, param.binderName, type, result⟩
+            let decl := ⟨param.fvarId, param.binderName, type, result, clampOwn param.own type⟩
             modifyLCtx fun lctx => lctx.addLetDecl decl
             return .let decl (← loop (i + 1))
         | none, none => k.toImpure
@@ -350,7 +359,8 @@ where
       if taggedReturn then
         throwError m!"Error while compiling function '{decl.name}': @[tagged_return] is only valid for extern declarations"
       let value ← code.toImpure
-      return { decl with type := resultType, params, value := .code value }
+      let resultOwn := if params.isEmpty then .shared else clampOwn decl.resultOwn resultType
+      return { decl with type := resultType, params, resultOwn, value := .code value }
     | .extern externAttrData =>
       if taggedReturn then
         if resultType.isScalar then
@@ -358,7 +368,8 @@ where
         else
           resultType := ImpureType.tagged
 
-      return { decl with type := resultType, params, value := .extern externAttrData }
+      let resultOwn := if params.isEmpty then .shared else clampOwn decl.resultOwn resultType
+      return { decl with type := resultType, params, resultOwn, value := .extern externAttrData }
 
 public def toImpure : Pass where
   name     := `toImpure

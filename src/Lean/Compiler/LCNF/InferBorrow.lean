@@ -13,7 +13,6 @@ import Lean.Compiler.LCNF.MonadScope
 import Lean.Compiler.LCNF.FVarUtil
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.PrettyPrinter
-import Lean.Compiler.LCNF.Uniqueness.Owned
 import Std.Data.Iterators.Producers.Monadic.Array
 import Std.Data.Iterators.Combinators.Monadic.Zip
 
@@ -93,9 +92,7 @@ where
       match decl.value with
       | .code code =>
         let exported := isExport (← getEnv) decl.name
-        let owned := Uniqueness.ownedParams (← getEnv) decl.name
-        let params := (initParamsIfNotExported exported decl.params).mapIdx fun i p =>
-          if owned.contains i then { p with borrow := false } else p
+        let params := initParamsIfNotExported exported decl.params
         modify fun m =>
           { m with
             map := m.map.insert (.decl decl.name) params,
@@ -106,11 +103,13 @@ where
       | .extern .. => return ()
 
   initParams (ps : Array (Param .impure)) : Array (Param .impure) :=
-    ps.map fun p => { p with borrow := p.type.isPossibleRef }
+    ps.map fun p =>
+      if p.isUnique then p
+      else { p with own := if p.type.isPossibleRef then .borrowed else .shared }
 
   initParamsIfNotExported (exported : Bool) (ps : Array (Param .impure)) : Array (Param .impure) :=
     if exported then
-      ps.map ({ · with borrow := false })
+      ps.map fun p => if p.isUnique then p else { p with own := .shared }
     else
       initParams ps
 
@@ -169,6 +168,7 @@ structure Ctx where
   The declaration that we are currently working inside of.
   -/
   currDecl : Name := default
+  currResultUnique : Bool := false
   /--
   The set of all function parameters in scope. This is used to implement the heuristic at
   `ownArgsUsingParams`.
@@ -311,7 +311,7 @@ where
     match decl.value with
     | .code code =>
       withParams decl.params do
-      withReader (fun ctx => { ctx with currDecl := decl.name }) do
+      withReader (fun ctx => { ctx with currDecl := decl.name, currResultUnique := decl.resultOwn == .unique }) do
         collectCode code
         updateParamMap (.decl decl.name)
     | _ => return ()
@@ -327,7 +327,7 @@ where
           return p
         else if ← isOwned p.fvarId then
           modify fun s => { s with modified := true }
-          return { p with borrow := false }
+          return { p with own := .shared }
         else
           return p
       modify fun s => { s with paramMap := s.paramMap.insert k ps }
@@ -444,7 +444,10 @@ where
       ownParamsUsingArgs args ps (.jpTailCallPreservation jpId)
     | .cases cs => cs.alts.forM (·.forCodeM collectCode)
     | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ => collectCode k
-    | .return .. | .unreach .. => return ()
+    | .return x =>
+      if (← read).currResultUnique then
+        ownFVar x .ownedAnnotation
+    | .unreach .. => return ()
     | .inc .. | .dec .. | .setTag .. | .oset .. | .del .. => unreachable!
 
 
