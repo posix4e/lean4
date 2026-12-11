@@ -403,3 +403,129 @@ error: ownership [E0003]: in `falseClaimProjHeld`, `p` is still held by `b` and 
   match x with
   | none => { a := 0, b := 0 }
   | some p => bumpP (claim% "from option" p)
+
+/-! Under `compiler.unique.debug true`, `eraseProjIncFor` slot-ownership transfer into a `uniq:`
+    `dbgTraceIfShared` marker on the `resetjp` fast path passes cleanly. -/
+structure RowDbg where
+  buf : @* Array Nat
+  other : Array Nat
+
+@[inline] def bumpArrDbg (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
+
+set_option compiler.unique.debug true in
+#guard_msgs in
+@[inline] def RowDbg.bumpBuf (c : @* RowDbg) : @* RowDbg :=
+  { c with buf := bumpArrDbg c.buf 0 }
+
+/-! ## 3-level nested secrets (`Level3 → Level2 → Level1`) and multi-constructor `@[secret]` inductives -/
+
+@[secret] structure Level2 where
+  l1 : Inner
+  c : UInt64
+
+@[secret] structure Level3 where
+  l2 : Level2
+  d : UInt64
+
+@[secret] inductive SecretChoice where
+  | one (a : Inner) (k : UInt64)
+  | two (a : Inner) (b : Inner)
+
+@[secret] inductive SecretOpt where
+  | empty
+  | some (v : Level2)
+
+/-! 3-level nested secret drops and projections pass cleanly. -/
+#guard_msgs in
+@[secret, noinline] def dropLevel3 (x : @* Level3) : UInt64 :=
+  x.d
+
+#guard_msgs in
+@[secret, noinline] def readLevel1DropLevel3 (pubFlag : @pub Bool) (x : @* Level3) : UInt64 :=
+  if pubFlag then 0 else x.l2.l1.a ^^^ x.l2.l1.b ^^^ x.d
+
+#guard_msgs in
+@[secret, noinline] def readLevel2DropLevel3 (pubFlag : @pub Bool) (x : @* Level3) : UInt64 :=
+  if pubFlag then 0 else x.l2.c ^^^ x.d
+
+/-! 3-level `dropinc`: dropping `Level3` without `inc` on grandchild `l1` triggers transitive `E0006` + `E0002`. -/
+set_option compiler.ownership.testFault "dropinc" in
+/--
+error: ownership [E0006]: in `readLevel1NoInc`, cannot free `x` while `l1` is still borrowed from it
+---
+error: ownership [E0002]: in `readLevel1NoInc`, `l1` is used after it was freed
+---
+error: ownership [E0002]: in `readLevel1NoInc`, `l1` is freed after it was freed
+-/
+#guard_msgs in
+@[secret, noinline] def readLevel1NoInc (pubFlag : @pub Bool) (x : @* Level3) : UInt64 :=
+  if pubFlag then 0 else x.l2.l1.a ^^^ x.l2.l1.b ^^^ x.d
+
+/-! 3-level `dropdec`: leaking `Level3` leaves `l2` holding `l1` (`E0002` + `E0007`). -/
+set_option compiler.ownership.testFault "dropdec" in
+/--
+error: ownership [E0002]: in `readLevel1Leak`, `l1` is wiped and freed while a field of `l2` still holds it
+---
+error: ownership [E0007]: in `readLevel1Leak`, `x` is neither returned, passed on nor freed on some path
+-/
+#guard_msgs in
+@[secret, noinline] def readLevel1Leak (pubFlag : @pub Bool) (x : @* Level3) : UInt64 :=
+  if pubFlag then 0 else x.l2.l1.a ^^^ x.l2.l1.b ^^^ x.d
+
+/-! 2-constructor `@[secret]` inductive drops and case-projections pass cleanly. -/
+#guard_msgs in
+@[secret, noinline] def dropSecretChoice (_c : @* SecretChoice) : UInt64 :=
+  0
+
+#guard_msgs in
+@[secret, noinline] def useSecretChoice (pubFlag : @pub Bool) (c : @pub @* SecretChoice) : UInt64 :=
+  if pubFlag then 0
+  else match c with
+    | .one a k => a.a ^^^ a.b ^^^ k
+    | .two a _ => a.a ^^^ a.b
+
+/-! Multi-constructor `@[secret]` inductive with scalar nullary ctor refines scalar cleanly. -/
+#guard_msgs in
+@[secret, noinline] def useSecretOpt (o : @pub @* SecretOpt) : UInt64 :=
+  match o with
+  | .empty => 0
+  | .some v => v.l1.a ^^^ v.c
+
+/-! 2-constructor `dropinc`: dropping `c` without `inc` on projected `a` triggers `E0006` + `E0002`. -/
+set_option compiler.ownership.testFault "dropinc" in
+/--
+error: ownership [E0006]: in `useSecretChoiceNoInc`, cannot free `c` while `a` is still borrowed from it
+---
+error: ownership [E0002]: in `useSecretChoiceNoInc`, `a` is used after it was freed
+---
+error: ownership [E0002]: in `useSecretChoiceNoInc`, `a` is freed after it was freed
+-/
+#guard_msgs in
+@[secret, noinline] def useSecretChoiceNoInc (pubFlag : @pub Bool) (c : @pub @* SecretChoice) : UInt64 :=
+  if pubFlag then 0
+  else match c with
+    | .one a k => a.a ^^^ a.b ^^^ k
+    | .two a _ => a.a ^^^ a.b
+
+/-! 2-constructor `dropdec`: leaking `c` on a branch leaves `a` held by `c` (`E0002` + `E0007`). -/
+set_option compiler.ownership.testFault "dropdec" in
+/--
+error: ownership [E0002]: in `useSecretChoiceLeak`, `a` is wiped and freed while a field of `c` still holds it
+---
+error: ownership [E0007]: in `useSecretChoiceLeak`, `c` is neither returned, passed on nor freed on some path
+-/
+#guard_msgs in
+@[secret, noinline] def useSecretChoiceLeak (pubFlag : @pub Bool) (c : @pub @* SecretChoice) : UInt64 :=
+  if pubFlag then 0
+  else match c with
+    | .one a k => a.a ^^^ a.b ^^^ k
+    | .two a _ => a.a ^^^ a.b
+
+/-! 2-constructor `dupdec`: double-freeing `SecretChoice` triggers `E0002`. -/
+set_option compiler.ownership.testFault "dupdec" in
+/--
+error: ownership [E0002]: in `dropSecretChoiceTwice`, `_c` is freed after it was freed
+-/
+#guard_msgs in
+@[secret, noinline] def dropSecretChoiceTwice (_c : @* SecretChoice) : UInt64 :=
+  0

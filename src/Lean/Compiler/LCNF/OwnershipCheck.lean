@@ -312,7 +312,10 @@ def St.obj? (st : St) (x : FVarId) : Option (FVarId × Obj) :=
   (st.objs[id]?).map (id, ·)
 
 def St.newObj (st : St) (x : FVarId) (o : Obj) : St :=
-  { st with aliasOf := st.aliasOf.insert x x, objs := st.objs.insert x o }
+  let cleanName := match o.name with
+    | .num p _ => if !p.isAnonymous && !p.getRoot.toString.startsWith "_" then p else o.name
+    | n => n
+  { st with aliasOf := st.aliasOf.insert x x, objs := st.objs.insert x { o with name := cleanName } }
 
 def St.set (st : St) (id : FVarId) (o : Obj) : St :=
   { st with objs := st.objs.insert id o }
@@ -374,10 +377,15 @@ def err (code : String) (msg : String) : M Unit := do
   let msg := s!"ownership [{code}]: in `{(← read).root}`, {msg}"
   modify fun o => if o.errors.contains msg then o else { o with errors := o.errors.push msg }
 
+def prettyVarName (n : Name) : Name :=
+  match n with
+  | .num p _ => if !p.isAnonymous && !p.getRoot.toString.startsWith "_" then p else n
+  | _ => n
+
 def nameOf (x : FVarId) : M Name := do
-  if let some p ← findParam? (pu := .impure) x then return p.binderName
-  if let some d ← findLetDecl? (pu := .impure) x then return d.binderName
-  return x.name
+  if let some p ← findParam? (pu := .impure) x then return prettyVarName p.binderName
+  if let some d ← findLetDecl? (pu := .impure) x then return prettyVarName d.binderName
+  return prettyVarName x.name
 
 def displayNameOf (x : FVarId) (o : Obj) : M Name := do
   let n ← nameOf x
@@ -467,10 +475,14 @@ def checkReadable (st : St) (x : FVarId) (what : String := "used") : M Unit := d
 /--
 Check NLL active loans (`E0006`) on `parentId` before consuming, dropping, resetting, or
 overwriting `slot?`. If `slot? = some i`, disjoint slots `j ≠ i` are exempt; if `slot? = none`,
-any active un-`inc`'d derived borrow in `liveAfter` conflicts.
+any active un-`inc`'d derived borrow (including transitively through un-`inc`'d intermediate
+projections, e.g. `Level3 → Level2 → Level1`) in `liveAfter` conflicts.
 -/
-def checkLoans (st : St) (parentId : FVarId) (parentName : Name) (liveAfter : FVarIdSet)
-    (action : String) (slot? : Option Nat := none) (exemptVar? : Option FVarId := none) : M Unit := do
+partial def checkLoans (st : St) (parentId : FVarId) (parentName : Name) (liveAfter : FVarIdSet)
+    (action : String) (slot? : Option Nat := none) (exemptVar? : Option FVarId := none)
+    (visited : FVarIdSet := {}) : M Unit := do
+  if visited.contains parentId then return
+  let visited := visited.insert parentId
   for (cid, co) in st.objs do
     if co.refinedScalar then continue
     if co.life matches .moved _ | .freed _ then continue
@@ -488,6 +500,8 @@ def checkLoans (st : St) (parentId : FVarId) (parentName : Name) (liveAfter : FV
         acc || (target == cid && liveAfter.contains v)
     if isLive then
       err "E0006" s!"cannot {action} `{parentName}` while `{co.name}` is still borrowed from it"
+    -- Transitive check: freeing/moving/overwriting `cid` also frees any un-`inc`'d children of `cid`.
+    checkLoans st cid parentName liveAfter action (slot? := none) (exemptVar? := exemptVar?) (visited := visited)
 
 /-- Check whether `x` is valid to mutate in place (`E0001`, `E0002`, `E0003`, `E0004`, `E0006`, `E0008`). -/
 def checkWritable (st : St) (x : FVarId) (liveAfter : FVarIdSet) (action : String)
@@ -629,6 +643,38 @@ def consume (st : St) (x : FVarId) (to : String) (liveAfter : FVarIdSet)
     o := { o with life := .moved "moved" }
   return st.set id o
 
+/--
+Detach children held by `parentId` when `parentId` is freed.
+- Shallow `del` (`isDel = true`) transfers slot ownership (`owners := 1`) to direct un-`inc`'d
+  children without freeing them.
+- Deep `dec` (`isDel = false`) frees un-`inc`'d children (`owners == 0`) and **recursively**
+  detaches/frees their descendants along `heldBy` chains (`Level3 → Level2 → Level1`), while
+  leaving promoted children (`owners > 0`, e.g. `l1` after `inc l1`) alive and detached.
+-/
+partial def detachAndFreeChildren (st : St) (parentId : FVarId) (isDel : Bool)
+    (visited : FVarIdSet := {}) : St := Id.run do
+  if visited.contains parentId then return st
+  let visited := visited.insert parentId
+  let childIds := st.objs.fold (init := #[]) fun acc cid co =>
+    if (co.heldBy.map (·.1)) == some parentId then acc.push cid else acc
+  let mut st := st
+  for cid in childIds do
+    let some c := st.objs[cid]? | continue
+    let c := { c with heldBy := none }
+    if isDel then
+      let c :=
+        if c.owners.isZero && !(c.life matches .freed _ | .moved _) then
+          { c with owners := .exact 1 }
+        else c
+      st := st.set cid c
+    else
+      if c.owners.isZero && !(c.life matches .freed _ | .moved _) then
+        st := st.set cid { c with life := .freed "freed" }
+        st := detachAndFreeChildren st cid (isDel := false) (visited := visited)
+      else
+        st := st.set cid c
+  return st
+
 /-- Deep `dec x n` (when `!persistent`) or shallow `del x`. -/
 def dropHandle (st : St) (x : FVarId) (n : Nat) (isDel : Bool) (decPersistent : Bool)
     (liveAfter : FVarIdSet) : M St := do
@@ -677,15 +723,8 @@ def dropHandle (st : St) (x : FVarId) (n : Nat) (isDel : Bool) (decPersistent : 
                   let co' := if co'.owners.isZero && !(co'.life matches .freed _ | .moved _)
                     then { co' with life := .freed "freed" } else co'
                   st := st.set cid co'
-              -- Detach children held by `id` itself (e.g. `a := oproj[0] fst; inc a; dec fst`).
-              let childIds := st.objs.fold (init := #[]) fun acc cid co =>
-                if (co.heldBy.map (·.1)) == some id then acc.push cid else acc
-              for cid in childIds do
-                if let some co := st.objs[cid]? then
-                  let co' := { co with heldBy := none }
-                  let co' := if co'.owners.isZero && !(co'.life matches .freed _ | .moved _)
-                    then { co' with life := .freed "freed" } else co'
-                  st := st.set cid co'
+              -- Detach children held by `id` itself (transitively along `heldBy` chains).
+              st := detachAndFreeChildren st id (isDel := false)
               return st
     err "E0002" s!"`{← nameOf x}` is freed, but this function holds no reference of its own to it"
     return st
@@ -715,24 +754,8 @@ def dropHandle (st : St) (x : FVarId) (n : Nat) (isDel : Bool) (decPersistent : 
       owners := .exact 0
       life := if freed then .freed "freed" else .moved "dropped" }
     st := st.set id o'
-    -- Update children whose `heldBy` was `id`.
-    let childIds := st.objs.fold (init := #[]) fun acc cid co =>
-      if (co.heldBy.map (·.1)) == some id then acc.push cid else acc
-    for cid in childIds do
-      let some c := st.objs[cid]? | continue
-      let c := { c with heldBy := none }
-      let c :=
-        if isDel then
-          -- Shallow `del` leaves non-emptied child slots alive as owned values.
-          if c.owners.isZero && !(c.life matches .freed _ | .moved _) then
-            { c with owners := .exact 1 }
-          else c
-        else
-          -- Deep `dec` / `lean_wipe_release_ctor`: frees child iff child has no own ref (`owners == 0`).
-          if c.owners.isZero && !(c.life matches .freed _ | .moved _) then
-            { c with life := .freed "freed" }
-          else c
-      st := st.set cid c
+    -- Update children whose `heldBy` was `id` (transitively for deep `dec`).
+    st := detachAndFreeChildren st id (isDel := isDel)
   else
     st := st.set id { o with owners := nextOwners }
   return st
@@ -975,13 +998,40 @@ def evalLet (st : St) (decl : LetDecl .impure) (liveAfter : FVarIdSet) : M St :=
           if isClaim then
             err "E0004" s!"cannot claim persistent constant `{← nameOf y}` as unique (`@*`)"
           return { st with aliasOf := st.aliasOf.insert x yid }
+        let mut st := st
+        let mut yo := yo
         if yo.owners.isZero then
-          if isClaim then
-            err "E0003" s!"cannot claim un-owned borrow `{← nameOf y}` as unique (`@*`)"
-          else
-            err "E0005" s!"un-owned borrow `{← nameOf y}` escapes by being passed to `dbgTraceIfShared`"
-          return { st with aliasOf := st.aliasOf.insert x yid }
-        let mut st := { st with aliasOf := st.aliasOf.insert x yid }
+          -- Allow `eraseProjIncFor` slot-ownership transfer out of an exclusive parent container
+          -- into `dbgTraceIfShared` (e.g. `compiler.unique.debug = true` markers on `resetjp` fast
+          -- path before `oset` refills the slot).
+          let mut transferred := false
+          if let some (pid, slot) := yo.heldBy then
+            if !yo.isArrayBorrow then
+              if let some po := st.objs[pid]? then
+                if st.isExclusive pid po && !po.emptySlots.contains slot then
+                  checkLoans st pid po.name liveAfter s!"move slot {slot} of" (slot? := some slot) (exemptVar? := some y)
+                  st := st.set pid { po with
+                    emptySlots := po.emptySlots.push slot
+                    promotedSlots := po.promotedSlots.filter (· != slot)
+                  }
+                  let siblingIds := st.objs.fold (init := #[]) fun acc cid co =>
+                    if cid != yid && co.heldBy == some (pid, slot) then acc.push cid else acc
+                  for cid in siblingIds do
+                    if let some co := st.objs[cid]? then
+                      let co' := { co with heldBy := none }
+                      let co' := if co'.owners.isZero && !(co'.life matches .freed _ | .moved _)
+                        then { co' with life := .moved "moved" } else co'
+                      st := st.set cid co'
+                  yo := { yo with heldBy := none, owners := .exact 1 }
+                  st := st.set yid yo
+                  transferred := true
+          if !transferred then
+            if isClaim then
+              err "E0003" s!"cannot claim un-owned borrow `{← nameOf y}` as unique (`@*`)"
+            else
+              err "E0005" s!"un-owned borrow `{← nameOf y}` escapes by being passed to `dbgTraceIfShared`"
+            return { st with aliasOf := st.aliasOf.insert x yid }
+        st := { st with aliasOf := st.aliasOf.insert x yid }
         let liveParent? : Option Obj :=
           match yo.heldBy with
           | some (pid, _) =>
@@ -1232,13 +1282,22 @@ def transferJmp (st : St) (info : JpInfo) (args : Array (Arg .impure)) : M (JpKe
   -- Prune dead, already-discharged local variables not live in `info.liveIn` so `St.join` stays
   -- compact while preserving any leaked branch-local handles (`owners > 0`).
   let paramSet := ps.foldl (init := ({} : FVarIdSet)) fun acc p => acc.insert p.fvarId
+  -- Keep transitive `heldBy` ancestors of any variable live in `info.liveIn` / `paramSet`.
+  let mut neededAncestors : FVarIdSet := info.liveIn.union paramSet
+  for (cid, _) in st.objs do
+    if neededAncestors.contains cid then
+      let mut cur := cid
+      for _ in *...16 do
+        match st.objs[cur]?.bind (·.heldBy) with
+        | some (pid, _) =>
+          neededAncestors := neededAncestors.insert pid
+          cur := pid
+        | none => break
   let keepVar (id : FVarId) (o : Obj) : Bool :=
-    info.liveIn.contains id || paramSet.contains id ||
+    neededAncestors.contains id ||
     -- Keep if any live alias points to `id`, or if `id` is an un-discharged owned leak.
     (!o.refinedScalar && !o.borrowed && !o.persistent && !o.escaped && !o.fromClaimSeed &&
-      !(o.life matches .moved _ | .freed _) && o.owners.isPositive) ||
-    st.objs.fold (init := false) (fun acc cid co =>
-      acc || ((co.heldBy.map (·.1)) == some id && info.liveIn.contains cid))
+      !(o.life matches .moved _ | .freed _) && o.owners.isPositive)
   let mut prunedObjs : Std.HashMap FVarId Obj := {}
   for (id, o) in st.objs do
     if keepVar id o then
@@ -1282,10 +1341,28 @@ partial def evalCode (st : St) (code : LCode) : M Unit := do
         | some prev => prev.join nextSt
         | none => nextSt
       { o with jpEntries := o.jpEntries.insert key merged }
-  | .cases _ _ discr alts =>
+  | .cases typeName _ discr alts =>
     checkReadable st discr
     let known? := st.knownBool[discr]?
     let isSharedTarget? := st.isSharedOf[discr]?
+    let defaultIsScalar ← do
+      if alts.any (·.1.isNone) then
+        let env ← getEnv
+        match env.find? typeName with
+        | some (.inductInfo iv) =>
+          let matchedCtors := alts.foldl (init := ({} : NameSet)) fun acc (i?, _) =>
+            match i? with | some ci => acc.insert ci.name | none => acc
+          let mut allRemainingScalar := true
+          for c in iv.ctors do
+            unless matchedCtors.contains c do
+              let layout? ← (try some <$> getCtorLayout c catch _ => pure none)
+              if !(layout?.any (·.ctorInfo.isScalar)) then
+                allRemainingScalar := false
+                break
+          pure allRemainingScalar
+        | _ => pure false
+      else
+        pure false
     for (info?, altCode) in alts do
       match info?, known? with
       | some info, some true =>
@@ -1294,7 +1371,8 @@ partial def evalCode (st : St) (code : LCode) : M Unit := do
         if info.name == ``Bool.true then continue
       | _, _ => pure ()
       let mut armSt := st
-      if let some info := info? then
+      match info? with
+      | some info =>
         if info.name == ``Bool.false then
           armSt := { armSt with knownBool := armSt.knownBool.insert discr false }
           if let some target := isSharedTarget? then
@@ -1303,6 +1381,10 @@ partial def evalCode (st : St) (code : LCode) : M Unit := do
           armSt := { armSt with knownBool := armSt.knownBool.insert discr true }
         else if info.isScalar then
           -- Scalar constructor refinement (e.g. `Option.none`, `List.nil`): no heap drop needed.
+          if let some (did, do_) := armSt.obj? discr then
+            armSt := armSt.set did { do_ with refinedScalar := true }
+      | none =>
+        if defaultIsScalar then
           if let some (did, do_) := armSt.obj? discr then
             armSt := armSt.set did { do_ with refinedScalar := true }
       evalCode armSt altCode
@@ -1676,7 +1758,7 @@ public def ownershipCheck : Pass where
       if let some s := Ownership.extractClosedStrLit? d then
         closedStrs := closedStrs.insert d.name s
     for d in decls do
-      if isBoxedName d.name then continue
+      if isBoxedName d.name || Secret.isInductiveAuxDecl env d.name then continue
       if kind.isEmpty && Uniqueness.isFailedDecl env d.name then continue
       let d' ← match d.value with
         | .code body =>

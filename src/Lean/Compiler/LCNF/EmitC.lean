@@ -101,9 +101,17 @@ end ImpureType
 
 open ImpureType
 
+public structure SecretCtorWipe where
+  info : CtorInfo
+  /-- `(objSlotIdx, childTypeName, leafChildInfo?)`: `some ci` emits inline
+      `lean_wipe_release_ctor` for leaf single-ctor secret children; `none` invokes the per-type
+      recursive wipe-release helper `_lean_wipe_release_<childTypeName>`. -/
+  secretChildren : Array (Nat × Name × Option CtorInfo)
+  deriving Inhabited
+
 public inductive SecretWipeInfo where
-  | single (info : CtorInfo) (secretChildren : Array (Nat × CtorInfo))
-  | multi (hasScalar : Bool) (ctors : Array CtorInfo)
+  | single (ctor : SecretCtorWipe)
+  | multi (typeName : Name) (hasScalar : Bool) (ctors : Array SecretCtorWipe)
   deriving Inhabited
 
 structure Context where
@@ -137,6 +145,9 @@ structure State where
   varMangleCache : Std.HashMap Name String := {}
   funMangleCache : Std.HashMap Name String := {}
   funInitMangleCache : Std.HashMap Name String := {}
+  secretWipeHelperNames : Std.HashMap Name String := {}
+  secretWipeHelperDecls : String := ""
+  secretWipeHelperDefs : String := ""
 
 abbrev EmitM := ReaderT Context StateRefT State CompilerM
 
@@ -356,26 +367,75 @@ def instantiateForallPrefix (t : Expr) (args : Array Expr) : Expr :=
       e.instantiate subst.toArray
   go 0 t []
 
-def oprojMonoType? (env : Environment) (baseTy : Expr) (objIdx : Nat) :
+def oprojMonoTypeForCtor? (env : Environment) (ctorName : Name) (typeArgs : Array Expr) (objIdx : Nat) :
     CoreM (Option Expr) := do
-  let .const indName _ := baseTy.getAppFn | return none
-  let some (.inductInfo iv) := env.find? indName | return none
-  let [ctorName] := iv.ctors | return none
   let some (.ctorInfo cv) := env.find? ctorName | return none
   let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) | return none
-  let typeArgs := baseTy.getAppArgs
   if typeArgs.size < cv.numParams then return none
   let mut cur := instantiateForallPrefix cv.type (typeArgs.extract 0 cv.numParams)
   for j in 0...cv.numFields do
     let .forallE _ fieldTy body _ := cur | return none
     if let some (.object i _) := layout.fieldInfo[j]? then
       if i == objIdx then
-        return some fieldTy
+        return some fieldTy.consumeMData
     cur := body.instantiate1 erasedExpr
   return none
 
+def oprojMonoType? (env : Environment) (baseTy : Expr) (objIdx : Nat) :
+    CoreM (Option Expr) := do
+  let baseTy := baseTy.consumeMData
+  let .const indName _ := baseTy.getAppFn.consumeMData | return none
+  let some (.inductInfo iv) := env.find? indName | return none
+  let [ctorName] := iv.ctors | return none
+  oprojMonoTypeForCtor? env ctorName baseTy.getAppArgs objIdx
+
+/-- Unwrap single-field trivial `@[secret]` structures (erased at runtime) to the underlying
+    `@[secret]` inductive type name that owns the heap layout. -/
+partial def resolveSecretInductive? (env : Environment) (typeName : Name) (visited : List Name := []) :
+    CoreM (Option Name) := do
+  if visited.contains typeName then return none
+  unless Secret.isSecretType env typeName do return none
+  let some (.inductInfo _) := env.find? typeName | return none
+  if let some triv ← hasTrivialStructure? typeName then
+    let some (.ctorInfo cv) := env.find? triv.ctorName | return none
+    let mut cur := cv.type
+    for _ in 0...(triv.numParams + triv.fieldIdx) do
+      let .forallE _ _ body _ := cur | return none
+      cur := body.instantiate1 erasedExpr
+    let .forallE _ fieldTy _ _ := cur | return none
+    let .const innerName _ := fieldTy.consumeMData.getAppFn.consumeMData | return none
+    return ← resolveSecretInductive? env innerName (typeName :: visited)
+  return some typeName
+
+/-- Check whether `indName` (a non-trivial `@[secret]` inductive) has at least one heap constructor. -/
+def secretInductiveHasRefCtor (env : Environment) (indName : Name) : CoreM Bool := do
+  let some (.inductInfo iv) := env.find? indName | return false
+  for c in iv.ctors do
+    if let some layout ← (try some <$> getCtorLayout c catch _ => pure none) then
+      if layout.ctorInfo.isRef then
+        return true
+  return false
+
+/-- One-level check: does `ctorName` contain any object field whose resolved type is a
+    `@[secret]` inductive with a heap representation? Always terminates even on recursive types. -/
+def ctorHasSecretInductiveChild (env : Environment) (ctorName : Name) : CoreM Bool := do
+  let some (.ctorInfo cv) := env.find? ctorName | return false
+  if cv.numParams > 0 then return false
+  let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) | return false
+  if layout.ctorInfo.size == 0 then return false
+  let mut cur := cv.type
+  for j in 0...cv.numFields do
+    let .forallE _ fieldTy body _ := cur | break
+    if let some (.object _ _) := layout.fieldInfo[j]? then
+      if let .const childName _ := fieldTy.consumeMData.getAppFn.consumeMData then
+        if let some resolved ← resolveSecretInductive? env childName then
+          if ← secretInductiveHasRefCtor env resolved then
+            return true
+    cur := body.instantiate1 erasedExpr
+  return false
+
 def secretChildrenForCtor (env : Environment) (ctorName : Name) :
-    CoreM (Array (Nat × CtorInfo)) := do
+    CoreM (Array (Nat × Name × Option CtorInfo)) := do
   let some (.ctorInfo cv) := env.find? ctorName | return #[]
   if cv.numParams > 0 then return #[]
   let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) | return #[]
@@ -385,39 +445,51 @@ def secretChildrenForCtor (env : Environment) (ctorName : Name) :
   for j in 0...cv.numFields do
     let .forallE _ fieldTy body _ := cur | break
     if let some (.object objIdx _) := layout.fieldInfo[j]? then
-      if let .const childTypeName _ := fieldTy.getAppFn then
-        if Secret.isSecretType env childTypeName then
-          if let some (.inductInfo civ) := env.find? childTypeName then
-            if let [childCtor] := civ.ctors then
+      if let .const childTypeName _ := fieldTy.consumeMData.getAppFn.consumeMData then
+        if let some resolved ← resolveSecretInductive? env childTypeName then
+          if let some (.inductInfo civ) := env.find? resolved then
+            match civ.ctors with
+            | [childCtor] =>
               if let some cl ← (try some <$> getCtorLayout childCtor catch _ => pure none) then
-                if cl.ctorInfo.isRef && cl.ctorInfo.size == 0 then
-                  out := out.push (objIdx, cl.ctorInfo)
+                if cl.ctorInfo.isRef then
+                  if ← ctorHasSecretInductiveChild env childCtor then
+                    out := out.push (objIdx, resolved, none)
+                  else
+                    out := out.push (objIdx, resolved, some cl.ctorInfo)
+            | _ =>
+              if ← secretInductiveHasRefCtor env resolved then
+                out := out.push (objIdx, resolved, none)
     cur := body.instantiate1 erasedExpr
   return out
 
 def secretWipeInfoForType? (env : Environment) (typeName : Name) :
     CoreM (Option SecretWipeInfo) := do
-  unless Secret.isSecretType env typeName do return none
-  let some (.inductInfo iv) := env.find? typeName | return none
+  let some resolved ← resolveSecretInductive? env typeName | return none
+  let some (.inductInfo iv) := env.find? resolved | return none
   match iv.ctors with
   | [] => return none
   | [ctorName] =>
     let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) | return none
     if !layout.ctorInfo.isRef then return none
     let kids ← secretChildrenForCtor env ctorName
-    return some (.single layout.ctorInfo kids)
+    return some (.single { info := layout.ctorInfo, secretChildren := kids })
   | ctorNames =>
-    let mut infos := #[]
+    let mut hasScalar := false
+    let mut refCtors : Array SecretCtorWipe := #[]
     for c in ctorNames do
       let some layout ← (try some <$> getCtorLayout c catch _ => pure none) | return none
-      infos := infos.push layout.ctorInfo
-    let refCtors := infos.filter (·.isRef)
+      if layout.ctorInfo.isScalar then
+        hasScalar := true
+      else if layout.ctorInfo.isRef then
+        let kids ← secretChildrenForCtor env c
+        refCtors := refCtors.push { info := layout.ctorInfo, secretChildren := kids }
     if refCtors.isEmpty then return none
-    return some (.multi (infos.any (·.isScalar)) refCtors)
+    return some (.multi resolved hasScalar refCtors)
 
 structure SecretWipeScanState where
   varMono : Std.HashMap FVarId Expr := {}
   exactCtor : Std.HashMap FVarId CtorInfo := {}
+  branchCtor : Std.HashMap FVarId CtorInfo := {}
   ctorFields : Std.HashMap FVarId (Array (Option Expr)) := {}
   jpArgs : Std.HashMap FVarId (Array (Option Expr × Option CtorInfo)) := {}
 
@@ -436,10 +508,10 @@ public partial def collectSecretWipeMap (decl : Decl .impure) (code : Code .impu
   for (fvarId, info) in finalSt.exactCtor do
     if Secret.isSecretCtor env info.name && info.isRef then
       let kids ← secretChildrenForCtor env info.name
-      wipeMap := wipeMap.insert fvarId (.single info kids)
+      wipeMap := wipeMap.insert fvarId (.single { info, secretChildren := kids })
   for (fvarId, mty) in finalSt.varMono do
     unless wipeMap.contains fvarId do
-      if let .const typeName _ := mty.getAppFn then
+      if let .const typeName _ := mty.consumeMData.getAppFn.consumeMData then
         if let some w ← secretWipeInfoForType? env typeName then
           wipeMap := wipeMap.insert fvarId w
   return wipeMap
@@ -477,9 +549,14 @@ where
         let ty? ← match st.ctorFields[base]? >>= (·[idx]? |>.join) with
           | some ty => pure (some ty)
           | none =>
-            match st.varMono[base]? with
-            | some baseTy => oprojMonoType? env baseTy idx
-            | none => pure none
+            match st.branchCtor[base]? with
+            | some ci =>
+              let typeArgs := (st.varMono[base]?).map (·.consumeMData.getAppArgs) |>.getD #[]
+              oprojMonoTypeForCtor? env ci.name typeArgs idx
+            | none =>
+              match st.varMono[base]? with
+              | some baseTy => oprojMonoType? env baseTy idx
+              | none => pure none
         if let some ty := ty? then
           modify fun s => { s with varMono := s.varMono.insert ld.fvarId ty }
       | _ => pure ()
@@ -515,6 +592,8 @@ where
       for alt in cs.alts do
         match alt with
         | .ctorAlt info body =>
+          let prevBranch := (← get).branchCtor
+          modify fun s => { s with branchCtor := s.branchCtor.insert cs.discr info }
           if Secret.isSecretCtor env info.name then
             modify fun s => { s with varMono := s.varMono.insert cs.discr (mkConst info.name.getPrefix) }
             let prevCi? := (← get).exactCtor[cs.discr]?
@@ -525,6 +604,7 @@ where
               modify fun s => { s with exactCtor := s.exactCtor.insert cs.discr prev }
           else
             visit body
+          modify fun s => { s with branchCtor := prevBranch }
         | .default body => visit body
     | .uset (k := k) .. | .sset (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
     | .dec (k := k) .. | .del (k := k) .. | .oset (k := k) .. => visit k
@@ -1008,6 +1088,99 @@ where
 
 mutual
 
+partial def emitSecretCtorWipeExpr (vExpr : String) (cw : SecretCtorWipe) (alreadyReleasedObjs : Bool) :
+    EmitM Unit := do
+  let info := cw.info
+  if alreadyReleasedObjs && info.size > 0 then
+    emitCApp3 "lean_wipe_free_ctor" vExpr 0
+      (ctorScalarSizeExpression (info.size + info.usize) info.ssize)
+    emitLn ";"
+  else
+    for (slotIdx, childTypeName, leafChildInfo?) in cw.secretChildren do
+      match leafChildInfo? with
+      | some childInfo =>
+        emit "lean_wipe_release_ctor(lean_ctor_get("; emit vExpr; emit ", "; emit slotIdx; emit "), "
+        emit childInfo.size; emit ", "
+        emit (ctorScalarSizeExpression childInfo.usize childInfo.ssize); emitLn ");"
+      | none =>
+        let helper ← ensureSecretWipeHelper childTypeName
+        emit helper; emit "(lean_ctor_get("; emit vExpr; emit ", "; emit slotIdx; emitLn "));"
+      emit "lean_ctor_set("; emit vExpr; emit ", "; emit slotIdx; emitLn ", lean_box(0));"
+    emitCApp3 "lean_wipe_free_ctor" vExpr info.size
+      (ctorScalarSizeExpression info.usize info.ssize)
+    emitLn ";"
+
+partial def emitSecretWipeExpr (vExpr : String) (wipeInfo : SecretWipeInfo) (alreadyReleasedObjs : Bool) :
+    EmitM Unit := do
+  match wipeInfo with
+  | .single cw =>
+    emitSecretCtorWipeExpr vExpr cw alreadyReleasedObjs
+  | .multi _ hasScalar refCtors =>
+    let emitSwitch : EmitM Unit := do
+      emit "switch("; emitCApp1 "lean_obj_tag" vExpr; emitLn ")"
+      withEmitBlock do
+        for cw in refCtors do
+          emit "case "; emit cw.info.cidx; emitLn ":"
+          emitSecretCtorWipeExpr vExpr cw alreadyReleasedObjs
+          emitLn "break;"
+        emitLn "default: break;"
+    if hasScalar then
+      emit "if (!"; emitCApp1 "lean_is_scalar" vExpr; emitLn ")"
+      withEmitBlock emitSwitch
+    else
+      emitSwitch
+
+partial def ensureSecretWipeHelper (typeName : Name) : EmitM String := do
+  if let some existing := (← get).secretWipeHelperNames[typeName]? then
+    return existing
+  let fnName := typeName.mangle (pre := "_lean_wipe_release_")
+  modify fun s => {
+    s with
+    secretWipeHelperNames := s.secretWipeHelperNames.insert typeName fnName
+    secretWipeHelperDecls := s.secretWipeHelperDecls ++ s!"static LEAN_NO_SIMD_ATTR void {fnName}(lean_object*);\n"
+  }
+  let wipeInfo? ← secretWipeInfoForType? (← getEnv) typeName
+  let savedBuf := (← get).buf
+  modify fun s => { s with buf := "" }
+  emitLn s!"static LEAN_NO_SIMD_ATTR void {fnName}(lean_object* _o)"
+  withEmitBlock do
+    match wipeInfo? with
+    | none =>
+      emitLn "lean_dec(_o);"
+    | some (.single cw) =>
+      emitLn "if (lean_is_exclusive(_o))"
+      withEmitBlock do
+        emitSecretCtorWipeExpr "_o" cw (alreadyReleasedObjs := false)
+      emitLn "else"
+      withEmitBlock do
+        emitLn "lean_dec_ref(_o);"
+    | some (.multi _ hasScalar refCtors) =>
+      if hasScalar then
+        emitLn "if (lean_is_scalar(_o)) return;"
+      emitLn "if (lean_is_exclusive(_o))"
+      withEmitBlock do
+        emitLn "switch(lean_obj_tag(_o))"
+        withEmitBlock do
+          for cw in refCtors do
+            emit "case "; emit cw.info.cidx; emitLn ":"
+            emitSecretCtorWipeExpr "_o" cw (alreadyReleasedObjs := false)
+            emitLn "break;"
+          emitLn "default: break;"
+      emitLn "else"
+      withEmitBlock do
+        emitLn "lean_dec_ref(_o);"
+  let defCode := (← get).buf
+  modify fun s => {
+    s with
+    buf := savedBuf
+    secretWipeHelperDefs := s.secretWipeHelperDefs ++ defCode
+  }
+  return fnName
+
+end
+
+mutual
+
 partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
   match code with
   | .jp (k := k) .. => emitBasicBlock k
@@ -1052,40 +1225,10 @@ where
       emitCApp2 incFn fvarId n
     emitLn ";"
 
-  emitSecretSingleWipe (fvarId : FVarId) (info : CtorInfo)
-      (secretChildren : Array (Nat × CtorInfo)) (alreadyReleasedObjs : Bool) : EmitM Unit := do
-    if alreadyReleasedObjs && info.size > 0 then
-      emitCApp3 "lean_wipe_free_ctor" fvarId 0
-        (ctorScalarSizeExpression (info.size + info.usize) info.ssize)
-      emitLn ";"
-    else
-      for (slotIdx, childInfo) in secretChildren do
-        emit "lean_wipe_release_ctor(lean_ctor_get("; emit fvarId; emit ", "; emit slotIdx; emit "), 0, "
-        emit (ctorScalarSizeExpression childInfo.usize childInfo.ssize); emitLn ");"
-        emit "lean_ctor_set("; emit fvarId; emit ", "; emit slotIdx; emitLn ", lean_box(0));"
-      emitCApp3 "lean_wipe_free_ctor" fvarId info.size
-        (ctorScalarSizeExpression info.usize info.ssize)
-      emitLn ";"
-
   emitSecretWipe (fvarId : FVarId) (wipeInfo : SecretWipeInfo) (alreadyReleasedObjs : Bool) :
       EmitM Unit := do
-    match wipeInfo with
-    | .single info secretChildren =>
-      emitSecretSingleWipe fvarId info secretChildren alreadyReleasedObjs
-    | .multi hasScalar refCtors =>
-      let emitSwitch : EmitM Unit := do
-        emit "switch("; emitCApp1 "lean_obj_tag" fvarId; emitLn ")"
-        withEmitBlock do
-          for ci in refCtors do
-            emit "case "; emit ci.cidx; emitLn ":"
-            emitSecretSingleWipe fvarId ci #[] alreadyReleasedObjs
-            emitLn "break;"
-          emitLn "default: break;"
-      if hasScalar then
-        emit "if (!"; emitCApp1 "lean_is_scalar" fvarId; emitLn ")"
-        withEmitBlock emitSwitch
-      else
-        emitSwitch
+    let vExpr ← EmitToString.toEmitString fvarId
+    emitSecretWipeExpr vExpr wipeInfo alreadyReleasedObjs
 
   emitDec (fvarId : FVarId) (n : Nat) (check : Bool) (objs? : Option Nat) : EmitM Unit := do
     -- Anything else is unsupported at the moment
@@ -1550,7 +1693,12 @@ def emitFileFooter : EmitM Unit :=
 def main : EmitM Unit := do
   emitFileHeader
   emitFnDecls
+  let beforeFns := (← get).buf
+  modify fun s => { s with buf := "" }
   emitFns
+  let st ← get
+  let fnsBuf := st.buf
+  modify fun s => { s with buf := beforeFns ++ st.secretWipeHelperDecls ++ st.secretWipeHelperDefs ++ fnsBuf }
   if (← getEnv).header.isModule then
     emitInitFn (phases := .runtime)
     emitInitFn (phases := .comptime)
