@@ -267,8 +267,12 @@ private partial def stampCode (uniqueLets : FVarIdSet) (declResultUnique : NameS
     let jdecl ← jdecl.update jdecl.type jpParams val
     return code.updateFun! jdecl k
   | .jmp j args =>
+    let mut argCounts : FVarIdMap Nat := {}
+    for a in args do
+      if let .fvar x := a then
+        argCounts := argCounts.insert x (argCounts.getD x 0 + 1)
     let cur := args.map fun
-      | .fvar x => uniqueVars.contains x
+      | .fvar x => uniqueVars.contains x && argCounts.getD x 0 == 1
       | _ => false
     modify fun s =>
       let merged := match s.jpIncoming.get? j with

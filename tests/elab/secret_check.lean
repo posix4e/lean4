@@ -485,3 +485,26 @@ def leakLimbLoop (a : @& Fe) (n : Nat) : UInt64 := Id.run do
   for i in [:n] do
     acc := acc + a.a0 + i.toUInt64
   return acc
+
+/-! ## Negative case 10: capturing a `@[secret]` handle in a lifted closure (`pap`) rejected -/
+
+structure SecretThunk64 where
+  run : Unit → UInt64
+
+/--
+error: parameter `x` of `@[secret]` type `Fe` in `captureSecretBorrowedInClosure` is marked `@&`, but `captureSecretBorrowedInClosure` keeps or returns a reference to it
+---
+error: in `captureSecretBorrowedInClosure`, `@[secret]` value cannot be captured by a closure (`captureSecretBorrowedInClosure._lam_0`)
+-/
+#guard_msgs in
+@[secret, noinline]
+def captureSecretBorrowedInClosure (x : @& Fe) : SecretThunk64 :=
+  { run := fun _ => x.a0 }
+
+/--
+error: in `captureSecretOwnedInClosure`, `@[secret]` value cannot be captured by a closure (`captureSecretOwnedInClosure._lam_0`)
+-/
+#guard_msgs in
+@[secret, noinline]
+def captureSecretOwnedInClosure (x : @* Fe) : SecretThunk64 :=
+  { run := fun _ => x.a0 }

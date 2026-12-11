@@ -139,9 +139,13 @@ def remapSets (targetId : FVarId) (sets : Array (CodeDecl .impure)) :
     | .uset fvarId i y => .uset targetId i y
     | _ => unreachable!
 
-def isSelfOset (fvarId : FVarId) (i : Nat) (y : Arg .impure) : CompilerM Bool := do
+def isSelfOset (mask : Mask) (fvarId : FVarId) (i : Nat) (y : Arg .impure) : CompilerM Bool := do
   match y with
   | .fvar y =>
+    -- Only elide `oset fvarId [i] := y` when `eraseProjIncFor` kept slot `i` live for `y`
+    -- (so slot `i` was NOT emptied via `dec unused` and `y` does not hold a separate `inc` ref).
+    if mask[i]? != some (some y) then
+      return false
     let some value ← findLetValue? (pu := .impure) y | return false
     let .oproj i' fvarId' := value | return false
     return i == i' && fvarId == fvarId'
@@ -163,14 +167,14 @@ Partition the set instructions in `sets` into a pair `(selfSets, necessarySets)`
 contain instructions that perform a set with the same value projected from `selfId` and
 `necessarySets` all others.
 -/
-def partitionSelfSets (selfId : FVarId) (sets : Array (CodeDecl .impure)) :
+def partitionSelfSets (mask : Mask) (selfId : FVarId) (sets : Array (CodeDecl .impure)) :
     CompilerM (Array (CodeDecl .impure) × Array (CodeDecl .impure)) := do
   let mut necessarySets := #[]
   let mut selfSets := #[]
   for set in sets do
     let isSelfSet :=
       match set with
-      | .oset _ i y => isSelfOset selfId i y
+      | .oset _ i y => isSelfOset mask selfId i y
       | .uset _ i y => isSelfUset selfId i y
       | .sset _ i offset y _ => isSelfSset selfId i offset y
       | _ => unreachable!
@@ -306,7 +310,7 @@ structure ExpandState where
 
 abbrev ExpandM := StateRefT ExpandState CompilerM
 
-partial def processResetContUnique (resetTokenId : FVarId) (code : Code .impure)
+partial def processResetContUnique (mask : Mask) (resetTokenId : FVarId) (code : Code .impure)
     (origAllocId : FVarId) (alreadyMutated : Bool) : CompilerM (Code .impure × Bool) := do
   match code with
   | .dec y n _ _ _ k =>
@@ -314,49 +318,49 @@ partial def processResetContUnique (resetTokenId : FVarId) (code : Code .impure)
       assert! n == 1
       return (.del origAllocId k, false)
     else
-      let (k, m) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+      let (k, m) ← processResetContUnique mask resetTokenId k origAllocId alreadyMutated
       return (code.updateCont! k, m)
   | .let decl k =>
     match decl.value with
     | .reuse y c u xs =>
       if resetTokenId != y then
-        let (k, m) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+        let (k, m) ← processResetContUnique mask resetTokenId k origAllocId alreadyMutated
         return (code.updateCont! k, m)
       let (succeedingSets, k) ← collectSucceedingSets decl.fvarId k
       let (_, necessarySets) ←
         if alreadyMutated then pure (#[], succeedingSets)
-        else partitionSelfSets origAllocId succeedingSets
+        else partitionSelfSets mask origAllocId succeedingSets
       let remappedSets ← remapSets origAllocId necessarySets
       let reuseId := decl.fvarId
       eraseLetDecl decl
       let k ← replaceFVars k (({} : FVarSubst .impure).insert reuseId (.fvar origAllocId)) false
       let mut out := attachCodeDecls remappedSets k
       for h : idx in 0...xs.size do
-        let selfSet ← if alreadyMutated then pure false else isSelfOset origAllocId idx xs[idx]
+        let selfSet ← if alreadyMutated then pure false else isSelfOset mask origAllocId idx xs[idx]
         if !selfSet then
           out := .oset origAllocId idx xs[idx] out
       if u then
         out := .setTag origAllocId c.cidx out
       return (out, true)
     | _ =>
-      let (k, m) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+      let (k, m) ← processResetContUnique mask resetTokenId k origAllocId alreadyMutated
       return (code.updateCont! k, m)
   | .cases cs =>
     let mut anyMut := false
     let mut alts := Array.emptyWithCapacity cs.alts.size
     for alt in cs.alts do
-      let (k, m) ← processResetContUnique resetTokenId alt.getCode origAllocId alreadyMutated
+      let (k, m) ← processResetContUnique mask resetTokenId alt.getCode origAllocId alreadyMutated
       anyMut := anyMut || m
       alts := alts.push (alt.updateCode k)
     return (code.updateAlts! alts, anyMut)
   | .jp decl k =>
-    let (val, m1) ← processResetContUnique resetTokenId decl.value origAllocId alreadyMutated
+    let (val, m1) ← processResetContUnique mask resetTokenId decl.value origAllocId alreadyMutated
     let decl ← decl.updateValue val
-    let (k, m2) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+    let (k, m2) ← processResetContUnique mask resetTokenId k origAllocId alreadyMutated
     return (code.updateFun! decl k, m1 || m2)
   | .uset (k := k) .. | .sset (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
   | .del (k := k) .. | .oset (k := k) .. =>
-    let (k, m) ← processResetContUnique resetTokenId k origAllocId alreadyMutated
+    let (k, m) ← processResetContUnique mask resetTokenId k origAllocId alreadyMutated
     return (code.updateCont! k, m)
   | .jmp .. | .return .. | .unreach .. =>
     return (code, false)
@@ -367,7 +371,7 @@ mutual
 Expand the matching `reuse`/`dec` for the allocation in `origAllocId` whose `reset` token is in
 `resetTokenId`.
 -/
-partial def processResetCont (resetTokenId : FVarId) (code : Code .impure) (origAllocId : FVarId)
+partial def processResetCont (mask : Mask) (resetTokenId : FVarId) (code : Code .impure) (origAllocId : FVarId)
     (isSharedId : FVarId) (currentRetType : Expr) : CompilerM (Code .impure) := do
   match code with
   | .dec y n _ _ _ k =>
@@ -375,17 +379,17 @@ partial def processResetCont (resetTokenId : FVarId) (code : Code .impure) (orig
       assert! n == 1 -- n must be one since `resetToken := reset ...`
       return .del resetTokenId k
     else
-      let k ← processResetCont resetTokenId k origAllocId isSharedId currentRetType
+      let k ← processResetCont mask resetTokenId k origAllocId isSharedId currentRetType
       return code.updateCont! k
   | .let decl k =>
     match decl.value with
     | .reuse y c u xs =>
       if resetTokenId != y then
-        let k ← processResetCont resetTokenId k origAllocId isSharedId currentRetType
+        let k ← processResetCont mask resetTokenId k origAllocId isSharedId currentRetType
         return code.updateCont! k
 
       let (succeedingSets, k) ← collectSucceedingSets decl.fvarId k
-      let (selfSets, necessarySets) ← partitionSelfSets origAllocId succeedingSets
+      let (selfSets, necessarySets) ← partitionSelfSets mask origAllocId succeedingSets
       let k := attachCodeDecls necessarySets k
 
       let param := {
@@ -397,24 +401,24 @@ partial def processResetCont (resetTokenId : FVarId) (code : Code .impure) (orig
       let contJp ← mkFunDecl (← mkFreshBinderName `reusejp) currentRetType #[param] k
 
       let slowPath ← mkSlowPath decl c xs contJp.fvarId selfSets
-      let fastPath ← mkFastPath resetTokenId c u xs contJp.fvarId origAllocId
+      let fastPath ← mkFastPath mask resetTokenId c u xs contJp.fvarId origAllocId
 
       eraseLetDecl decl
 
       let reuse ← mkIf isSharedId uint8 currentRetType slowPath fastPath
       return .jp contJp reuse
     | _ =>
-      let k ← processResetCont resetTokenId k origAllocId isSharedId currentRetType
+      let k ← processResetCont mask resetTokenId k origAllocId isSharedId currentRetType
       return code.updateCont! k
   | .cases cs =>
-    return code.updateAlts! (← cs.alts.mapMonoM (·.mapCodeM (processResetCont resetTokenId · origAllocId isSharedId cs.resultType)))
+    return code.updateAlts! (← cs.alts.mapMonoM (·.mapCodeM (processResetCont mask resetTokenId · origAllocId isSharedId cs.resultType)))
   | .jp decl k =>
-    let decl ← decl.updateValue (← processResetCont resetTokenId decl.value origAllocId isSharedId decl.type)
-    let k ← processResetCont resetTokenId k origAllocId isSharedId currentRetType
+    let decl ← decl.updateValue (← processResetCont mask resetTokenId decl.value origAllocId isSharedId decl.type)
+    let k ← processResetCont mask resetTokenId k origAllocId isSharedId currentRetType
     return code.updateFun! decl k
   | .uset (k := k) .. | .sset (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
   | .del (k := k) .. | .oset (k := k) .. =>
-    let k ← processResetCont resetTokenId k origAllocId isSharedId currentRetType
+    let k ← processResetCont mask resetTokenId k origAllocId isSharedId currentRetType
     return code.updateCont! k
   | .jmp .. | .return .. | .unreach .. => return code
 where
@@ -439,11 +443,11 @@ where
      be made in the continuation)
   2. Pass the reused allocation to the joinpoint.
   -/
-  mkFastPath (resetTokenId : FVarId) (info : CtorInfo) (update : Bool) (args : Array (Arg .impure))
+  mkFastPath (mask : Mask) (resetTokenId : FVarId) (info : CtorInfo) (update : Bool) (args : Array (Arg .impure))
       (contJpId : FVarId) (origAllocId : FVarId) : CompilerM (Code .impure) := do
     let mut code := .jmp contJpId #[.fvar resetTokenId]
     for h : idx in 0...args.size do
-      if !(← isSelfOset origAllocId idx args[idx]) then
+      if !(← isSelfOset mask origAllocId idx args[idx]) then
         code := .oset resetTokenId idx args[idx] code
     if update then
       code := .setTag resetTokenId info.cidx code
@@ -485,7 +489,7 @@ where
       (origAllocId : FVarId) (k : Code .impure) : ExpandM (Code .impure) := do
     let (ds, mask) ← eraseProjIncFor nFields origAllocId ds
     let alreadyMutated := (← get).mutatedVars.contains origAllocId
-    let (k, didMutate) ← processResetContUnique decl.fvarId k origAllocId alreadyMutated
+    let (k, didMutate) ← processResetContUnique mask decl.fvarId k origAllocId alreadyMutated
     if didMutate then
       modify fun s => { s with mutatedVars := s.mutatedVars.insert origAllocId }
     let mut ds := ds
@@ -505,7 +509,7 @@ where
       (origAllocId : FVarId) (k : Code .impure) : ExpandM (Code .impure) := do
     let (ds, mask) ← eraseProjIncFor nFields origAllocId ds
     let isSharedParam ← mkParam (← mkFreshBinderName `isShared) uint8 false
-    let k ← processResetCont decl.fvarId k origAllocId isSharedParam.fvarId currentRetType
+    let k ← processResetCont mask decl.fvarId k origAllocId isSharedParam.fvarId currentRetType
     let k ← k.expandResetReuse #[] currentRetType
     let allocParam := {
       fvarId := decl.fvarId,
