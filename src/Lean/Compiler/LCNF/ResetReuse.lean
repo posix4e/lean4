@@ -84,11 +84,13 @@ partial def S (x : FVarId) (info : CtorInfo) (c : Code .impure) : ReuseM (Code .
   let w ← mkFreshFVarId
   let (c, changed) ← go w c
   if changed then
+    let xOwn ← getOwnership .impure x
     let decl := {
       fvarId := w,
       binderName := (← mkFreshBinderName),
       type := ImpureType.tobject,
-      value := .reset info.size x
+      value := .reset info.size x,
+      own := if xOwn == .unique then .unique else .shared
     }
     modifyLCtx fun lctx => lctx.addLetDecl decl
     return .let decl c

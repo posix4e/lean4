@@ -10,8 +10,8 @@ public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.Uniqueness.State
 public import Lean.Compiler.LCNF.Uniqueness.Lend
 public import Lean.Compiler.LCNF.Uniqueness.Tag
-public import Lean.Compiler.LCNF.Uniqueness.Owned
 import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.Secret.Basic
 import Lean.Compiler.ExportAttr
 import Lean.Compiler.LCNF.Internalize
 import Init.While
@@ -139,8 +139,14 @@ structure St where
   asked : NameSet := {}
   errors : Array Err := #[]
   relied : FVarIdSet := {}
-  /-- Parameters taken to be released at their last use (`ownedExt`). -/
-  owned : Array (Name × Nat) := #[]
+  /-- Local `let` bindings known unconditionally unique (non-escaped, non-conditional). -/
+  uniqueLets : FVarIdSet := {}
+  /-- Batch-local helper parameters proven unconditionally unique across all calls and back-edges. -/
+  helperParamUnique : NameMap (Array Bool) := {}
+  /-- Batch-local helpers whose exits all return an unconditionally unique value. -/
+  helperResultUnique : NameMap Bool := {}
+  /-- Batch-local helpers followed while checking the current root declaration. -/
+  calledHelpers : NameSet := {}
   /-- Constants whose value is a scalar. -/
   scalarConsts : NameMap Bool := {}
   strs : FVarIdMap String := {}
@@ -177,8 +183,23 @@ private def addError (msg : String) (callee? : Option Name := none)
   modify fun s =>
     if s.errors.any (·.msg == msg) then s else { s with errors := s.errors.push { msg, callee?, passed? } }
 
-private def needOwned (declName : Name) (idx : Nat) : M Unit :=
-  modify fun s => if s.owned.contains (declName, idx) then s else { s with owned := s.owned.push (declName, idx) }
+private def recordUniqueLet (x : FVarId) : M Unit := do
+  unless (← read).foreign do
+    modify fun s => { s with uniqueLets := s.uniqueLets.insert x }
+
+private def recordHelperParams (declName : Name) (bits : Array Bool) : M Unit :=
+  modify fun s =>
+    let merged := match s.helperParamUnique.find? declName with
+      | some prev => prev.mapIdx fun i b => b && bits.getD i false
+      | none => bits
+    { s with helperParamUnique := s.helperParamUnique.insert declName merged }
+
+private def recordHelperResult (declName : Name) (isUniq : Bool) : M Unit :=
+  modify fun s =>
+    let merged := match s.helperResultUnique.find? declName with
+      | some prev => prev && isUniq
+      | none => isUniq
+    { s with helperResultUnique := s.helperResultUnique.insert declName merged }
 
 /-- Every shape that holds a reference once the current call has taken its arguments. -/
 private def holders (live : FVarIdSet) (args : Array (Arg .pure)) : M (Array Shape) := do
@@ -484,6 +505,9 @@ private def callKnown (x : FVarId) (f : Name) (c : Contract) (args : Array (Arg 
     let sh := s.argShape args[i]
     if meets s hs sh ts then
       rely sh ts
+      if ts.mark == .hard then
+        if let .fvar a := args[i] then
+          recordUniqueLet a
       if ts.mark == .cond then
         condFlag := condFlag || anyCond s sh ts
         if let .node t _ := sh then sites := s.toks[s.find t]!.sites ++ sites
@@ -513,7 +537,14 @@ private def callKnown (x : FVarId) (f : Name) (c : Contract) (args : Array (Arg 
       unless condOk do modifyCur (·.escape sh)
     | .node .hard _ => pure ()
   let unbound := if c.trusted then .bot else .shared
-  instantiate c.result bound unbound condOk condFlag sites
+  let res ← instantiate c.result bound unbound condOk condFlag sites
+  if args.size > 0 && (c.result.mark == .hard || (c.result.mark == .cond && condOk && !condFlag)) then
+    if let .node t _ := res then
+      let s := (← get).cur
+      let tok := s.toks[s.find t]!
+      if !tok.escaped && !tok.cond then
+        recordUniqueLet x
+  return res
 
 private def callPlain (f : Name) (args : Array (Arg .pure)) : M Shape := do
   for h : i in *...args.size do
@@ -530,6 +561,7 @@ private def markerRule (x : FVarId) (args : Array (Arg .pure)) (live : FVarIdSet
     | addError s!"in `{(← read).root}`, a `dbgTraceIfShared` call has a name that is not a string literal in this function, so if it is a uniqueness marker its contract cannot be checked; give it a literal name"
       return sh
   if tag.startsWith "claim:" then
+    recordUniqueLet x
     let t ← modifyGetCur (·.fresh [x])
     return .node t (match sh with | .node _ kids => kids | _ => #[])
   -- Any other name is a call the program makes itself.
@@ -546,6 +578,8 @@ private def markerRule (x : FVarId) (args : Array (Arg .pure)) (live : FVarIdSet
   let s := (← get).cur
   if meets s hs sh ts then
     rely sh ts
+    if ts.mark == .hard then
+      recordUniqueLet y
   else
     let root := (← read).root
     if label == "result" then
@@ -619,7 +653,9 @@ partial def lambdaFrame (name? : Option Name) (params : Array (Param .pure)) (bo
       lamStack := match name? with | some n => n :: c.lamStack | none => c.lamStack }) do
     run body
   modify fun s => { saved with
-    errors := s.errors, relied := s.relied, owned := s.owned, strs := s.strs, acodes := s.acodes, jpParams := s.jpParams }
+    errors := s.errors, relied := s.relied, uniqueLets := s.uniqueLets,
+    helperParamUnique := s.helperParamUnique, helperResultUnique := s.helperResultUnique,
+    calledHelpers := s.calledHelpers, strs := s.strs, acodes := s.acodes, jpParams := s.jpParams }
 
 partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args : Array (Arg .pure))
     (live : FVarIdSet) (tail : Bool) : M (Option Shape) := do
@@ -638,13 +674,28 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
   -- made to own a value that moves into it; one already compiled is as its signature says.
   let mut held : Array FVarId := #[]
   let sig? ← if foreign then getImpureSignature? h else pure none
+  let curState := (← get).cur
+  let callHs ← holders live args
+  let hDemands := !foreign && demandExt.isTagged (← getEnv) h
+  let mut paramUniqBits := Array.replicate decl.params.size false
+  if !foreign then
+    modify fun s => { s with calledHelpers := s.calledHelpers.insert h }
   for hp : i in *...decl.params.size do
     let .fvar a := args[i]! | continue
-    unless (← shapeOf a) matches .node .. do continue
+    let sh := curState.shape a
+    unless sh matches .node .. do continue
     if hasVar live a || hasVar ctx.outerLive a then continue
     let borrowed := if foreign then (sig?.bind (·.params[i]?)).all (·.borrow) else decl.params[i].borrow
     if borrowed then held := held.push a
-    else if !foreign then needOwned h i
+    else if hDemands then
+      if meets curState callHs sh (.node .hard #[]) then
+        paramUniqBits := paramUniqBits.set! i true
+        recordUniqueLet a
+        -- Ensure `ExtractClosed` will not hoist an argument passed to a `.unique` helper param.
+        for site in sitesOf curState sh (.node .hard #[]) [] do
+          recordUniqueLet site
+  if hDemands then
+    recordHelperParams h paramUniqBits
   if ctx.stack.contains h then
     let innermost := match ctx.kind with
       | .helper n => n == h
@@ -675,7 +726,8 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
   let mut resultLimit? : Option Nat := none
   repeat
     modify fun s => { s with
-      cur := entry, errors := saved.errors, relied := saved.relied, exits := #[], backs := saved.backs
+      cur := entry, errors := saved.errors, relied := saved.relied, uniqueLets := saved.uniqueLets,
+      exits := #[], backs := saved.backs
       results := match result? with | some r => s.results.insert h r | none => s.results.erase h
       asked := s.asked.erase h }
     withReader (fun c => { c with
@@ -711,6 +763,14 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
     results := match saved.results.find? h with | some r => s.results.insert h r | none => s.results.erase h
     asked := if saved.asked.contains h then s.asked.insert h else s.asked.erase h }
   if exits.isEmpty then return none
+  if !foreign && !decl.params.isEmpty && demandExt.isTagged (← getEnv) h then
+    let allExitsUniq := exits.all fun (s, r) =>
+      let sh := s.shape r
+      let hs := (outer.toArray.map s.shape).push sh |>.filter (· matches .node ..)
+      meets s hs sh (.node .hard #[])
+    recordHelperResult h allExitsUniq
+    if allExitsUniq then
+      recordUniqueLet x
   let states := exits.map fun (s, r) => { s with shapes := s.shapes.insert x (s.shape r) }
   let merged := mergeStates states (outer.toArray.push x)
   modify fun s => { s with cur := merged }
@@ -778,12 +838,29 @@ end
 
 /-! ## Checking a batch -/
 
-/-- Variables whose `let` must not be hoisted into a shared constant. -/
-builtin_initialize reliedExt : EnvExtension FVarIdSet ←
+/-- Declarations in the current batch that already failed frontend uniqueness or secret checking. -/
+builtin_initialize failedDeclsExt : EnvExtension NameSet ←
   registerEnvExtension (pure {}) (asyncMode := .local)
 
-def isRelied (fvarId : FVarId) : CoreM Bool :=
-  return hasVar (reliedExt.getState (← getEnv)) fvarId
+def resetFailedDecls : CoreM Unit :=
+  modifyEnv (failedDeclsExt.setState · {})
+
+def markFailedDecl (declName : Name) : CoreM Unit :=
+  modifyEnv (failedDeclsExt.modifyState · (·.insert declName))
+
+def isFailedDecl (env : Environment) (declName : Name) : Bool :=
+  let s := failedDeclsExt.getState env
+  if s.contains declName then true
+  else match declName with
+    | .str p "_redArg" | .str p "_boxed" => s.contains p
+    | _ => false
+
+/-- Ownership facts gathered by `checkBatch` for stamping onto the batch's LCNF declarations. -/
+structure BatchOwnership where
+  uniqueLets : FVarIdSet := {}
+  helperParamUnique : NameMap (Array Bool) := {}
+  helperResultUnique : NameSet := {}
+  failedDecls : NameSet := {}
 
 /-- Whether calls of `f` are expanded where they are made, so that its kept code says little. -/
 private def expandedWhereUsed (f : Name) : CoreM Bool := do
@@ -842,7 +919,6 @@ private def checkDecl (decl : Decl .pure) : M Unit := do
     let sh ← instantiate ts #[] .shared (condOk := true) (condFlag := true) []
     -- Nothing is claimed of a `@&` parameter or its parts: the caller holds it throughout.
     let sh := if decl.params[i].borrow then .shared else sh
-    if sh matches .node .. then needOwned decl.name i
     modifyCur fun s => { s with shapes := s.shapes.insert decl.params[i].fvarId sh }
   let result := if aligned then contract?.map (·.result) else none
   let (body, _) := annotate {} code
@@ -886,8 +962,6 @@ Whether anything in the batch asks for a unique value. If not, there is nothing 
 batch is compiled exactly as it would be without this feature.
 -/
 def needsCheck (sccs : Array (Array (Decl .pure))) : CompilerM Bool := do
-  modifyEnv (reliedExt.setState · {})
-  modifyEnv (ownedExt.setState · {})
   sccs.anyM (·.anyM (declDemands ·))
 
 builtin_initialize registerTraceClass `Compiler.unique.count
@@ -989,7 +1063,7 @@ private def report (root : Name) (e : Err) : CoreM Unit := do
 Check every user-written declaration of the batch, report what fails, and record which bindings
 the verdict depends on. `sccs` is the batch as the rest of the pipeline will see it.
 -/
-def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
+def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM BatchOwnership := do
   for scc in sccs do
     computeLends scc
     traceAllocs scc
@@ -1005,21 +1079,48 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM Unit := do
           modifyEnv (demandExt.tag · decl.name)
           changed := true
   let mut errors := #[]
-  let mut relied : FVarIdSet := {}
-  let mut owned : NameMap (Array Nat) := {}
+  let mut uniqueLets : FVarIdSet := {}
+  let mut helperParamUnique : NameMap (Array Bool) := {}
+  let mut helperResultUniqueMap : NameMap Bool := {}
+  let mut failedDecls : NameSet := {}
+  let env ← getEnv
   for decl in batch do
-    unless (← isRoot decl) do continue
+    if !(← isRoot decl) then
+      -- Unchecked template definitions (`@[inline]` / `@[specialize]`) are judged at their call
+      -- and specialization sites rather than on their generic fallback body.
+      if env.contains decl.name && !Secret.isSecretFn env decl.name then
+        failedDecls := failedDecls.insert decl.name
+      continue
     let ctx : Ctx := { root := writtenName decl.name, batch, kind := .top none }
     let ((), s) ← (checkDecl decl).run ctx |>.run {}
     for e in s.errors do
       unless errors.any (·.2.msg == e.msg) do errors := errors.push (decl.name, e)
-    relied := relied.union s.relied
-    for (n, i) in s.owned do
-      owned := owned.insert n (((owned.find? n).getD #[]).push i)
+    uniqueLets := uniqueLets.union s.relied
+    if !s.errors.isEmpty then
+      failedDecls := failedDecls.insert decl.name
+      for h in s.calledHelpers do
+        failedDecls := failedDecls.insert h
+    else
+      uniqueLets := uniqueLets.union s.uniqueLets
+      for (h, bits) in s.helperParamUnique do
+        let merged := match helperParamUnique.find? h with
+          | some prev => prev.mapIdx fun i b => b && bits.getD i false
+          | none => bits
+        helperParamUnique := helperParamUnique.insert h merged
+      for (h, isUniq) in s.helperResultUnique do
+        let merged := match helperResultUniqueMap.find? h with
+          | some prev => prev && isUniq
+          | none => isUniq
+        helperResultUniqueMap := helperResultUniqueMap.insert h merged
   for (root, e) in errors do
     report root e
-  modifyEnv (reliedExt.setState · relied)
-  modifyEnv (ownedExt.setState · owned)
+  for n in failedDecls do
+    markFailedDecl n
+  let mut helperResultUnique : NameSet := {}
+  for (h, isUniq) in helperResultUniqueMap do
+    if isUniq && !failedDecls.contains h then
+      helperResultUnique := helperResultUnique.insert h
+  return { uniqueLets, helperParamUnique, helperResultUnique, failedDecls }
 
 builtin_initialize
   registerTraceClass `Compiler.unique (inherited := true)

@@ -425,6 +425,7 @@ Detect whether `d` can be compiled to a `SimpleGroundExpr`. If it can record the
 -/
 def Decl.detectSimpleGround (d : Decl .impure) : CompilerM Unit := do
   let env ← getEnv
+  if d.resultOwn == .unique then return ()
   if hasSecretPrefix env d.name then return ()
   if let some monoDecl ← getMonoDecl? d.name then
     if isSecretMonoResult env monoDecl.type then return ()

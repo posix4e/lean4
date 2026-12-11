@@ -13,7 +13,7 @@ public section
 namespace Lean.Compiler.LCNF
 
 instance : Hashable (Param pu) where
-  hash p := mixHash (hash p.fvarId) (hash p.type)
+  hash p := mixHash (mixHash (hash p.fvarId) (hash p.type)) (hash p.own)
 
 def hashParams (ps : Array (Param pu)) : UInt64 :=
   hash ps
@@ -30,7 +30,7 @@ partial def hashAlts (alts : Array (Alt pu)) : UInt64 :=
 
 partial def hashCode (code : Code pu) : UInt64 :=
   match code with
-  | .let decl k => mixHash (mixHash (hash decl.fvarId) (hash decl.type)) (mixHash (hash decl.value) (hashCode k))
+  | .let decl k => mixHash (mixHash (mixHash (hash decl.fvarId) (hash decl.type)) (hash decl.own)) (mixHash (hash decl.value) (hashCode k))
   | .fun decl k _ | .jp decl k =>
     mixHash (mixHash (mixHash (hash decl.fvarId) (hash decl.type)) (mixHash (hashCode decl.value) (hashCode k))) (hash decl.params)
   | .return fvarId => hash fvarId

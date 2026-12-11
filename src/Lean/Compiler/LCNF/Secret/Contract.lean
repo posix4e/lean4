@@ -400,10 +400,10 @@ value: parameters of `@[secret]` heap types must carry `@*` or `@&` (with `Uniqu
 confirming `@&` keeps no reference), and return types containing `@[secret]` heap types must carry
 `@*`.
 -/
-def checkSecretOwnershipSig (decl : Decl .pure) : CompilerM Unit := do
+def checkSecretOwnershipSig (decl : Decl .pure) : CompilerM Bool := do
   let env ← getEnv
-  unless isUserCheckedDecl env decl.name do return
-  let some info := env.find? decl.name | return
+  unless isUserCheckedDecl env decl.name do return false
+  let some info := env.find? decl.name | return false
   let uType := markedType env info
   let errs ← withIsolatedMeta do
     let mut errs : Array MessageData := #[]
@@ -430,6 +430,7 @@ def checkSecretOwnershipSig (decl : Decl .pure) : CompilerM Unit := do
     return errs
   for err in errs do
     logError err
+  return !errs.isEmpty
 
 /-! ## Fast demand predicates (zero `MetaM` / zero `NGen` on unannotated modules) -/
 
