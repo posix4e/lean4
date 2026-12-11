@@ -490,7 +490,7 @@ private def callKnown (x : FVarId) (f : Name) (c : Contract) (args : Array (Arg 
     else if ts.mark == .cond then
       condOk := false
     else
-      addError (callee? := f) (passed? := args[i]) s!"`{f}` needs `{binderLabel c.binderNames[i]! i}` unique (`@*`), but in `{root}` the value passed may have another reference"
+      addError (callee? := f) (passed? := args[i]) s!"`{f}` needs `{binderLabel c.binderNames[i]! i c.binderNames}` unique (`@*`), but in `{root}` the value passed may have another reference"
   let mut bound : Array (Nat × Shape) := #[]
   for h : i in *...args.size do
     let ts := c.params[i]!
@@ -525,12 +525,21 @@ private def callPlain (f : Name) (args : Array (Arg .pure)) : M Shape := do
 private def markerRule (x : FVarId) (args : Array (Arg .pure)) (live : FVarIdSet) : M Shape := do
   let #[_, .fvar tagVar, .fvar y] := args | escapeArgs args; return .shared
   let sh ← shapeOf y
-  let some tag := (← get).strs.get? tagVar | return sh
+  -- A marker whose name cannot be read here cannot be checked. That is an error, not a pass.
+  let some tag := (← get).strs.get? tagVar
+    | addError s!"in `{(← read).root}`, a `dbgTraceIfShared` call has a name that is not a string literal in this function, so if it is a uniqueness marker its contract cannot be checked; give it a literal name"
+      return sh
   if tag.startsWith "claim:" then
     let t ← modifyGetCur (·.fresh [x])
     return .node t (match sh with | .node _ kids => kids | _ => #[])
-  let some tag := Tag.parse? tag | return sh
-  let some ts ← tag.shape? | return sh
+  -- Any other name is a call the program makes itself.
+  unless isMarkerName tag do return sh
+  let some tag := Tag.parse? tag
+    | addError s!"in `{(← read).root}`, the uniqueness marker `{tag}` cannot be read, so its contract cannot be checked"
+      return sh
+  let some ts ← tag.shape?
+    | addError s!"in `{(← read).root}`, the uniqueness marker of `{tag.decl}` names `{tag.label}`, which its contract does not have, so it cannot be checked"
+      return sh
   let declName := tag.decl
   let label := tag.label
   let hs ← holders live #[.fvar y]

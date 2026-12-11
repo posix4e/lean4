@@ -198,8 +198,8 @@ def testSecretBuffer : USize × UInt8 × UInt64 × UInt64 :=
   let eqBefore := declassify% "eqBefore" (SecretBuffer.ctEq b1 b2)
   let b2 := SecretBuffer.uset b2 15 0xFF
   let eqAfter := declassify% "eqAfter" (SecretBuffer.ctEq b1 b2)
-  let () := SecretBuffer.wipe b1
-  let () := SecretBuffer.wipe b2
+  let _ := SecretBuffer.wipe b1
+  let _ := SecretBuffer.wipe b2
   (sz, byte5, eqBefore, eqAfter)
 
 def main : IO Unit := do

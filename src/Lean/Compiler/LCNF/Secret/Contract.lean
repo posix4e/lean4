@@ -40,6 +40,8 @@ structure SecretSig where
   paramPub : Array Bool
   paramNames : Array Name
   resultPub : Bool
+  /-- The result carries an explicit `@pub`, which the body has to justify. -/
+  resultMarkedPub : Bool := false
   deriving Inhabited
 
 /-- Built-in `@[secret]` functions defined in `Init.Data.CT`. -/
@@ -267,7 +269,7 @@ private def computeSecretSig (declName : Name) : MetaM (Option SecretSig) := do
     let pb := peelAllMarks body
     let bodyIsUnit := pb.expr.isConstOf ``Unit || pb.expr.isConstOf ``PUnit
     let resPub := pb.hasPub || bodyIsUnit || (← Meta.isProp pb.expr)
-    return some { paramPub, paramNames, resultPub := resPub }
+    return some { paramPub, paramNames, resultPub := resPub, resultMarkedPub := pb.hasPub }
 
 def getSecretSig? (declName : Name) : CoreM (Option SecretSig) := do
   if let some sig := builtinSecretSig? declName then

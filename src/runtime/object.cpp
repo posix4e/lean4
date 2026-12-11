@@ -3093,16 +3093,10 @@ extern "C" LEAN_SECRET_FN_ATTR LEAN_EXPORT uint64_t lean_secret_buf_ct_eq(b_lean
 extern "C" LEAN_EXPORT lean_obj_res lean_secret_buf_wipe(lean_obj_arg b) {
     lean_assert(lean_is_exclusive(b));
     lean_secret_buffer * buf = to_secret_buffer(b);
-    if (buf->data != nullptr) {
-        if (buf->cap > 0) {
-            lean_memzero_explicit(buf->data, buf->cap);
-        }
-        lean_dealloc(buf->data, buf->cap);
-        buf->data = nullptr;
-        buf->cap  = 0;
+    if (buf->data != nullptr && buf->cap > 0) {
+        lean_memzero_explicit(buf->data, buf->cap);
     }
-    lean_dec_ref(b);
-    return lean_box(0);
+    return b;
 }
 
 // =======================================

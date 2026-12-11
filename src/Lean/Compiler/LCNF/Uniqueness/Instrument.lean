@@ -77,7 +77,7 @@ def instrumentDecl (decl : Decl .pure) : CompilerM (Decl .pure) := do
   let mut params := decl.params
   for i in *...params.size do
     if contract.params[i]!.mark == .hard then
-      let tag := Tag.ofParam decl.name (binderLabel contract.binderNames[i]! i)
+      let tag := Tag.ofParam decl.name (binderLabel contract.binderNames[i]! i contract.binderNames)
       let (p₀, body') ← markParam tag params[i]! body
       params := params.set! i p₀
       body := body'
