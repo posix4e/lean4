@@ -251,6 +251,8 @@ structure Obj where
   life : Life := .live
   /-- True after a single-owner `inc 1` promoted an `oproj` child while parent lived. -/
   promoted : Bool := false
+  /-- Seeded solely because this value (or a projection from it) flows into `dbgTraceIfShared`/`claim%`. -/
+  fromClaimSeed : Bool := false
   deriving Inhabited, BEq
 
 def unionSlots (a b : Array Nat) : Array Nat :=
@@ -272,6 +274,7 @@ def Obj.join (a b : Obj) : Obj where
   refinedScalar := a.refinedScalar && b.refinedScalar
   life := a.life.join b.life
   promoted := a.promoted || b.promoted
+  fromClaimSeed := a.fromClaimSeed && b.fromClaimSeed
 
 /-- Abstract state at one program point. -/
 structure St where
@@ -351,6 +354,10 @@ structure Ctx where
   resultUnique : Bool
   wipes : Std.HashMap FVarId SecretWipeInfo
   secretParams : FVarIdSet
+  /-- Variables flowing into `dbgTraceIfShared` (and their `oproj`/`reset`/`jp` origins). -/
+  claimTracked : FVarIdSet := {}
+  /-- Closed zero-arity string-literal declarations in the current compilation batch. -/
+  closedStrs : Std.HashMap Name String := {}
   /-- `true` when checking a declaration that has tracked handles or a testFault. -/
   trackBorrows : Bool
 
@@ -372,6 +379,12 @@ def nameOf (x : FVarId) : M Name := do
   if let some d ← findLetDecl? (pu := .impure) x then return d.binderName
   return x.name
 
+def displayNameOf (x : FVarId) (o : Obj) : M Name := do
+  let n ← nameOf x
+  if n.getRoot.toString.startsWith "_" && !o.name.getRoot.toString.startsWith "_" then
+    return o.name
+  return n
+
 def isSecretVar (x : FVarId) : M Bool := do
   let ctx ← read
   return ctx.wipes.contains x || ctx.secretParams.contains x
@@ -381,6 +394,41 @@ def isArrayBorrowFn (f : Name) : Bool :=
 
 def isSecretBufResultFn (f : Name) : Bool :=
   f == ``SecretBuffer.alloc || f == ``SecretBuffer.wipe || f == ``SecretBuffer.uset
+
+def extractClosedStrLit? (d : Decl .impure) : Option String :=
+  if !d.params.isEmpty then none
+  else
+    match d.value with
+    | .code (.let ld (.return r)) =>
+      if ld.fvarId == r then
+        match ld.value with
+        | .lit (.str s) => some s
+        | _ => none
+      else none
+    | _ => none
+
+inductive DbgTraceTagKind where
+  | claim
+  | uniqMarker
+  | other
+  deriving BEq
+
+def dbgTraceTagKind (arg : Arg .impure) : M DbgTraceTagKind := do
+  let .fvar tv := arg | return .other
+  let s? ← match ← findLetValue? (pu := .impure) tv with
+    | some (.lit (.str s)) => pure (some s)
+    | some (.fap fn #[]) =>
+      if let some s := (← read).closedStrs[fn]? then
+        pure (some s)
+      else if let some d ← getLocalImpureDecl? fn then
+        pure (extractClosedStrLit? d)
+      else
+        pure none
+    | _ => pure none
+  let some s := s? | return .other
+  if s.startsWith "claim:" then return .claim
+  if s.startsWith "uniq:" then return .uniqMarker
+  return .other
 
 def calleeParamRequiresUnique (f : Name) (ps : Array (Param .impure)) (i : Nat) : CompilerM Bool := do
   if (ps[i]?.map (·.isUnique)).getD false then
@@ -472,29 +520,30 @@ def checkUniqueRequired (st : St) (x : FVarId) (where_ : String) : M Unit := do
   let some (id, o) := st.obj? x | return
   if o.refinedScalar then return
   if o.life matches .moved _ | .freed _ | .maybeMoved _ | .maybeFreed _ then return
+  let disp ← displayNameOf x o
   if o.borrowed then
-    err "E0004" s!"cannot pass borrowed handle `{← nameOf x}` where {where_} requires unique (`@*`)"
+    err "E0004" s!"cannot pass borrowed handle `{disp}` where {where_} requires unique (`@*`)"
     return
   if o.persistent then
-    err "E0004" s!"cannot pass persistent constant `{← nameOf x}` where {where_} requires unique (`@*`)"
+    err "E0004" s!"cannot pass persistent constant `{disp}` where {where_} requires unique (`@*`)"
     return
   match o.life with
   | .downgraded =>
-    err "E0003" s!"`{← nameOf x}` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at {where_}"
+    err "E0003" s!"`{disp}` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at {where_}"
   | .maybeDowngraded =>
-    err "E0008" s!"`{← nameOf x}` may have been downgraded on another branch and cannot satisfy unique (`@*`) requirement at {where_}"
+    err "E0008" s!"`{disp}` may have been downgraded on another branch and cannot satisfy unique (`@*`) requirement at {where_}"
   | _ =>
     if o.owners.gtOne then
-      err "E0003" s!"`{← nameOf x}` has multiple local references and cannot satisfy unique (`@*`) requirement at {where_}"
+      err "E0003" s!"`{disp}` has multiple local references and cannot satisfy unique (`@*`) requirement at {where_}"
     else if let some (pid, _) := o.heldBy then
       if o.owners.isPositive then
         -- Promoted child whose parent has not yet been dropped (m_rc == 2): cannot be unique yet
         -- unless parent is gone.
         if let some po := st.objs[pid]? then
           if !(po.life matches .freed _ | .moved _) then
-            err "E0003" s!"`{← nameOf x}` is still held by `{po.name}` and cannot satisfy unique (`@*`) requirement at {where_}"
+            err "E0003" s!"`{disp}` is still held by `{po.name}` and cannot satisfy unique (`@*`) requirement at {where_}"
     else if !o.isUnique && !st.exclusiveVars.contains id then
-      err "E0003" s!"`{← nameOf x}` is not uniquely owned where {where_} requires unique (`@*`)"
+      err "E0003" s!"`{disp}` is not uniquely owned where {where_} requires unique (`@*`)"
 
 /--
 Transfer one owned reference of `x` out of the current scope (`fap`, `ctor`, `oset`, `pap`,
@@ -742,9 +791,21 @@ def evalInc (st : St) (x : FVarId) (n : Nat) (incPersistent : Bool) : M St := do
   let mut st := invalidateExcl st
   if n == 1 && o.owners.isZero then
     if let some (pid, slot) := o.heldBy then
+      let alreadyPromoted := ((st.objs[pid]?).map (·.promotedSlots.contains slot)).getD false
       if let some po := st.objs[pid]? then
         st := st.set pid { po with promotedSlots := unionSlots po.promotedSlots #[slot] }
-  return st.set id { o with owners := o.owners.add n }
+      let nextLife :=
+        if o.fromClaimSeed && (o.promoted || alreadyPromoted || poDowngraded st pid) then
+          .downgraded
+        else o.life
+      return st.set id { o with owners := o.owners.add n, promoted := true, life := nextLife }
+  let nextLife := if o.fromClaimSeed && !o.borrowed then .downgraded else o.life
+  return st.set id { o with owners := o.owners.add n, life := nextLife }
+where
+  poDowngraded (st : St) (pid : FVarId) : Bool :=
+    match st.objs[pid]? with
+    | some po => po.life == .downgraded || po.life == .maybeDowngraded || po.borrowed || po.persistent
+    | none => false
 
 /-- Check for duplicate tracked arguments in a single call/ctor (`E0003`). -/
 def checkAliasedCallArgs (st : St) (fName : String) (args : Array (Arg .impure))
@@ -766,7 +827,7 @@ def checkAliasedCallArgs (st : St) (fName : String) (args : Array (Arg .impure))
     else
       seen := seen.insert id (!cons, cons, uniqP, x)
 
-/-- Bind a newly allocated/returned tracked handle if `decl` is `.unique` or secret. -/
+/-- Bind a newly allocated/returned tracked handle if `decl` is `.unique`, secret, or claim-tracked. -/
 def bindTrackedResult (st : St) (decl : LetDecl .impure) (forceSecret : Bool := false) : M St := do
   let sec := forceSecret || (← isSecretVar decl.fvarId)
   if decl.isUnique || sec then
@@ -774,6 +835,15 @@ def bindTrackedResult (st : St) (decl : LetDecl .impure) (forceSecret : Bool := 
       name := decl.binderName
       isSecret := sec
       isUnique := true
+      owners := .exact 1
+      life := .live
+    }
+  if (← read).claimTracked.contains decl.fvarId && decl.type.isPossibleRef then
+    return st.newObj decl.fvarId {
+      name := decl.binderName
+      isSecret := false
+      isUnique := false
+      fromClaimSeed := true
       owners := .exact 1
       life := .live
     }
@@ -789,21 +859,24 @@ def evalLet (st : St) (decl : LetDecl .impure) (liveAfter : FVarIdSet) : M St :=
     | some (pid, po) =>
       if po.emptySlots.contains i then
         err "E0001" s!"slot {i} of `{← nameOf y}` is read after it was moved out"
-      -- Track projected children of any tracked handle (or if `x` itself is unique/secret).
+      -- Track projected children of any tracked handle (or if `x` itself is unique/secret/claim-tracked).
       -- Each `oproj` SSA binding gets its own `Obj` so an already-`inc`'d projection (`fst`) stays
       -- distinct from a later un-`inc`'d slot-drop projection (`unused := oproj[i]; dec unused`).
-      if decl.isUnique || xSec || po.isUnique || po.isSecret || po.borrowed then
+      let xClaim := (← read).claimTracked.contains x
+      if decl.isUnique || xSec || xClaim || po.isUnique || po.isSecret || po.borrowed then
         let parentLiveUniq := st.ancestorsLiveUnique pid
         let childLife :=
           if po.life == .downgraded || po.life == .maybeDowngraded then po.life
           else if decl.isUnique && !xSec && !parentLiveUniq then .downgraded
           else .live
         let childUniq := xSec || (decl.isUnique && parentLiveUniq)
+        let childFromClaim := xClaim && !decl.isUnique && !xSec && !po.isUnique && !po.isSecret && !po.borrowed
         return st.newObj x {
           name := decl.binderName
           isSecret := xSec
           isUnique := childUniq
           borrowed := po.borrowed
+          fromClaimSeed := childFromClaim
           owners := .exact 0
           heldBy := some (pid, i)
           life := childLife
@@ -820,8 +893,18 @@ def evalLet (st : St) (decl : LetDecl .impure) (liveAfter : FVarIdSet) : M St :=
           life := .live
         }
       return st
-  | .uproj _ y | .sproj _ _ y | .box _ y | .unbox y =>
+  | .uproj _ y | .sproj _ _ y | .unbox y =>
     checkReadable st y
+    return st
+  | .box _ y =>
+    checkReadable st y
+    if (← read).claimTracked.contains x then
+      return st.newObj x {
+        name := decl.binderName
+        fromClaimSeed := true
+        owners := .exact 1
+        life := .live
+      }
     return st
   | .isShared y =>
     checkReadable st y
@@ -865,6 +948,71 @@ def evalLet (st : St) (decl : LetDecl .impure) (liveAfter : FVarIdSet) : M St :=
             life := .live
           }
       return st
+    -- `dbgTraceIfShared` (`claim%` / uniqueness markers / manual tracing) returns its value
+    -- argument `args[2]` directly (alias, NOT a fresh object), transferring that owned reference.
+    if f == ``dbgTraceIfShared then
+      if let some (Arg.fvar tagVar) := args[1]? then
+        checkReadable st tagVar
+      let some (Arg.fvar y) := args[2]? | return st
+      checkReadable st y
+      let tagKind ← match args[1]? with
+        | some ta => dbgTraceTagKind ta
+        | none => pure .other
+      let isClaim := tagKind == .claim
+      match st.obj? y with
+      | some (yid, yo) =>
+        if yo.refinedScalar then
+          return { st with aliasOf := st.aliasOf.insert x yid }
+        if yo.life matches .moved _ | .freed _ | .maybeMoved _ | .maybeFreed _ then
+          return { st with aliasOf := st.aliasOf.insert x yid }
+        if yo.borrowed && yo.owners.isZero then
+          if isClaim then
+            err "E0004" s!"cannot claim borrowed handle `{← nameOf y}` as unique (`@*`)"
+          else
+            err "E0004" s!"borrowed handle `{← nameOf y}` is passed to `dbgTraceIfShared`, but this function holds no reference of its own to it"
+          return { st with aliasOf := st.aliasOf.insert x yid }
+        if yo.persistent && yo.owners.isZero then
+          if isClaim then
+            err "E0004" s!"cannot claim persistent constant `{← nameOf y}` as unique (`@*`)"
+          return { st with aliasOf := st.aliasOf.insert x yid }
+        if yo.owners.isZero then
+          if isClaim then
+            err "E0003" s!"cannot claim un-owned borrow `{← nameOf y}` as unique (`@*`)"
+          else
+            err "E0005" s!"un-owned borrow `{← nameOf y}` escapes by being passed to `dbgTraceIfShared`"
+          return { st with aliasOf := st.aliasOf.insert x yid }
+        let mut st := { st with aliasOf := st.aliasOf.insert x yid }
+        let liveParent? : Option Obj :=
+          match yo.heldBy with
+          | some (pid, _) =>
+            match st.objs[pid]? with
+            | some po => if !(po.life matches .freed _ | .moved _) then some po else none
+            | none => none
+          | none => none
+        if isClaim then
+          if yo.borrowed then
+            err "E0004" s!"cannot claim borrowed handle `{← nameOf y}` as unique (`@*`)"
+          else if yo.persistent then
+            err "E0004" s!"cannot claim persistent constant `{← nameOf y}` as unique (`@*`)"
+          else if yo.owners != .exact 1 then
+            err "E0003" s!"cannot claim `{← nameOf y}` as unique (`@*`) while another local reference to it is held"
+          else if let some po := liveParent? then
+            err "E0003" s!"cannot claim `{← nameOf y}` as unique (`@*`) while `{po.name}` still holds it"
+          else if yo.life == .downgraded then
+            err "E0003" s!"cannot claim `{← nameOf y}` as unique (`@*`) after it was downgraded to shared by `inc`"
+          else if yo.life == .maybeDowngraded then
+            err "E0008" s!"cannot claim `{← nameOf y}` as unique (`@*`) after it was possibly downgraded on another branch"
+          else
+            st := st.set yid { yo with isUnique := true, fromClaimSeed := false, life := .live }
+        else if tagKind == .uniqMarker && decl.isUnique then
+          -- Under `compiler.unique.debug = true`, `uniq:` markers remain on compiler-verified
+          -- unique values (e.g., extracted from a generic `Prod`/`Option` container). Promote
+          -- only when exclusivity holds locally.
+          if !yo.borrowed && !yo.persistent && yo.owners == .exact 1 && liveParent?.isNone && yo.life == .live then
+            st := st.set yid { yo with isUnique := true, fromClaimSeed := false, life := .live }
+        return st
+      | none =>
+        return st
     let sig? ← getImpureSignature? f
     let ps := (sig?.map (·.params)).getD #[]
     let mut reqUnique := Array.replicate args.size false
@@ -888,6 +1036,15 @@ def evalLet (st : St) (decl : LetDecl .impure) (liveAfter : FVarIdSet) : M St :=
         name := decl.binderName
         isSecret := retSec
         isUnique := true
+        owners := .exact 1
+        life := .live
+      }
+    if (← read).claimTracked.contains x && decl.type.isPossibleRef then
+      return st.newObj x {
+        name := decl.binderName
+        isSecret := false
+        isUnique := false
+        fromClaimSeed := true
         owners := .exact 1
         life := .live
       }
@@ -943,7 +1100,7 @@ def evalLet (st : St) (decl : LetDecl .impure) (liveAfter : FVarIdSet) : M St :=
 /-- Check for leaked owned handles at `Code.return` (`E0007`). -/
 def checkLeaks (st : St) : M Unit := do
   for (_, o) in st.objs do
-    if o.refinedScalar || o.borrowed || o.persistent || o.escaped then
+    if o.refinedScalar || o.borrowed || o.persistent || o.escaped || o.fromClaimSeed then
       continue
     match o.life with
     | .moved _ | .freed _ => continue
@@ -1043,6 +1200,7 @@ def transferJmp (st : St) (info : JpInfo) (args : Array (Arg .impure)) : M (JpKe
               isSecret := pSec
               isUnique := pUniq
               borrowed := false
+              fromClaimSeed := aoSnap.fromClaimSeed && !pUniq && !pSec
               owners := .exact 1
               emptySlots := savedEmpty
               promotedSlots := savedPromoted
@@ -1077,7 +1235,7 @@ def transferJmp (st : St) (info : JpInfo) (args : Array (Arg .impure)) : M (JpKe
   let keepVar (id : FVarId) (o : Obj) : Bool :=
     info.liveIn.contains id || paramSet.contains id ||
     -- Keep if any live alias points to `id`, or if `id` is an un-discharged owned leak.
-    (!o.refinedScalar && !o.borrowed && !o.persistent && !o.escaped &&
+    (!o.refinedScalar && !o.borrowed && !o.persistent && !o.escaped && !o.fromClaimSeed &&
       !(o.life matches .moved _ | .freed _) && o.owners.isPositive) ||
     st.objs.fold (init := false) (fun acc cid co =>
       acc || ((co.heldBy.map (·.1)) == some id && info.liveIn.contains cid))
@@ -1219,15 +1377,89 @@ partial def codeHasUniqueOrReset (code : Code .impure) : Bool :=
   | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => codeHasUniqueOrReset k
   | .jmp .. | .return .. | .unreach .. => false
 
+partial def collectClaimTracked (code : Code .impure) : FVarIdSet := Id.run do
+  -- Collect direct value args of `dbgTraceIfShared` and map `jp` params for backward closure.
+  let mut tracked : FVarIdSet := {}
+  let mut jpParams : Std.HashMap FVarId (Array (Param .impure)) := {}
+  let rec seed (c : Code .impure) (acc : FVarIdSet) (jps : Std.HashMap FVarId (Array (Param .impure))) :
+      FVarIdSet × Std.HashMap FVarId (Array (Param .impure)) :=
+    match c with
+    | .let decl k =>
+      let acc := match decl.value with
+        | .fap f args =>
+          if f == ``dbgTraceIfShared then
+            match args[2]? with
+            | some (Arg.fvar y) => acc.insert y
+            | _ => acc
+          else acc
+        | _ => acc
+      seed k acc jps
+    | .jp decl k =>
+      let jps := jps.insert decl.fvarId decl.params
+      let (acc, jps) := seed decl.value acc jps
+      seed k acc jps
+    | .cases cs =>
+      cs.alts.foldl (init := (acc, jps)) fun (a, j) alt => seed alt.getCode a j
+    | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => seed k acc jps
+    | .jmp .. | .return .. | .unreach .. => (acc, jps)
+  let (t0, jps) := seed code {} {}
+  tracked := t0
+  jpParams := jps
+  if tracked.isEmpty then return tracked
+  -- Backward closure across `oproj`, `reset`, `dbgTraceIfShared`, and `jmp` edges so parents and
+  -- branch inputs flowing into a `claim%` are tracked before any `inc` on them.
+  let rec step (c : Code .impure) (acc : FVarIdSet) : FVarIdSet :=
+    match c with
+    | .let decl k =>
+      let acc :=
+        if acc.contains decl.fvarId then
+          match decl.value with
+          | .oproj _ parent | .reset _ parent => acc.insert parent
+          | .fap f args =>
+            if f == ``dbgTraceIfShared then
+              match args[2]? with
+              | some (Arg.fvar y) => acc.insert y
+              | _ => acc
+            else acc
+          | _ => acc
+        else acc
+      step k acc
+    | .jp decl k =>
+      step k (step decl.value acc)
+    | .jmp j args =>
+      match jpParams[j]? with
+      | some ps =>
+        Id.run do
+          let mut a := acc
+          for h : i in *...ps.size do
+            if a.contains ps[i].fvarId then
+              if let some (.fvar v) := args[i]? then
+                a := a.insert v
+          return a
+      | none => acc
+    | .cases cs =>
+      cs.alts.foldl (init := acc) fun a alt => step alt.getCode a
+    | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => step k acc
+    | .return .. | .unreach .. => acc
+  for _ in *...16 do
+    let next := step code tracked
+    if next.size == tracked.size then break
+    tracked := next
+  return tracked
+
 /-- Check one declaration. Returns diagnostics, tracked root count, and CFG steps taken. -/
-def checkDecl (d : Decl .impure) (forceTrack : Bool := false) :
+def checkDecl (d : Decl .impure) (forceTrack : Bool := false)
+    (closedStrs : Std.HashMap Name String := {}) :
     CompilerM (Array String × Nat × Nat) := do
   if isBoxedName d.name then return (#[], 0, 0)
   let .code body := d.value | return (#[], 0, 0)
   let wipes ← collectSecretWipeMap d body
   let secretParams ← collectSecretParams d
+  let claimTracked := collectClaimTracked body
   let hasTracked :=
-    forceTrack || !wipes.isEmpty || !secretParams.isEmpty ||
+    forceTrack || !wipes.isEmpty || !secretParams.isEmpty || !claimTracked.isEmpty ||
     d.resultOwn == .unique || d.params.any (·.isUnique) || codeHasUniqueOrReset body
   unless hasTracked do return (#[], 0, 0)
   let mut st : St := {}
@@ -1254,12 +1486,24 @@ def checkDecl (d : Decl .impure) (forceTrack : Bool := false) :
         owners := .exact 0
         life := .live
       }
+    else if claimTracked.contains p.fvarId && p.type.isPossibleRef then
+      trackedCount := trackedCount + 1
+      st := st.newObj p.fvarId {
+        name := p.binderName
+        isSecret := false
+        isUnique := false
+        fromClaimSeed := true
+        owners := .exact 1
+        life := .live
+      }
   let (lbody, _) := computeLiveness {} body
   let ctx : Ctx := {
     root := d.name
     resultUnique := d.resultOwn == .unique
     wipes
     secretParams
+    claimTracked
+    closedStrs
     trackBorrows := true
   }
   let (_, out) ← (evalCode st lbody).run ctx |>.run {}
@@ -1427,6 +1671,10 @@ public def ownershipCheck : Pass where
     unless compiler.ownership.check.get (← getOptions) do return decls
     let kind := compiler.ownership.testFault.get (← getOptions)
     let env ← getEnv
+    let mut closedStrs : Std.HashMap Name String := {}
+    for d in decls do
+      if let some s := Ownership.extractClosedStrLit? d then
+        closedStrs := closedStrs.insert d.name s
     for d in decls do
       if isBoxedName d.name then continue
       if kind.isEmpty && Uniqueness.isFailedDecl env d.name then continue
@@ -1439,7 +1687,7 @@ public def ownershipCheck : Pass where
             let (body', changed) ← Ownership.mutate kind d tracked body
             pure (if changed then { d with value := .code body' } else d)
         | _ => pure d
-      let (errs, _, _) ← Ownership.checkDecl d' (forceTrack := !kind.isEmpty)
+      let (errs, _, _) ← Ownership.checkDecl d' (forceTrack := !kind.isEmpty) (closedStrs := closedStrs)
       for e in errs do logError e
     return decls
 

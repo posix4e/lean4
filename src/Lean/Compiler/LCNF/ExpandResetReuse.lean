@@ -244,6 +244,13 @@ where
       match ld.value with
       | .oproj _ parent _ =>
         tr := { tr with oprojParent := tr.oprojParent.insert ld.fvarId parent }
+      | .fap f args =>
+        if f == ``dbgTraceIfShared then
+          if let some (Arg.fvar orig) := args[2]? then
+            if tr.downgraded.contains orig then
+              tr := { tr with downgraded := tr.downgraded.insert ld.fvarId }
+            if let some par := tr.pendingHandoff[orig]? then
+              tr := { tr with pendingHandoff := tr.pendingHandoff.insert ld.fvarId par }
       | .reset _ orig =>
         if tr.uniqueVars.contains orig && !tr.downgraded.contains orig && !tr.pendingHandoff.contains orig then
           modify fun s => { s with uniqueResets := s.uniqueResets.insert ld.fvarId }

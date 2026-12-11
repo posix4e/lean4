@@ -316,3 +316,90 @@ error: ownership [E0007]: in `faultE0008Merge`, `b` is neither returned, passed 
 @[noinline] def faultE0008Merge (flag : Bool) (b : @* ByteArray) : Nat :=
   let n := if flag then 1 else 2
   n + b.size
+
+/-! ## `claim%` / `dbgTraceIfShared` aliasing checks -/
+
+structure P where
+  a : Nat
+  b : Nat
+
+@[noinline] def mkP (n : Nat) : P := { a := n, b := n }
+@[noinline] def bumpP (p : @* P) : @* P := { p with a := p.a + 1 }
+@[noinline] def bothP (p q : P) : Nat := p.a * 100 + q.a
+def globalP : P := { a := 1, b := 2 }
+
+/-! False `claim%` while `p` is still held locally (`falseClaim` from PR #4 review) is rejected. -/
+/--
+error: ownership [E0003]: in `falseClaim`, cannot claim `p` as unique (`@*`) while another local reference to it is held
+---
+error: ownership [E0003]: in `falseClaim`, `p` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at passed to `bumpP`
+-/
+#guard_msgs in
+@[noinline] def falseClaim (n : Nat) : Nat :=
+  let p := mkP n
+  let q := bumpP (claim% "mine" p)
+  bothP p q
+
+/-! False `claim%` after escaping a second reference into a pair is rejected. -/
+/--
+error: ownership [E0003]: in `falseClaimEscaped`, cannot claim `p` as unique (`@*`) after it was downgraded to shared by `inc`
+---
+error: ownership [E0003]: in `falseClaimEscaped`, `p` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at passed to `bumpP`
+-/
+#guard_msgs in
+@[noinline] def falseClaimEscaped (n : Nat) : (P × Nat) × P :=
+  let p := mkP n
+  let pair := (p, 1)
+  let q := bumpP (claim% "escaped" p)
+  (pair, q)
+
+/-! False `claim%` on a borrowed (`@&`) parameter is rejected. -/
+/--
+error: ownership [E0004]: in `falseClaimBorrowed`, cannot claim borrowed handle `p` as unique (`@*`)
+---
+error: ownership [E0004]: in `falseClaimBorrowed`, cannot pass borrowed handle `p` where passed to `bumpP` requires unique (`@*`)
+-/
+#guard_msgs in
+@[noinline] def falseClaimBorrowed (p : @& P) : @* P :=
+  bumpP (claim% "borrowed" p)
+
+/-! False `claim%` on a persistent zero-arity constant is rejected. -/
+/--
+error: ownership [E0004]: in `falseClaimPersistent`, cannot claim persistent constant `p` as unique (`@*`)
+---
+error: ownership [E0004]: in `falseClaimPersistent`, cannot pass persistent constant `p` where passed to `bumpP` requires unique (`@*`)
+-/
+#guard_msgs in
+@[noinline] def falseClaimPersistent (_ : Nat) : @* P :=
+  let p := globalP
+  bumpP (claim% "const" p)
+
+structure BoxP where
+  p : P
+  k : Nat
+
+@[noinline] def useBoxP (b : BoxP) (q : P) : Nat := b.k + q.a
+
+/-! False `claim%` on a projected field while the enclosing struct is still held is rejected. -/
+/--
+error: ownership [E0003]: in `falseClaimProjHeld`, cannot claim `p` as unique (`@*`) while `b` still holds it
+---
+error: ownership [E0003]: in `falseClaimProjHeld`, `p` is still held by `b` and cannot satisfy unique (`@*`) requirement at passed to `bumpP`
+-/
+#guard_msgs in
+@[noinline] def falseClaimProjHeld (b : BoxP) : Nat :=
+  let q := bumpP (claim% "still in box" b.p)
+  useBoxP b q
+
+/-! Valid `claim%` when `p` is genuinely dead afterward passes. -/
+#guard_msgs in
+@[noinline] def validClaimLocal (n : Nat) : @* P :=
+  let p := mkP n
+  bumpP (claim% "mine" p)
+
+/-! Valid `claim%` on a projected field after the enclosing `Option` has been dropped passes. -/
+#guard_msgs in
+@[noinline] def validClaimFromOption (x : Option P) : @* P :=
+  match x with
+  | none => { a := 0, b := 0 }
+  | some p => bumpP (claim% "from option" p)
