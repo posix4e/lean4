@@ -550,11 +550,17 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     if opts.run then
       return ← runMain env opts.leanOpts args
     if let some c := opts.cFileName? then
-      writeFileAtomically c fun out => do
+      let emitManifest := Compiler.compiler.secret.emitManifest.get opts.leanOpts
+      let manifest? ← writeFileAtomically c fun out => do
         profileitIO "C code generation" opts.leanOpts do
-          let data ← Compiler.LCNF.emitC mainModuleName
-            |>.toIO' { fileName, fileMap := default } { env }
+          let (data, manifest?) ← Compiler.LCNF.emitCWithManifest mainModuleName (emitManifest := emitManifest)
+            |>.toIO' { fileName, fileMap := default, options := opts.leanOpts } { env }
           out.write data.toUTF8
+          return manifest?
+      if let some manifest := manifest? then
+        let manifestPath := c.withExtension "secret.json"
+        writeFileAtomically manifestPath fun out => do
+          out.write manifest.toUTF8
     if let some bc := opts.bcFileName? then
       initLLVM
       profileitIO "LLVM code generation" opts.leanOpts do
@@ -567,14 +573,16 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     -- This is useful when profiling improvements to Lean startup time.
     IO.Process.exit <| if env?.isSome then 0 else 1
 where
-  writeFileAtomically (name : FilePath) (f : IO.FS.Handle → IO Unit) : IO Unit := do
+  writeFileAtomically {α : Type} (name : FilePath) (f : IO.FS.Handle → IO α) : IO α := do
     let pid ← Std.IO.Process.getId
     let tempName := name.addExtension s!"tmp{pid.toUInt64}"
     try
-      IO.FS.withFile tempName .write fun h => do
-        f h
+      let res ← IO.FS.withFile tempName .write fun h => do
+        let res ← f h
         h.flush
+        return res
       IO.FS.rename tempName name
+      return res
     catch e =>
       if ← tempName.pathExists then
         IO.FS.removeFile tempName

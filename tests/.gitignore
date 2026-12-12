@@ -11,3 +11,4 @@ measurements.jsonl
 # Created by compile tests
 *.lean.c
 *.lean.out
+*.lean.secret.json

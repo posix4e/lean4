@@ -101,6 +101,13 @@ private def joinTaintArrays (a b : Array Taint) : Array Taint :=
   let n := max a.size b.size
   (Array.range n).map fun i => Taint.join (a[i]?.getD .pub) (b[i]?.getD .pub)
 
+private def mergeParamPub (prev? : Option (Array Bool)) (cur : Array Bool) : Array Bool :=
+  match prev? with
+  | none => cur
+  | some prev =>
+    let n := max prev.size cur.size
+    (Array.range n).map fun i => (prev[i]?.getD false) && (cur[i]?.getD false)
+
 /-! ## Classification of `.mono` primitive operations -/
 
 private def isFixedUnsignedType (p : Name) : Bool :=
@@ -319,6 +326,7 @@ private structure St where
   helperResults : NameMap Taint := {}
   helperAsked : NameSet := {}
   taggedHelpers : NameSet := {}
+  helperParamPub : NameMap (Array Bool) := {}
   foreignDecls : NameMap (Option (Decl .pure)) := {}
   errors : Array String := #[]
 
@@ -530,16 +538,21 @@ private partial def callHelper (hdecl : Decl .pure) (args : Array (Arg .pure)) (
       return some .sec
     let saved ← get
     let unknown ← unknownTaint
+    let mut entry := Array.emptyWithCapacity hdecl.params.size
     for idx in *...hdecl.params.size do
       let t := if idx < argTaints.size then argTaints[idx]! else unknown
+      entry := entry.push t
       bindTaint hdecl.params[idx]!.fvarId t
     withReader (fun c => { c with inHelper? := some h, stack := h :: c.stack }) do
       walkCode body
     let st ← get
     let res := st.helperExits.foldl Taint.join .pub
+    let pubFlags := entry.map fun t => !t.anySec
+    let helperParamPub := st.helperParamPub.insert h (mergeParamPub (st.helperParamPub.find? h) pubFlags)
     set { saved with
       errors := st.errors
       taggedHelpers := st.taggedHelpers
+      helperParamPub
       foreignDecls := st.foreignDecls }
     return some (if res.anySec || argTaints.any Taint.anySec then .sec else res)
   let ctx ← read
@@ -559,6 +572,7 @@ private partial def callHelper (hdecl : Decl .pure) (args : Array (Arg .pure)) (
     modify fun s => { saved with
       errors := s.errors
       taggedHelpers := s.taggedHelpers
+      helperParamPub := s.helperParamPub
       foreignDecls := s.foreignDecls
       helperBacks := saved.helperBacks.erase h
       helperResults := match result? with
@@ -587,9 +601,12 @@ private partial def callHelper (hdecl : Decl .pure) (args : Array (Arg .pure)) (
     result? := result'
   let st ← get
   let exits := st.helperExits
+  let pubFlags := entry.map fun t => !t.anySec
+  let helperParamPub := st.helperParamPub.insert h (mergeParamPub (st.helperParamPub.find? h) pubFlags)
   set { saved with
     errors := st.errors
     taggedHelpers := st.taggedHelpers
+    helperParamPub
     foreignDecls := st.foreignDecls }
   if exits.isEmpty then
     return none
@@ -680,8 +697,8 @@ private partial def walkCode (code : Code .pure) : CheckM Unit := do
 end
 
 private def checkSecretFn (decl : Decl .pure) (batch : Array (Decl .pure)) :
-    CompilerM (Array String × NameSet × Bool) := do
-  let .code code := decl.value | return (#[], {}, false)
+    CompilerM (Array String × NameSet × NameMap (Array Bool) × Bool) := do
+  let .code code := decl.value | return (#[], {}, {}, false)
   let sig? ← getSecretSig? decl.name
   let mut initTaints : FVarIdMap Taint := {}
   for h : i in *...decl.params.size do
@@ -699,7 +716,7 @@ private def checkSecretFn (decl : Decl .pure) (batch : Array (Decl .pure)) :
     !st.topExits.isEmpty &&
     st.topExits.all (!·.anySec) &&
     !exprMentionsSecretType env decl.type.getForallBody
-  return (errors, st.taggedHelpers, resultIsPub)
+  return (errors, st.taggedHelpers, st.helperParamPub, resultIsPub)
 
 /-- Analyzes a function that is not `@[secret]`. -/
 private def checkSecretReader (decl : Decl .pure) (batch : Array (Decl .pure)) :
@@ -892,9 +909,10 @@ def checkAndStrip (sccs : Array (Array (Decl .pure))) :
       Uniqueness.markFailedDecl decl.name
   let mut allErrors : Array String := #[]
   let mut helpersToTag : NameSet := {}
+  let mut helperPubMap : NameMap (Array Bool) := {}
   for decl in batch do
     if isSecretFn (← getEnv) decl.name then
-      let (errs, tagged, resPub) ← checkSecretFn decl batch
+      let (errs, tagged, pubMap, resPub) ← checkSecretFn decl batch
       if resPub then
         modifyEnv (secretPubResultExt.tag · decl.name)
       if !errs.isEmpty then
@@ -906,6 +924,8 @@ def checkAndStrip (sccs : Array (Array (Decl .pure))) :
           allErrors := allErrors.push e
       for h in tagged do
         helpersToTag := helpersToTag.insert h
+      for (h, flags) in pubMap do
+        helperPubMap := helperPubMap.insert h (mergeParamPub (helperPubMap.find? h) flags)
   -- Synthesized helpers are judged where a user function calls them, with the taints of that call.
   for decl in batch do
     let env ← getEnv
@@ -918,6 +938,8 @@ def checkAndStrip (sccs : Array (Array (Decl .pure))) :
           allErrors := allErrors.push e
   for h in helpersToTag do
     modifyEnv (secretFnExt.tag · h)
+    if let some flags := helperPubMap.find? h then
+      modifyEnv (secretHelperParamPubExt.insert · h flags)
   for e in allErrors do
     logError e
   let sccs ← sccs.mapM (·.mapM stripDeclassifyDecl)

@@ -172,13 +172,21 @@ public def main (args : List String) : IO UInt32 := do
     (irSigFile, ← mkIRSigData env),
     (irFile, ← mkIRData env)]
 
+  let emitManifest := Compiler.compiler.secret.emitManifest.get opts
   let .ok out ← IO.FS.Handle.mk c .write |>.toBaseIO
     | IO.eprintln s!"failed to create '{c}'"
       return 1
-  profileitIO "C code generation" opts do
-    let data ← Compiler.LCNF.emitC modName
-      |>.toIO' { fileName := irFile, fileMap := default } { env }
+  let manifest? ← profileitIO "C code generation" opts do
+    let (data, manifest?) ← Compiler.LCNF.emitCWithManifest modName (emitManifest := emitManifest)
+      |>.toIO' { fileName := irFile, fileMap := default, options := opts } { env }
     out.write data.toUTF8
+    return manifest?
+  if let some manifest := manifest? then
+    let manifestPath := (c : System.FilePath).withExtension "secret.json"
+    let .ok mout ← IO.FS.Handle.mk manifestPath .write |>.toBaseIO
+      | IO.eprintln s!"failed to create '{manifestPath}'"
+        return 1
+    mout.write manifest.toUTF8
 
   displayCumulativeProfilingTimes
   if printStats then

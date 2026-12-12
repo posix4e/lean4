@@ -23,8 +23,10 @@ import Init.Data.String.TakeDrop
 import Lean.Compiler.LCNF.MonoTypes
 import Lean.Compiler.LCNF.ToImpureType
 import Lean.Compiler.LCNF.Secret.Basic
+import Lean.Compiler.LCNF.Secret.Contract
 import Lean.Compiler.LCNF.SimpCase
 import Lean.Compiler.LCNF.PrettyPrinter
+import Lean.Data.Json
 
 namespace Lean.Compiler.LCNF
 
@@ -114,6 +116,51 @@ public inductive SecretWipeInfo where
   | multi (typeName : Name) (hasScalar : Bool) (ctors : Array SecretCtorWipe)
   deriving Inhabited
 
+/-- Pointer-passed secret object argument in `.secret.json` (compatible with `lean-bincheck`). -/
+public structure SecretObjShape where
+  reg : String
+  deriving Inhabited, BEq, Repr
+
+/-- Per-symbol audit contract emitted to `.secret.json` (x86-64 System V ABI `arg0..arg5`). -/
+public structure SecretSymbolSpec where
+  symbol : String
+  secretRegs : Array String := #[]
+  pubRegs : Array String := #[]
+  objShapes : Array SecretObjShape := #[]
+  expectWipeBytes : Nat := 0
+  tier : String := "fast"
+  expectClean : Bool := true
+  deriving Inhabited, BEq, Repr
+
+/-- Top-level `.secret.json` manifest matching `LeanBinCheck.Manifest.SecretManifest`. -/
+public structure SecretManifest where
+  isa : String := "auto"
+  symbols : Array SecretSymbolSpec := #[]
+  deriving Inhabited, BEq, Repr
+
+def SecretObjShape.toJson (o : SecretObjShape) : Json :=
+  Json.mkObj [("reg", Json.str o.reg)]
+
+def SecretSymbolSpec.toJson (s : SecretSymbolSpec) : Json :=
+  Json.mkObj [
+    ("symbol", Json.str s.symbol),
+    ("secretRegs", Json.arr (s.secretRegs.map Json.str)),
+    ("pubRegs", Json.arr (s.pubRegs.map Json.str)),
+    ("objShapes", Json.arr (s.objShapes.map SecretObjShape.toJson)),
+    ("expectWipeBytes", Json.num s.expectWipeBytes),
+    ("tier", Json.str s.tier),
+    ("expectClean", Json.bool s.expectClean)
+  ]
+
+def SecretManifest.toJson (m : SecretManifest) : Json :=
+  Json.mkObj [
+    ("isa", Json.str m.isa),
+    ("symbols", Json.arr (m.symbols.map SecretSymbolSpec.toJson))
+  ]
+
+public def SecretManifest.renderJson (m : SecretManifest) : String :=
+  m.toJson.pretty ++ "\n"
+
 structure Context where
   /--
   Declarations from the current module in topologically sorted order.
@@ -127,6 +174,10 @@ structure Context where
   The name of the current module
   -/
   modName : Name
+  /--
+  Whether to collect `.secret.json` manifest entries for emitted `@[secret]` functions.
+  -/
+  emitManifest : Bool := false
   /--
   The function that is currently being emitted.
   -/
@@ -148,6 +199,7 @@ structure State where
   secretWipeHelperNames : Std.HashMap Name String := {}
   secretWipeHelperDecls : String := ""
   secretWipeHelperDefs : String := ""
+  secretManifestSymbols : Array SecretSymbolSpec := #[]
 
 abbrev EmitM := ReaderT Context StateRefT State CompilerM
 
@@ -350,6 +402,11 @@ def hasSecretFnAfterAt (env : Environment) (n : Name) : Bool :=
 def isSecretFnForCodegen (env : Environment) (declName : Name) : Bool :=
   !isBoxedName declName &&
   ((`CT).isPrefixOf declName || hasSecretFnPrefix env declName || hasSecretFnAfterAt env declName)
+
+/-- Declarations included in `.secret.json`: every non-boxed `@[secret]` user declaration,
+built-in `CT`/`SecretBuffer` primitive, or taint-checked synthesized helper tagged in `secretFnExt`. -/
+def isSecretFnForManifest (env : Environment) (declName : Name) : Bool :=
+  !isBoxedName declName && Secret.isEffectiveSecretFn env declName
 
 def monoResultForArity (type : Expr) (arity : Nat) : Expr :=
   match arity, type with
@@ -1409,6 +1466,173 @@ partial def hoistScalarCtorAllocs (code : Code .impure) : EmitM (Code .impure) :
       return flush c
   go code #[] #[] false
 
+/-- Payload byte count guaranteed wiped by `lean_wipe_free_ctor` before its first `free` call
+(on 64-bit targets where `sizeof(void*) == sizeof(size_t) == 8`). Returns `0` when a nested child
+wipe-release frees a child before the parent is wiped, matching `lean-bincheck`'s minimum-across-
+free-checkpoints semantics. -/
+def ctorWipePayloadBytes (cw : SecretCtorWipe) (alreadyReleasedObjs : Bool) : Nat :=
+  if !alreadyReleasedObjs && !cw.secretChildren.isEmpty then
+    0
+  else
+    8 * (cw.info.size + cw.info.usize) + cw.info.ssize
+
+def wipeInfoMinBytes (w : SecretWipeInfo) (alreadyReleasedObjs : Bool) : Nat :=
+  match w with
+  | .single cw => ctorWipePayloadBytes cw alreadyReleasedObjs
+  | .multi _ hasScalar refCtors =>
+    if hasScalar || refCtors.isEmpty then
+      0
+    else
+      refCtors.foldl (init := ctorWipePayloadBytes refCtors[0]! alreadyReleasedObjs) fun acc cw =>
+        Nat.min acc (ctorWipePayloadBytes cw alreadyReleasedObjs)
+
+def minOptNat : Option Nat → Option Nat → Option Nat
+  | none, b => b
+  | a, none => a
+  | some a, some b => some (Nat.min a b)
+
+def isInlineOrAllocLet (env : Environment) (decl : LetDecl .impure) : Bool :=
+  if isPureScalarOrProjLet env decl then
+    true
+  else
+    match decl.value with
+    | .ctor .. | .reuse .. | .box .. | .isShared .. => true
+    | _ => false
+
+/-- Compute the minimum guaranteed wiped payload bytes across all reachable `free`/`ret`
+checkpoints for owned `@*` secret object parameters in `trackedObjParams`. -/
+partial def computeExpectWipeBytes (env : Environment) (currFn : Name)
+    (code : Code .impure) (wipeMap : Std.HashMap FVarId SecretWipeInfo)
+    (trackedObjParams : FVarIdSet) : Nat :=
+  if trackedObjParams.isEmpty then
+    0
+  else
+    (go code {} {} {} 0 none).getD 0
+where
+  go (c : Code .impure) (jps : Std.HashMap FVarId (Code .impure)) (visitedJps : FVarIdSet)
+      (wipedVars : FVarIdSet) (wiped : Nat) (minCp : Option Nat) : Option Nat :=
+    match c with
+    | .jp jd k =>
+      go k (jps.insert jd.fvarId jd.value) visitedJps wipedVars wiped minCp
+    | .jmp j _ =>
+      if visitedJps.contains j then
+        minOptNat minCp (some wiped)
+      else if let some body := jps[j]? then
+        go body jps (visitedJps.insert j) wipedVars wiped minCp
+      else
+        minOptNat minCp (some 0)
+    | .let ld k =>
+      let isSelfTail := match k with
+        | .return y =>
+          match ld.value with
+          | .fap fn _ => y == ld.fvarId && fn == currFn
+          | _ => false
+        | _ => false
+      if isSelfTail then
+        minOptNat minCp (some wiped)
+      else if isInlineOrAllocLet env ld then
+        go k jps visitedJps wipedVars wiped minCp
+      else
+        -- Non-allocator external calls clear `wipedObjBytes` in `lean-bincheck`'s `stepCallAbs`.
+        go k jps visitedJps {} 0 minCp
+    | .dec x _ _ persistent _ k =>
+      if persistent then
+        go k jps visitedJps wipedVars wiped minCp
+      else if trackedObjParams.contains x then
+        match wipeMap[x]? with
+        | some wi =>
+          let b := if wipedVars.contains x then 0 else wipeInfoMinBytes wi (alreadyReleasedObjs := false)
+          let wiped' := wiped + b
+          let cp := if b > 0 then wiped' else wiped
+          go k jps visitedJps (wipedVars.insert x) wiped' (minOptNat minCp (some cp))
+        | none =>
+          go k jps visitedJps {} 0 minCp
+      else
+        go k jps visitedJps {} 0 minCp
+    | .del x k =>
+      if trackedObjParams.contains x then
+        match wipeMap[x]? with
+        | some wi =>
+          let b := if wipedVars.contains x then 0 else wipeInfoMinBytes wi (alreadyReleasedObjs := true)
+          let wiped' := wiped + b
+          go k jps visitedJps (wipedVars.insert x) wiped' (minOptNat minCp (some wiped'))
+        | none =>
+          go k jps visitedJps wipedVars wiped (minOptNat minCp (some wiped))
+      else
+        -- `lean_del_object` calls `lean_free_object`, which is a wipe checkpoint.
+        go k jps visitedJps wipedVars wiped (minOptNat minCp (some wiped))
+    | .inc (k := k) .. | .setTag (k := k) ..
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. =>
+      go k jps visitedJps wipedVars wiped minCp
+    | .cases cs =>
+      cs.alts.foldl (init := none) fun acc alt =>
+        minOptNat acc (go alt.getCode jps visitedJps wipedVars wiped minCp)
+    | .return _ =>
+      minOptNat minCp (some wiped)
+    | .unreach _ =>
+      none
+
+/-- Build `.secret.json` symbol specs for a `@[secret]` declaration using x86-64 System V ABI
+register mapping (`arg0..arg5` for integer/pointer parameters, `xmm0..xmm7` for float parameters). -/
+def buildSecretManifestSpecs (decl : Decl .impure) (baseName : String)
+    (scrubBytes? : Option Nat) (wipeMap : Std.HashMap FVarId SecretWipeInfo)
+    (code : Code .impure) : CompilerM (Array SecretSymbolSpec) := do
+  let env ← getEnv
+  let paramPub? : Option (Array Bool) ← do
+    if let some sig ← Secret.getSecretSig? decl.name then
+      pure (some sig.paramPub)
+    else
+      pure (Secret.getSecretHelperParamPub? env decl.name)
+  let monoParams? := (← getMonoDecl? decl.name).map (·.params)
+  let mut secretRegs : Array String := #[]
+  let mut pubRegs : Array String := #[]
+  let mut objShapes : Array SecretObjShape := #[]
+  let mut trackedObjParams : FVarIdSet := {}
+  let mut gpIdx : Nat := 0
+  let mut fpIdx : Nat := 0
+  for h : i in 0...decl.params.size do
+    let p := decl.params[i]
+    if p.type.isVoid then
+      continue
+    let reg? : Option String ← do
+      if p.type == ImpureType.float || p.type == ImpureType.float32 then
+        let r := if fpIdx < 8 then some s!"xmm{fpIdx}" else none
+        fpIdx := fpIdx + 1
+        pure r
+      else
+        -- x86-64 System V ABI passes GP/pointer arguments 0..5 in rdi, rsi, rdx, rcx, r8, r9 (`arg0..arg5`).
+        let r := if gpIdx < 6 then some s!"arg{gpIdx}" else none
+        gpIdx := gpIdx + 1
+        pure r
+    let some reg := reg? | continue
+    let isSecretHeapObj :=
+      wipeMap.contains p.fvarId ||
+      (monoParams?.bind (·[i]?)).any fun mp =>
+        match mp.type.consumeMData.getAppFn.consumeMData with
+        | .const n _ => Secret.isSecretTypeOrBuf env n
+        | _ => false
+    let isPub := p.type.isErased || (paramPub?.bind (·[i]?)).getD false
+    if isSecretHeapObj && p.type.isPossibleRef then
+      objShapes := objShapes.push { reg }
+      if !p.borrow && wipeMap.contains p.fvarId then
+        trackedObjParams := trackedObjParams.insert p.fvarId
+    else if isPub then
+      pubRegs := pubRegs.push reg
+    else if p.type.isPossibleRef then
+      objShapes := objShapes.push { reg }
+      if !p.borrow && wipeMap.contains p.fvarId then
+        trackedObjParams := trackedObjParams.insert p.fvarId
+    else
+      secretRegs := secretRegs.push reg
+  let expectWipeBytes := computeExpectWipeBytes env decl.name code wipeMap trackedObjParams
+  if scrubBytes?.isSome then
+    return #[
+      { symbol := baseName ++ "___secret_body", secretRegs, pubRegs, objShapes, expectWipeBytes },
+      { symbol := baseName, secretRegs, pubRegs, objShapes, expectWipeBytes := 0 }
+    ]
+  else
+    return #[{ symbol := baseName, secretRegs, pubRegs, objShapes, expectWipeBytes }]
+
 def emitDecl (decl : Decl .impure) : EmitM Unit := do
   let env ← getEnv
   if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name then
@@ -1425,6 +1649,9 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       else
         none
     let wipeMap ← collectSecretWipeMap decl code
+    if (← read).emitManifest && isSecretFnForManifest env decl.name && !ps.isEmpty then
+      let specs ← buildSecretManifestSpecs decl baseName scrubBytes? wipeMap code
+      modify fun s => { s with secretManifestSymbols := s.secretManifestSymbols ++ specs }
     let psNoVoid := paramsWithoutVoid ps
     let emitParamList : EmitM Unit := do
       emit "("
@@ -1708,19 +1935,64 @@ def main : EmitM Unit := do
   emitMainFnIfNeeded
   emitFileFooter
 
-public def emitCForDecls (modName : Name) (decls : Array Name) : CoreM String := do
+public def emitCWithManifestForDecls (modName : Name) (decls : Array Name)
+    (emitManifest : Bool := false) : CoreM (String × Option String) := do
   let (localDecls, otherModuleDecls) ← collectUsedDecls decls
   let env ← getEnv
   let indexMap := getImpureDeclIndices env decls
   let localDecls := localDecls.qsort fun l r => indexMap[l.name]! < indexMap[r.name]!
-  let (_, { buf, .. }) ←
+  let (_, { buf, secretManifestSymbols, .. }) ←
     main
-      |>.run { localDecls, otherModuleDecls, modName }
+      |>.run { localDecls, otherModuleDecls, modName, emitManifest }
       |>.run {}
       |>.run (phase := .impure)
-  return buf
+  let manifest? :=
+    if emitManifest then
+      some ({ isa := "auto", symbols := secretManifestSymbols } : SecretManifest).renderJson
+    else
+      none
+  return (buf, manifest?)
+
+public def emitCWithManifest (modName : Name) (emitManifest : Bool := false) :
+    CoreM (String × Option String) := do
+  emitCWithManifestForDecls modName (← getLocalImpureDecls) (emitManifest := emitManifest)
+
+public def emitCForDecls (modName : Name) (decls : Array Name) : CoreM String := do
+  return (← emitCWithManifestForDecls modName decls (emitManifest := false)).1
 
 public def emitC (modName : Name) : CoreM String := do
   emitCForDecls modName (← getLocalImpureDecls)
+
+public def emitSecretManifestForDecls (modName : Name) (decls : Array Name) : CoreM String := do
+  let (localDecls, otherModuleDecls) ← collectUsedDecls decls
+  let env ← getEnv
+  let indexMap := getImpureDeclIndices env decls
+  let localDecls := localDecls.qsort fun l r => indexMap[l.name]! < indexMap[r.name]!
+  let collect : EmitM Unit := do
+    for decl in localDecls do
+      let decl ← decl.internalize (uniqueIdents := true)
+      if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name then
+        continue
+      let .code code := decl.value | continue
+      let ps := decl.params
+      if isSecretFnForManifest env decl.name && !ps.isEmpty then
+        let baseName ← toCName decl.name
+        let scrubBytes? :=
+          if !isBoxedName decl.name then
+            Secret.getSecretScrubBytes? env decl.name
+          else
+            none
+        let wipeMap ← collectSecretWipeMap decl code
+        let specs ← buildSecretManifestSpecs decl baseName scrubBytes? wipeMap code
+        modify fun s => { s with secretManifestSymbols := s.secretManifestSymbols ++ specs }
+  let (_, { secretManifestSymbols, .. }) ←
+    collect
+      |>.run { localDecls, otherModuleDecls, modName, emitManifest := true }
+      |>.run {}
+      |>.run (phase := .impure)
+  return ({ isa := "auto", symbols := secretManifestSymbols } : SecretManifest).renderJson
+
+public def emitSecretManifest (modName : Name) : CoreM String := do
+  emitSecretManifestForDecls modName (← getLocalImpureDecls)
 
 end Lean.Compiler.LCNF

@@ -32,6 +32,10 @@ builtin_initialize secretFnExt : TagDeclarationExtension ←
 builtin_initialize secretScrubExt : MapDeclarationExtension Nat ←
   mkMapDeclarationExtension (asyncMode := .sync)
 
+/-- Inferred `@pub` parameter flags for compiler-synthesized helpers tagged in `secretFnExt`. -/
+builtin_initialize secretHelperParamPubExt : MapDeclarationExtension (Array Bool) ←
+  mkMapDeclarationExtension (asyncMode := .sync)
+
 def isSecretType (env : Environment) (typeName : Name) : Bool :=
   secretTypeExt.isTagged env typeName
 
@@ -45,5 +49,8 @@ def isSecretFn (env : Environment) (declName : Name) : Bool :=
 
 def getSecretScrubBytes? (env : Environment) (declName : Name) : Option Nat :=
   secretScrubExt.find? env declName
+
+def getSecretHelperParamPub? (env : Environment) (declName : Name) : Option (Array Bool) :=
+  secretHelperParamPubExt.find? env declName
 
 end Lean.Compiler.LCNF.Secret
