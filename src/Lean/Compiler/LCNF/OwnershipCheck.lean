@@ -7,7 +7,9 @@ module
 prelude
 public import Lean.Compiler.LCNF.PassManager
 public import Lean.Compiler.LCNF.NonDowngradeable
+public import Lean.Compiler.LCNF.Verification.OwnershipCore
 import Lean.AuxRecursor
+import Lean.Compiler.LCNF.Internalize
 import Lean.Compiler.LCNF.MonoTypes
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.ToImpureType
@@ -15,34 +17,13 @@ import Lean.Compiler.LCNF.Uniqueness.Check
 import Lean.Compiler.LCNF.Uniqueness.Contract
 
 /-!
-# CFG/NLL ownership verifier after reference counting (`E0001`–`E0008`)
+# Post-RC CFG/NLL Ownership Verifier Adapter (`E0001`–`E0008`)
 
-Runs at the end of the impure phase on the exact code the C emitter sees, verifying ownership and
-borrowing invariants for every `@*` (`.unique`) and non-downgradeable handle (along with `@&`
-borrowed parameters and derived `oproj` loans):
-
-- **E0001** (use after move): using, incrementing, freeing, or consuming a moved handle.
-- **E0002** (use after free / double free / non-exclusive drop): using or freeing a freed handle,
-  freeing a possibly-freed handle, freeing a borrowed/unowned/persistent handle, or dropping a
-  non-downgradeable handle while another local reference or parent slot still holds it.
-- **E0003** (aliasing / invalid `inc` / unguarded mutation): root `inc`, `n > 1`, or borrowed `inc`
-  on a non-downgradeable handle; passing a downgraded `@*` handle where `@*` is required or
-  mutating it without an `isShared == false` exclusivity guard; duplicate aliasing of a unique or
-  non-downgradeable handle across consuming call arguments.
-- **E0004** (write through borrowed / persistent): `oset`/`uset`/`sset`/`setTag`/`reset`/`reuse` or
-  un-`inc`'d consuming pass on a borrowed parameter, un-`inc`'d derived borrow, or persistent
-  zero-arity constant.
-- **E0005** (dangling / borrow / closure escape): escaping a borrowed or un-`inc`'d `oproj` ref via
-  `return`/`ctor`/`oset`/`pap`/consuming call, escaping a `reset` token, or capturing a
-  non-downgradeable handle in a `pap` closure.
-- **E0006** (NLL mutate/consume/drop while borrowed): dropping/consuming/resetting a parent while
-  an un-`inc`'d derived `oproj` or `Array.*Borrowed` ref is in `liveAfter`, or overwriting slot `i`
-  via `oset parent i` while an un-`inc`'d `oproj i parent` is in `liveAfter` (disjoint slots exempt).
-- **E0007** (owned leak at `return`): tracked owned handle still holding unspent local ownership at
-  `return` (with scalar `ctorAlt` refinement).
-- **E0008** (CFG merge conflict at `jp`): using or freeing a `MaybeMoved` handle or using a
-  `MaybeFreed` handle after a `jp` merge, or using a `unique ⊔ downgraded` merged handle where
-  `.unique` is required (while preserving correlated `(isShared, resetToken)` `resetjp` edges).
+Thin `CompilerM` adapter running at the end of the impure phase on the exact code the C emitter
+sees. Pre-collects constructor layouts, impure callee signatures, non-downgradeable types
+(`Lean.Compiler.LCNF.isNonDowngradeable`), and `VarId ↔ FVarId` source maps, translates `Decl .impure`
+into `Lean.Compiler.LCNF.Verification.RawLCNFDecl` (`FnDecl`), and executes the kernel-proved pure
+`Lean.Compiler.LCNF.Verification.checkFnDecl` directly — with zero duplicate checker state or rules.
 -/
 
 public section
@@ -51,7 +32,7 @@ namespace Lean.Compiler.LCNF
 
 register_builtin_option compiler.ownership.check : Bool := {
   defValue := true
-  descr := "after reference counting, verify CFG/NLL ownership and borrow invariants (`E0001`–`E0008`) on `@*` and non-downgradeable handles"
+  descr := "after reference counting, verify CFG/NLL ownership and borrow invariants (`E0001`–`E0008`) via `Verification.checkFnDecl` on `@*` and non-downgradeable handles"
 }
 
 register_builtin_option compiler.ownership.testFault : String := {
@@ -62,343 +43,21 @@ register_builtin_option compiler.ownership.testFault : String := {
 namespace Ownership
 
 open ImpureType
+open Lean.Compiler.LCNF.Verification
 
-/-! ## Backward SSA liveness (`liveAfter`) for Non-Lexical Lifetimes -/
+/-! ## Declaration Screening & Non-Downgradeable Mono-Type Propagation -/
 
-def addArgLive (s : FVarIdSet) : Arg .impure → FVarIdSet
-  | .fvar x => s.insert x
-  | .erased => s
-
-def addArgsLive (s : FVarIdSet) (args : Array (Arg .impure)) : FVarIdSet :=
-  args.foldl addArgLive s
-
-def letValueUses (v : LetValue .impure) : FVarIdSet :=
-  match v with
-  | .ctor _ args | .fap _ args | .pap _ args => addArgsLive {} args
-  | .fvar f args => addArgsLive (({} : FVarIdSet).insert f) args
-  | .oproj _ x | .uproj _ x | .sproj _ _ x | .reset _ x | .box _ x | .unbox x | .isShared x =>
-    ({} : FVarIdSet).insert x
-  | .reuse x _ _ args => addArgsLive (({} : FVarIdSet).insert x) args
-  | .lit _ | .erased => {}
-
-/-- `Code .impure` annotated with exact backward SSA `liveAfter` sets at every instruction. -/
-inductive LCode where
-  | let (decl : LetDecl .impure) (liveAfter : FVarIdSet) (k : LCode)
-  | jp (decl : FunDecl .impure) (body : LCode) (bodyLiveIn : FVarIdSet) (k : LCode)
-  | jmp (fvarId : FVarId) (args : Array (Arg .impure))
-  | cases (typeName : Name) (resultType : Expr) (discr : FVarId) (alts : Array (Option CtorInfo × LCode))
-  | return (fvarId : FVarId)
-  | unreach
-  | oset (fvarId : FVarId) (i : Nat) (y : Arg .impure) (liveAfter : FVarIdSet) (k : LCode)
-  | uset (fvarId : FVarId) (i : Nat) (y : FVarId) (liveAfter : FVarIdSet) (k : LCode)
-  | sset (fvarId : FVarId) (i : Nat) (offset : Nat) (y : FVarId) (ty : Expr) (liveAfter : FVarIdSet) (k : LCode)
-  | setTag (fvarId : FVarId) (cidx : Nat) (liveAfter : FVarIdSet) (k : LCode)
-  | inc (fvarId : FVarId) (n : Nat) (check : Bool) (persistent : Bool) (liveAfter : FVarIdSet) (k : LCode)
-  | dec (fvarId : FVarId) (n : Nat) (check : Bool) (persistent : Bool) (objs? : Option Nat) (liveAfter : FVarIdSet) (k : LCode)
-  | del (fvarId : FVarId) (liveAfter : FVarIdSet) (k : LCode)
-  deriving Inhabited
-
-/-- Compute exact backward SSA liveness (`liveAfter`) across `Code .impure` (including `jp`/`jmp`). -/
-partial def computeLiveness (jpLive : Std.HashMap FVarId FVarIdSet) (code : Code .impure) :
-    LCode × FVarIdSet :=
-  match code with
-  | .let decl k =>
-    let (k', after) := computeLiveness jpLive k
-    let liveIn := (after.erase decl.fvarId).union (letValueUses decl.value)
-    (.let decl after k', liveIn)
-  | .jp decl k =>
-    let (body', bodyIn0) := computeLiveness jpLive decl.value
-    let bodyIn := decl.params.foldl (init := bodyIn0) fun acc p => acc.erase p.fvarId
-    let jpLive' := jpLive.insert decl.fvarId bodyIn
-    let (k', kIn) := computeLiveness jpLive' k
-    (.jp decl body' bodyIn k', kIn)
-  | .jmp j args =>
-    let base := jpLive.getD j {}
-    (.jmp j args, addArgsLive base args)
-  | .cases cs => Id.run do
-    let mut alts := Array.emptyWithCapacity cs.alts.size
-    let mut liveIn : FVarIdSet := ({} : FVarIdSet).insert cs.discr
-    for alt in cs.alts do
-      let (ac, aIn) := computeLiveness jpLive alt.getCode
-      let info? := match alt with
-        | .ctorAlt info _ => some info
-        | .default _ => none
-      alts := alts.push (info?, ac)
-      liveIn := liveIn.union aIn
-    return (.cases cs.typeName cs.resultType cs.discr alts, liveIn)
-  | .return x => (.return x, ({} : FVarIdSet).insert x)
-  | .unreach _ => (.unreach, {})
-  | .oset x i y k =>
-    let (k', after) := computeLiveness jpLive k
-    let liveIn := addArgLive (after.insert x) y
-    (.oset x i y after k', liveIn)
-  | .uset x i y k =>
-    let (k', after) := computeLiveness jpLive k
-    (.uset x i y after k', (after.insert x).insert y)
-  | .sset x i off y ty k =>
-    let (k', after) := computeLiveness jpLive k
-    (.sset x i off y ty after k', (after.insert x).insert y)
-  | .setTag x cidx k =>
-    let (k', after) := computeLiveness jpLive k
-    (.setTag x cidx after k', after.insert x)
-  | .inc x n check persistent k =>
-    let (k', after) := computeLiveness jpLive k
-    (.inc x n check persistent after k', after.insert x)
-  | .dec x n check persistent objs? k =>
-    let (k', after) := computeLiveness jpLive k
-    (.dec x n check persistent objs? after k', after.insert x)
-  | .del x k =>
-    let (k', after) := computeLiveness jpLive k
-    (.del x after k', after.insert x)
-
-/-! ## Monotone Ownership & Borrow Lattice -/
-
-/-- Monotone lifecycle lattice (finite height 4). -/
-inductive Life where
-  | live
-  /-- Downgradeable `@*` downgraded to shared via root `inc`: no longer usable as `.unique`. -/
-  | downgraded
-  /-- Downgradeable `@*` live on one CFG branch and downgraded/shared on another. -/
-  | maybeDowngraded
-  | moved (why : String)
-  | freed (why : String)
-  | maybeMoved (why : String)
-  | maybeFreed (why : String)
-  deriving Inhabited, BEq
-
-def Life.join : Life → Life → Life
-  | .live, .live => .live
-  | .downgraded, .downgraded => .downgraded
-  | .live, .downgraded | .downgraded, .live => .maybeDowngraded
-  | .maybeDowngraded, .live | .live, .maybeDowngraded
-  | .maybeDowngraded, .downgraded | .downgraded, .maybeDowngraded
-  | .maybeDowngraded, .maybeDowngraded => .maybeDowngraded
-  | .moved w, .moved _ => .moved w
-  | .freed w, .freed _ => .freed w
-  | .maybeFreed w, _ | _, .maybeFreed w => .maybeFreed w
-  | .freed w, _ | _, .freed w => .maybeFreed w
-  | .maybeMoved w, _ | _, .maybeMoved w => .maybeMoved w
-  | .moved w, _ | _, .moved w => .maybeMoved w
-
-inductive OwnerCount where
-  | exact (n : Nat)
-  | conflict
-  deriving Inhabited, BEq
-
-def OwnerCount.join : OwnerCount → OwnerCount → OwnerCount
-  | .exact a, .exact b => if a == b then .exact a else .conflict
-  | _, _ => .conflict
-
-def OwnerCount.isZero : OwnerCount → Bool
-  | .exact 0 => true
+partial def isInductiveAuxDecl (env : Environment) (declName : Name) : Bool :=
+  isAuxRecursor env declName ||
+  isNoConfusion env declName ||
+  match declName with
+  | .str p "_redArg" | .str p "_impl" | .str p "_boxed" =>
+    isInductiveAuxDecl env p
+  | .str p "ctorElim" | .str p "ctorIdx" | .str p "casesOn" | .str p "recOn" | .str p "below" =>
+    (env.find? p matches some (.inductInfo _))
+  | .str p "elim" =>
+    (env.find? p matches some (.ctorInfo _))
   | _ => false
-
-def OwnerCount.isPositive : OwnerCount → Bool
-  | .exact n => n > 0
-  | .conflict => true
-
-def OwnerCount.gtOne : OwnerCount → Bool
-  | .exact n => n > 1
-  | .conflict => false
-
-def OwnerCount.add (oc : OwnerCount) (k : Nat) : OwnerCount :=
-  match oc with
-  | .exact n => .exact (n + k)
-  | .conflict => .conflict
-
-def OwnerCount.sub1 (oc : OwnerCount) : OwnerCount :=
-  match oc with
-  | .exact (n + 1) => .exact n
-  | .exact 0 => .exact 0
-  | .conflict => .conflict
-
-def OwnerCount.sub (oc : OwnerCount) (k : Nat) : OwnerCount :=
-  match oc with
-  | .exact n => .exact (n - k)
-  | .conflict => .conflict
-
-def OwnerCount.lt (oc : OwnerCount) (k : Nat) : Bool :=
-  match oc with
-  | .exact n => n < k
-  | .conflict => false
-
-/-- Abstract ownership record for one canonical tracked handle. -/
-structure Obj where
-  name : Name
-  /-- Registered non-downgradeable type (never downgradeable via root `inc`). -/
-  nonDowngradeable : Bool := false
-  /-- Statically unique (`@*` or owned non-downgradeable handle). -/
-  isUnique : Bool := false
-  /-- Caller-borrowed (`@&` param or derived borrow from one). -/
-  borrowed : Bool := false
-  /-- Zero-arity persistent constant (read-only, never mutated or freed). -/
-  persistent : Bool := false
-  /-- Non-escaping `reset` token for an underlying allocation. -/
-  resetOf : Option FVarId := none
-  /-- Derived borrow from `Array.*Borrowed` (does not have an `oset` slot index). -/
-  isArrayBorrow : Bool := false
-  /-- References directly owned by local variables of this function. -/
-  owners : OwnerCount := .exact 0
-  /-- Parent handle and slot index holding this child while parent lives. -/
-  heldBy : Option (FVarId × Nat) := none
-  /-- Object slots whose ownership was moved out via `eraseProjIncFor` without `inc` (not yet refilled). -/
-  emptySlots : Array Nat := #[]
-  /-- Object slots from which an `oproj` child has already been promoted via `inc` while held here. -/
-  promotedSlots : Array Nat := #[]
-  /-- Transferred to caller or an untracked sink (exempt from leak check). -/
-  escaped : Bool := false
-  /-- Refined to a scalar tag on a scalar `ctorAlt` (e.g., `Option.none`). -/
-  refinedScalar : Bool := false
-  /-- Lifecycle state in `Life`. -/
-  life : Life := .live
-  /-- True after a single-owner `inc 1` promoted an `oproj` child while parent lived. -/
-  promoted : Bool := false
-  /-- Seeded solely because this value (or a projection from it) flows into `dbgTraceIfShared`/`claim%`. -/
-  fromClaimSeed : Bool := false
-  deriving Inhabited, BEq
-
-def unionSlots (a b : Array Nat) : Array Nat :=
-  b.foldl (init := a) fun acc s => if acc.contains s then acc else acc.push s
-
-def Obj.join (a b : Obj) : Obj where
-  name := a.name
-  nonDowngradeable := a.nonDowngradeable || b.nonDowngradeable
-  isUnique := a.isUnique && b.isUnique
-  borrowed := a.borrowed || b.borrowed
-  persistent := a.persistent || b.persistent
-  resetOf := a.resetOf <|> b.resetOf
-  isArrayBorrow := a.isArrayBorrow || b.isArrayBorrow
-  owners := a.owners.join b.owners
-  heldBy := if a.heldBy == b.heldBy then a.heldBy else a.heldBy <|> b.heldBy
-  emptySlots := unionSlots a.emptySlots b.emptySlots
-  promotedSlots := unionSlots a.promotedSlots b.promotedSlots
-  escaped := a.escaped && b.escaped
-  refinedScalar := a.refinedScalar && b.refinedScalar
-  life := a.life.join b.life
-  promoted := a.promoted || b.promoted
-  fromClaimSeed := a.fromClaimSeed && b.fromClaimSeed
-
-/-- Abstract state at one program point. -/
-structure St where
-  /-- Variable `FVarId` → canonical handle `FVarId`. -/
-  aliasOf : Std.HashMap FVarId FVarId := {}
-  /-- Canonical handle `FVarId` → abstract ownership state. -/
-  objs : Std.HashMap FVarId Obj := {}
-  /-- `flag ↦ target` for `let flag := isShared target`. -/
-  isSharedOf : Std.HashMap FVarId FVarId := {}
-  /-- Statically known `Bool` values along the current branch (for `resetjp` correlation). -/
-  knownBool : Std.HashMap FVarId Bool := {}
-  /-- Handles dynamically proven exclusive by a dominating `isShared x == false` branch. -/
-  exclusiveVars : FVarIdSet := {}
-  deriving Inhabited
-
-def St.join (a b : St) : St where
-  aliasOf := b.aliasOf.fold (init := a.aliasOf) fun acc k v =>
-    if acc.contains k then acc else acc.insert k v
-  objs := b.objs.fold (init := a.objs) fun acc k vb =>
-    match acc[k]? with
-    | some va => acc.insert k (va.join vb)
-    | none => acc.insert k vb
-  isSharedOf := a.isSharedOf.fold (init := {}) fun acc k v =>
-    if b.isSharedOf[k]? == some v then acc.insert k v else acc
-  knownBool := a.knownBool.fold (init := {}) fun acc k v =>
-    if b.knownBool[k]? == some v then acc.insert k v else acc
-  exclusiveVars := a.exclusiveVars.foldl (init := {}) fun acc x =>
-    if b.exclusiveVars.contains x then acc.insert x else acc
-
-def St.canon (st : St) (x : FVarId) : FVarId :=
-  st.aliasOf.getD x x
-
-def St.obj? (st : St) (x : FVarId) : Option (FVarId × Obj) :=
-  let id := st.canon x
-  (st.objs[id]?).map (id, ·)
-
-def St.newObj (st : St) (x : FVarId) (o : Obj) : St :=
-  let cleanName := match o.name with
-    | .num p _ => if !p.isAnonymous && !p.getRoot.toString.startsWith "_" then p else o.name
-    | n => n
-  { st with aliasOf := st.aliasOf.insert x x, objs := st.objs.insert x { o with name := cleanName } }
-
-def St.set (st : St) (id : FVarId) (o : Obj) : St :=
-  { st with objs := st.objs.insert id o }
-
-def St.isExclusive (st : St) (id : FVarId) (o : Obj) : Bool :=
-  !o.borrowed && !o.persistent && o.heldBy.isNone &&
-  ((o.isUnique && o.life == .live && o.owners == .exact 1) ||
-   (st.exclusiveVars.contains id && o.owners == .exact 1 &&
-    o.life matches .live | .downgraded | .maybeDowngraded))
-
-/--
-Return `true` iff `id` and every enclosing `heldBy` ancestor are live, statically unique,
-non-borrowed, non-persistent, and hold at most one local reference. Prevents projecting or
-promoting an `oproj` child from fabricating `.live` uniqueness out of a downgraded/shared parent.
--/
-partial def St.ancestorsLiveUnique (st : St) (id : FVarId) : Bool :=
-  match st.objs[id]? with
-  | none => false
-  | some o =>
-    if o.borrowed || o.persistent || !o.isUnique || o.life != .live ||
-        !(o.owners matches .exact 0 | .exact 1) then
-      false
-    else
-      match o.heldBy with
-      | none => true
-      | some (pid, _) => st.ancestorsLiveUnique pid
-
-/-! ## Analysis Context & Diagnostics -/
-
-structure JpInfo where
-  decl : FunDecl .impure
-  body : LCode
-  liveIn : FVarIdSet
-
-abbrev JpKey := FVarId × Option (Nat × Bool)
-
-structure Ctx where
-  root : Name
-  resultUnique : Bool
-  nonDowngradeableVars : FVarIdSet
-  /-- Variables flowing into `dbgTraceIfShared` (and their `oproj`/`reset`/`jp` origins). -/
-  claimTracked : FVarIdSet := {}
-  /-- Closed zero-arity string-literal declarations in the current compilation batch. -/
-  closedStrs : Std.HashMap Name String := {}
-  /-- `true` when checking a declaration that has tracked handles or a testFault. -/
-  trackBorrows : Bool
-
-structure Out where
-  errors : Array String := #[]
-  jpInfos : Std.HashMap FVarId JpInfo := {}
-  jpEntries : Std.HashMap JpKey St := {}
-  /-- Join points visited in the current run. -/
-  steps : Nat := 0
-
-abbrev M := ReaderT Ctx <| StateRefT Out CompilerM
-
-def err (code : String) (msg : String) : M Unit := do
-  let msg := s!"ownership [{code}]: in `{(← read).root}`, {msg}"
-  modify fun o => if o.errors.contains msg then o else { o with errors := o.errors.push msg }
-
-def prettyVarName (n : Name) : Name :=
-  match n with
-  | .num p _ => if !p.isAnonymous && !p.getRoot.toString.startsWith "_" then p else n
-  | _ => n
-
-def nameOf (x : FVarId) : M Name := do
-  if let some p ← findParam? (pu := .impure) x then return prettyVarName p.binderName
-  if let some d ← findLetDecl? (pu := .impure) x then return prettyVarName d.binderName
-  return prettyVarName x.name
-
-def displayNameOf (x : FVarId) (o : Obj) : M Name := do
-  let n ← nameOf x
-  if n.getRoot.toString.startsWith "_" && !o.name.getRoot.toString.startsWith "_" then
-    return o.name
-  return n
-
-def isNonDowngradeableVar (x : FVarId) : M Bool := do
-  return (← read).nonDowngradeableVars.contains x
-
-def isArrayBorrowFn (f : Name) : Bool :=
-  f == ``Array.getInternalBorrowed || f == ``Array.get!InternalBorrowed || f == ``Array.ugetBorrowed
 
 def extractClosedStrLit? (d : Decl .impure) : Option String :=
   if !d.params.isEmpty then none
@@ -412,1035 +71,8 @@ def extractClosedStrLit? (d : Decl .impure) : Option String :=
       else none
     | _ => none
 
-inductive DbgTraceTagKind where
-  | claim
-  | uniqMarker
-  | other
-  deriving BEq
-
-def dbgTraceTagKind (arg : Arg .impure) : M DbgTraceTagKind := do
-  let .fvar tv := arg | return .other
-  let s? ← match ← findLetValue? (pu := .impure) tv with
-    | some (.lit (.str s)) => pure (some s)
-    | some (.fap fn #[]) =>
-      if let some s := (← read).closedStrs[fn]? then
-        pure (some s)
-      else if let some d ← getLocalImpureDecl? fn then
-        pure (extractClosedStrLit? d)
-      else
-        pure none
-    | _ => pure none
-  let some s := s? | return .other
-  if s.startsWith "claim:" then return .claim
-  if s.startsWith "uniq:" then return .uniqMarker
-  return .other
-
-def calleeParamRequiresUnique (f : Name) (ps : Array (Param .impure)) (i : Nat) : CompilerM Bool := do
-  if (ps[i]?.map (·.isUnique)).getD false then
-    return true
-  if let some c ← Uniqueness.getContract? f then
-    if c.params.size == ps.size then
-      if let some ts := c.params[i]? then
-        return ts.mark == .hard
-  return false
-
-def calleeResultIsUnique (f : Name) (sig? : Option (Signature .impure)) (numArgs : Nat) :
-    CompilerM Bool := do
-  if numArgs == 0 then return false
-  if sig?.any (·.resultOwn == .unique) then return true
-  if let some c ← Uniqueness.getContract? f then
-    if c.params.size == numArgs && c.result.mark == .hard then return true
-  return false
-
-/-! ## Rule Checks (`E0001`–`E0008`) -/
-
-/-- Check readability (`E0001`, `E0002`, `E0008`) of a variable `x`. -/
-def checkReadable (st : St) (x : FVarId) (what : String := "used") : M Unit := do
-  let some (_, o) := st.obj? x | return
-  if o.refinedScalar then return
-  match o.life with
-  | .moved why =>
-    err "E0001" s!"`{← nameOf x}` is {what} after it was {why}"
-  | .freed why =>
-    err "E0002" s!"`{← nameOf x}` is {what} after it was {why}"
-  | .maybeMoved why =>
-    err "E0008" s!"`{← nameOf x}` is {what} after it was possibly {why} across a control-flow merge"
-  | .maybeFreed why =>
-    err "E0008" s!"`{← nameOf x}` is {what} after it was possibly {why} across a control-flow merge"
-  | .live | .downgraded | .maybeDowngraded => return
-
-/--
-Check NLL active loans (`E0006`) on `parentId` before consuming, dropping, resetting, or
-overwriting `slot?`. If `slot? = some i`, disjoint slots `j ≠ i` are exempt; if `slot? = none`,
-any active un-`inc`'d derived borrow (including transitively through un-`inc`'d intermediate
-projections, e.g. `Level3 → Level2 → Level1`) in `liveAfter` conflicts.
--/
-partial def checkLoans (st : St) (parentId : FVarId) (parentName : Name) (liveAfter : FVarIdSet)
-    (action : String) (slot? : Option Nat := none) (exemptVar? : Option FVarId := none)
-    (visited : FVarIdSet := {}) : M Unit := do
-  if visited.contains parentId then return
-  let visited := visited.insert parentId
-  for (cid, co) in st.objs do
-    if co.refinedScalar then continue
-    if co.life matches .moved _ | .freed _ then continue
-    let some (pid, cslot) := co.heldBy | continue
-    if pid != parentId then continue
-    -- Only un-`inc`'d derived borrows (`owners == 0`) depend on `parentId` keeping the slot alive.
-    unless co.owners.isZero do continue
-    if let some ex := exemptVar? then
-      if st.canon ex == cid then continue
-    if let some s := slot? then
-      if !co.isArrayBorrow && cslot != s then continue
-    -- Check if any variable aliasing `cid` is still live after this instruction (NLL).
-    let isLive := liveAfter.contains cid ||
-      st.aliasOf.fold (init := false) fun acc v target =>
-        acc || (target == cid && liveAfter.contains v)
-    if isLive then
-      err "E0006" s!"cannot {action} `{parentName}` while `{co.name}` is still borrowed from it"
-    -- Transitive check: freeing/moving/overwriting `cid` also frees any un-`inc`'d children of `cid`.
-    checkLoans st cid parentName liveAfter action (slot? := none) (exemptVar? := exemptVar?) (visited := visited)
-
-/-- Check whether `x` is valid to mutate in place (`E0001`, `E0002`, `E0003`, `E0004`, `E0006`, `E0008`). -/
-def checkWritable (st : St) (x : FVarId) (liveAfter : FVarIdSet) (action : String)
-    (slot? : Option Nat := none) (exemptVar? : Option FVarId := none)
-    (checkObjLoans : Bool := true) : M Unit := do
-  let some (id, o) := st.obj? x | return
-  if o.refinedScalar then return
-  checkReadable st x action
-  if o.life matches .moved _ | .freed _ | .maybeMoved _ | .maybeFreed _ then return
-  if o.borrowed then
-    err "E0004" s!"cannot {action} borrowed handle `{← nameOf x}`"
-    return
-  if o.persistent then
-    err "E0004" s!"cannot {action} persistent constant `{← nameOf x}`"
-    return
-  if o.owners.isZero && o.heldBy.isSome then
-    err "E0004" s!"cannot {action} un-owned projected borrow `{← nameOf x}`"
-    return
-  if !st.isExclusive id o then
-    match o.life with
-    | .maybeDowngraded =>
-      err "E0008" s!"cannot {action} `{← nameOf x}` because exclusivity was lost on another branch"
-    | _ =>
-      err "E0003" s!"cannot {action} shared/aliased handle `{← nameOf x}` without an exclusivity guard"
-  if checkObjLoans then
-    checkLoans st id (← nameOf x) liveAfter action (slot? := slot?) (exemptVar? := exemptVar?)
-
-/-- Check whether `x` satisfies a `.unique` (`@*`) requirement at a call or return (`E0003`, `E0004`, `E0008`). -/
-def checkUniqueRequired (st : St) (x : FVarId) (where_ : String) : M Unit := do
-  let some (id, o) := st.obj? x | return
-  if o.refinedScalar then return
-  if o.life matches .moved _ | .freed _ | .maybeMoved _ | .maybeFreed _ then return
-  let disp ← displayNameOf x o
-  if o.borrowed then
-    err "E0004" s!"cannot pass borrowed handle `{disp}` where {where_} requires unique (`@*`)"
-    return
-  if o.persistent then
-    err "E0004" s!"cannot pass persistent constant `{disp}` where {where_} requires unique (`@*`)"
-    return
-  match o.life with
-  | .downgraded =>
-    err "E0003" s!"`{disp}` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at {where_}"
-  | .maybeDowngraded =>
-    err "E0008" s!"`{disp}` may have been downgraded on another branch and cannot satisfy unique (`@*`) requirement at {where_}"
-  | _ =>
-    if o.owners.gtOne then
-      err "E0003" s!"`{disp}` has multiple local references and cannot satisfy unique (`@*`) requirement at {where_}"
-    else if let some (pid, _) := o.heldBy then
-      if o.owners.isPositive then
-        -- Promoted child whose parent has not yet been dropped (m_rc == 2): cannot be unique yet
-        -- unless parent is gone.
-        if let some po := st.objs[pid]? then
-          if !(po.life matches .freed _ | .moved _) then
-            err "E0003" s!"`{disp}` is still held by `{po.name}` and cannot satisfy unique (`@*`) requirement at {where_}"
-    else if !o.isUnique && !st.exclusiveVars.contains id then
-      err "E0003" s!"`{disp}` is not uniquely owned where {where_} requires unique (`@*`)"
-
-/--
-Transfer one owned reference of `x` out of the current scope (`fap`, `ctor`, `oset`, `pap`,
-`fvar`, `reuse`, `jmp`, `return`).
--/
-def consume (st : St) (x : FVarId) (to : String) (liveAfter : FVarIdSet)
-    (field : Option (FVarId × Nat) := none) (unknown : Bool := false)
-    (requireUnique : Bool := false) (isReturn : Bool := false) : M St := do
-  let some (id, o) := st.obj? x | return st
-  if o.refinedScalar then return st
-  -- Reset tokens may never escape via calls/ctors/return (only `reuse` or `del`).
-  if o.resetOf.isSome then
-    err "E0005" s!"reset token `{← nameOf x}` cannot escape by being {to}"
-    return st
-  match o.life with
-  | .moved why =>
-    err "E0001" s!"`{← nameOf x}` is {to} after it was {why}"; return st
-  | .freed why =>
-    err "E0002" s!"`{← nameOf x}` is {to} after it was {why}"; return st
-  | .maybeMoved why =>
-    err "E0008" s!"`{← nameOf x}` is {to} after it was possibly {why} across a control-flow merge"; return st
-  | .maybeFreed why =>
-    err "E0008" s!"`{← nameOf x}` is {to} after it was possibly {why} across a control-flow merge"; return st
-  | .live | .downgraded | .maybeDowngraded => pure ()
-  if !o.emptySlots.isEmpty then
-    err "E0002" s!"`{← nameOf x}` is {to} while dismantled slot(s) remain uninitialized"
-  if requireUnique then
-    checkUniqueRequired st x to
-  -- Borrowed / persistent / un-owned derived borrow checks:
-  if o.borrowed && o.owners.isZero then
-    if isReturn || unknown || field.isSome then
-      err "E0005" s!"borrowed handle `{← nameOf x}` escapes by being {to} without an owned reference"
-    else if !requireUnique then
-      err "E0004" s!"borrowed handle `{← nameOf x}` is {to}, but this function holds no reference of its own to it"
-    return st
-  if o.persistent && o.owners.isZero then
-    -- Passing an immortal persistent constant (`m_rc == 0`) to a shared owned position or shared
-    -- return is legal (`lean_dec` on `m_rc == 0` is a no-op); unique-requiring positions were
-    -- already rejected by `checkUniqueRequired` above.
-    return st
-  let mut st := st
-  if o.owners.isZero then
-    -- Check for `eraseProjIncFor` slot-ownership transfer out of an exclusive parent container:
-    -- legal iff parent is exclusive, slot is not already empty, and parent will refill via `oset`
-    -- or shallow-free via `del` (never deep `dec`).
-    if let some (pid, slot) := o.heldBy then
-      if !o.isArrayBorrow then
-        if let some po := st.objs[pid]? then
-          if st.isExclusive pid po && !po.emptySlots.contains slot then
-            checkLoans st pid po.name liveAfter s!"move slot {slot} of" (slot? := some slot) (exemptVar? := some x)
-            let po' := { po with
-              emptySlots := po.emptySlots.push slot
-              promotedSlots := po.promotedSlots.filter (· != slot)
-            }
-            st := st.set pid po'
-            -- Detach any other projections referencing the now-emptied `(pid, slot)`.
-            let siblingIds := st.objs.fold (init := #[]) fun acc cid co =>
-              if cid != id && co.heldBy == some (pid, slot) then acc.push cid else acc
-            for cid in siblingIds do
-              if let some co := st.objs[cid]? then
-                let co' := { co with heldBy := none }
-                let co' := if co'.owners.isZero && !(co'.life matches .freed _ | .moved _)
-                  then { co' with life := .moved "moved" } else co'
-                st := st.set cid co'
-            let o' := { o with heldBy := none }
-            let o' := match field with
-              | some (fp, fs) => { o' with heldBy := some (fp, fs) }
-              | none => if unknown then { o' with escaped := true } else o'
-            let o' := if o'.heldBy.isNone && !o'.escaped
-              then { o' with life := .moved "moved" } else o'
-            return st.set id o'
-    err "E0005" s!"un-owned borrow `{← nameOf x}` escapes by being {to}"
-    return st
-  -- Check NLL loans if consuming `x` drops its local owners to 0.
-  let nextOwners := o.owners.sub1
-  if nextOwners.isZero && !o.borrowed then
-    checkLoans st id (← nameOf x) liveAfter s!"consume (`{to}`)"
-  let mut o := { o with owners := nextOwners }
-  o := match field with
-    | some (fp, fs) => { o with heldBy := some (fp, fs) }
-    | none => if unknown then { o with escaped := true } else o
-  if o.owners.isZero && o.heldBy.isNone && !o.borrowed && !o.escaped then
-    o := { o with life := .moved "moved" }
-  return st.set id o
-
-/--
-Detach children held by `parentId` when `parentId` is freed.
-- Shallow `del` (`isDel = true`) transfers slot ownership (`owners := 1`) to direct un-`inc`'d
-  children without freeing them.
-- Deep `dec` (`isDel = false`) frees un-`inc`'d children (`owners == 0`) and **recursively**
-  detaches/frees their descendants along `heldBy` chains (`Level3 → Level2 → Level1`), while
-  leaving promoted children (`owners > 0`, e.g. `l1` after `inc l1`) alive and detached.
--/
-partial def detachAndFreeChildren (st : St) (parentId : FVarId) (isDel : Bool)
-    (visited : FVarIdSet := {}) : St := Id.run do
-  if visited.contains parentId then return st
-  let visited := visited.insert parentId
-  let childIds := st.objs.fold (init := #[]) fun acc cid co =>
-    if (co.heldBy.map (·.1)) == some parentId then acc.push cid else acc
-  let mut st := st
-  for cid in childIds do
-    let some c := st.objs[cid]? | continue
-    let c := { c with heldBy := none }
-    if isDel then
-      let c :=
-        if c.owners.isZero && !(c.life matches .freed _ | .moved _) then
-          { c with owners := .exact 1 }
-        else c
-      st := st.set cid c
-    else
-      if c.owners.isZero && !(c.life matches .freed _ | .moved _) then
-        st := st.set cid { c with life := .freed "freed" }
-        st := detachAndFreeChildren st cid (isDel := false) (visited := visited)
-      else
-        st := st.set cid c
-  return st
-
-/-- Deep `dec x n` (when `!persistent`) or shallow `del x`. -/
-def dropHandle (st : St) (x : FVarId) (n : Nat) (isDel : Bool) (decPersistent : Bool)
-    (liveAfter : FVarIdSet) : M St := do
-  let some (id, o) := st.obj? x | return st
-  if o.refinedScalar then return st
-  if !isDel && n == 0 then return st
-  if decPersistent && o.persistent then return st
-  match o.life with
-  | .moved why =>
-    err "E0001" s!"`{← nameOf x}` is freed after it was {why}"; return st
-  | .freed why =>
-    err "E0002" s!"`{← nameOf x}` is freed after it was {why}"; return st
-  | .maybeMoved why =>
-    err "E0008" s!"`{← nameOf x}` cannot be freed after it was possibly {why} across a control-flow merge"; return st
-  | .maybeFreed why =>
-    err "E0002" s!"`{← nameOf x}` is possibly double-freed after it was {why} across a control-flow merge"; return st
-  | .live | .downgraded | .maybeDowngraded => pure ()
-  if o.borrowed && o.owners.isZero then
-    err "E0002" s!"`{← nameOf x}` is freed, but it is only borrowed"; return st
-  if o.persistent && o.owners.isZero then
-    err "E0002" s!"persistent constant `{← nameOf x}` cannot be freed"; return st
-  -- `del` on an un-owned reset token shell or `dec` on an un-owned handle:
-  if o.owners.isZero then
-    -- Check `eraseProjIncFor` slot-ownership transfer for `dec field` on an unread field of an
-    -- exclusive container (emitted by `expandUnique` / `mkFastPath`).
-    if !isDel && n == 1 then
-      if let some (pid, slot) := o.heldBy then
-        if !o.isArrayBorrow then
-          if let some po := st.objs[pid]? then
-            if st.isExclusive pid po && !po.emptySlots.contains slot &&
-                !(o.nonDowngradeable && po.promotedSlots.contains slot) then
-              checkLoans st pid po.name liveAfter s!"free slot {slot} of" (slot? := some slot) (exemptVar? := some x)
-              checkLoans st id (← nameOf x) liveAfter "free"
-              let mut st := st.set pid { po with
-                emptySlots := po.emptySlots.push slot
-                promotedSlots := po.promotedSlots.filter (· != slot)
-              }
-              st := st.set id { o with heldBy := none, life := .freed "freed" }
-              -- Detach other projections of `(pid, slot)`: un-`inc`'d borrows die, while already-
-              -- `inc`'d handles (e.g. `fst` before `unused := oproj[0]; dec unused`) keep their own ref.
-              let siblingIds := st.objs.fold (init := #[]) fun acc cid co =>
-                if cid != id && co.heldBy == some (pid, slot) then acc.push cid else acc
-              for cid in siblingIds do
-                if let some co := st.objs[cid]? then
-                  let co' := { co with heldBy := none }
-                  let co' := if co'.owners.isZero && !(co'.life matches .freed _ | .moved _)
-                    then { co' with life := .freed "freed" } else co'
-                  st := st.set cid co'
-              -- Detach children held by `id` itself (transitively along `heldBy` chains).
-              st := detachAndFreeChildren st id (isDel := false)
-              return st
-    err "E0002" s!"`{← nameOf x}` is freed, but this function holds no reference of its own to it"
-    return st
-  if !isDel && !o.emptySlots.isEmpty then
-    err "E0002" s!"`{← nameOf x}` is deeply freed while slot(s) were already moved out"
-  if !isDel && o.owners.lt n then
-    err "E0002" s!"`{← nameOf x}` is freed {n} times, but this function holds fewer references to it"
-  -- Check exclusivity invariant on non-downgradeable drop.
-  if o.nonDowngradeable then
-    if !isDel && n > 1 then
-      err "E0002" s!"cannot decrement non-downgradeable handle `{← nameOf x}` by {n}"
-    else if o.owners != .exact 1 then
-      err "E0002" s!"`{← nameOf x}` is freed while another reference to it is held here"
-    else if let some (pid, _) := o.heldBy then
-      if let some po := st.objs[pid]? then
-        err "E0002" s!"`{← nameOf x}` is freed while a field of `{po.name}` still holds it"
-  let nextOwners := if isDel || o.nonDowngradeable then .exact 0 else o.owners.sub n
-  -- NLL check: dropping `x` to 0 owners while an un-`inc`'d derived borrow is still live.
-  -- Note: shallow `del` (from `expandResetReuse`) does NOT free children — it transfers slot
-  -- ownership to surviving un-`inc`'d projections instead.
-  if !isDel && nextOwners.isZero then
-    checkLoans st id (← nameOf x) liveAfter "free"
-  let mut st := st
-  if nextOwners.isZero then
-    let freed := o.owners == .exact 1 || isDel || o.nonDowngradeable || o.life == .live
-    let o' := { o with
-      owners := .exact 0
-      life := if freed then .freed "freed" else .moved "dropped" }
-    st := st.set id o'
-    -- Update children whose `heldBy` was `id` (transitively for deep `dec`).
-    st := detachAndFreeChildren st id (isDel := isDel)
-  else
-    st := st.set id { o with owners := nextOwners }
-  return st
-
-/-- Check `Code.inc x n` (`E0001`, `E0002`, `E0003`, `E0008`). -/
-def evalInc (st : St) (x : FVarId) (n : Nat) (incPersistent : Bool) : M St := do
-  let some (id, o) := st.obj? x | return st
-  if o.refinedScalar then return st
-  if incPersistent && o.persistent then return st
-  match o.life with
-  | .moved why =>
-    err "E0001" s!"`{← nameOf x}` gets a new reference after it was {why}"; return st
-  | .freed why =>
-    err "E0002" s!"`{← nameOf x}` gets a new reference after it was {why}"; return st
-  | .maybeMoved why =>
-    err "E0008" s!"`{← nameOf x}` gets a new reference after it was possibly {why} across a control-flow merge"; return st
-  | .maybeFreed why =>
-    err "E0008" s!"`{← nameOf x}` gets a new reference after it was possibly {why} across a control-flow merge"; return st
-  | .live | .downgraded | .maybeDowngraded => pure ()
-  let invalidateExcl (st : St) : St :=
-    let isSharedOf' := st.isSharedOf.fold (init := {}) fun acc k v =>
-      if v == id then acc else acc.insert k v
-    { st with exclusiveVars := st.exclusiveVars.erase id, isSharedOf := isSharedOf' }
-  if o.nonDowngradeable then
-    -- On a non-downgradeable handle, ONLY single-owner `oproj` child handoff (`n == 1`,
-    -- `owners == 0`, `heldBy.isSome`, `!borrowed`, `!promoted`, slot not already promoted,
-    -- ancestors live-unique) is legal (`useOuter`).
-    if o.borrowed then
-      err "E0003" s!"cannot increment (`inc`) borrowed non-downgradeable handle `{← nameOf x}`"
-    else if let some (pid, slot) := o.heldBy then
-      let alreadyPromoted := ((st.objs[pid]?).map (·.promotedSlots.contains slot)).getD false
-      if n != 1 || !o.owners.isZero || o.promoted || alreadyPromoted || !st.ancestorsLiveUnique pid then
-        err "E0003" s!"cannot duplicate non-downgradeable handle `{← nameOf x}` via `inc[{n}]`"
-      else
-        let mut st := st
-        if let some po := st.objs[pid]? then
-          st := st.set pid { po with promotedSlots := unionSlots po.promotedSlots #[slot] }
-        return st.set id { o with owners := .exact 1, promoted := true }
-    else
-      err "E0003" s!"cannot duplicate non-downgradeable handle `{← nameOf x}` via `inc[{n}]`"
-    return (invalidateExcl st).set id { o with owners := o.owners.add n }
-  -- Downgradeable handle:
-  if o.isUnique then
-    if n == 1 && o.owners.isZero && !o.borrowed && !o.promoted && o.life == .live then
-      if let some (pid, slot) := o.heldBy then
-        let alreadyPromoted := ((st.objs[pid]?).map (·.promotedSlots.contains slot)).getD false
-        if !alreadyPromoted && st.ancestorsLiveUnique pid then
-          -- Single-owner `oproj` child handoff (`takeFstClean`): stays `.live` (not downgraded).
-          let mut st := st
-          if let some po := st.objs[pid]? then
-            st := st.set pid { po with promotedSlots := unionSlots po.promotedSlots #[slot] }
-          return st.set id { o with owners := .exact 1, promoted := true }
-    -- One-way downgrade `unique -> downgraded` (legal unless later used as `.unique`!).
-    return (invalidateExcl st).set id { o with owners := o.owners.add n, life := .downgraded }
-  -- Borrowed / shared tracked handle receiving `inc` (gives local owned token(s)):
-  let mut st := invalidateExcl st
-  if n == 1 && o.owners.isZero then
-    if let some (pid, slot) := o.heldBy then
-      let alreadyPromoted := ((st.objs[pid]?).map (·.promotedSlots.contains slot)).getD false
-      if let some po := st.objs[pid]? then
-        st := st.set pid { po with promotedSlots := unionSlots po.promotedSlots #[slot] }
-      let nextLife :=
-        if o.fromClaimSeed && (o.promoted || alreadyPromoted || poDowngraded st pid) then
-          .downgraded
-        else o.life
-      return st.set id { o with owners := o.owners.add n, promoted := true, life := nextLife }
-  let nextLife := if o.fromClaimSeed && !o.borrowed then .downgraded else o.life
-  return st.set id { o with owners := o.owners.add n, life := nextLife }
-where
-  poDowngraded (st : St) (pid : FVarId) : Bool :=
-    match st.objs[pid]? with
-    | some po => po.life == .downgraded || po.life == .maybeDowngraded || po.borrowed || po.persistent
-    | none => false
-
-/-- Check for duplicate tracked arguments in a single call/ctor (`E0003`). -/
-def checkAliasedCallArgs (st : St) (fName : String) (args : Array (Arg .impure))
-    (isConsuming : Nat → Bool) (isUniqueParam : Nat → Bool) : M Unit := do
-  -- Record per canonical handle: (seenBorrowed, seenConsuming, seenUniqueParam, firstVar)
-  let mut seen : Std.HashMap FVarId (Bool × Bool × Bool × FVarId) := {}
-  for h : i in *...args.size do
-    let .fvar x := args[i] | continue
-    let some (id, o) := st.obj? x | continue
-    if o.refinedScalar then continue
-    let cons := isConsuming i
-    let uniqP := isUniqueParam i
-    if let some (hadB, hadC, hadU, _) := seen[id]? then
-      let bothReadOnly := !hadC && !cons && !hadU && !uniqP
-      let downgradedSharedOnly := !o.nonDowngradeable && !(o.life == .live && o.isUnique) && !hadU && !uniqP
-      if !bothReadOnly && !downgradedSharedOnly then
-        err "E0003" s!"aliased handle `{← nameOf x}` passed multiple times to {fName}"
-      seen := seen.insert id (hadB || !cons, hadC || cons, hadU || uniqP, x)
-    else
-      seen := seen.insert id (!cons, cons, uniqP, x)
-
-/-- Bind a newly allocated/returned tracked handle if `decl` is `.unique`, non-downgradeable, or claim-tracked. -/
-def bindTrackedResult (st : St) (decl : LetDecl .impure) (forceNonDown : Bool := false) : M St := do
-  let nd := forceNonDown || (← isNonDowngradeableVar decl.fvarId)
-  if decl.isUnique || nd then
-    return st.newObj decl.fvarId {
-      name := decl.binderName
-      nonDowngradeable := nd
-      isUnique := true
-      owners := .exact 1
-      life := .live
-    }
-  if (← read).claimTracked.contains decl.fvarId && decl.type.isPossibleRef then
-    return st.newObj decl.fvarId {
-      name := decl.binderName
-      nonDowngradeable := false
-      isUnique := false
-      fromClaimSeed := true
-      owners := .exact 1
-      life := .live
-    }
-  return st
-
-def evalLet (st : St) (decl : LetDecl .impure) (liveAfter : FVarIdSet) : M St := do
-  let x := decl.fvarId
-  match decl.value with
-  | .oproj i y =>
-    checkReadable st y
-    let xNonDown ← isNonDowngradeableVar x
-    match st.obj? y with
-    | some (pid, po) =>
-      if po.emptySlots.contains i then
-        err "E0001" s!"slot {i} of `{← nameOf y}` is read after it was moved out"
-      -- Track projected children of any tracked handle (or if `x` itself is unique/non-downgradeable/claim-tracked).
-      -- Each `oproj` SSA binding gets its own `Obj` so an already-`inc`'d projection (`fst`) stays
-      -- distinct from a later un-`inc`'d slot-drop projection (`unused := oproj[i]; dec unused`).
-      let xClaim := (← read).claimTracked.contains x
-      if decl.isUnique || xNonDown || xClaim || po.isUnique || po.nonDowngradeable || po.borrowed then
-        let parentLiveUniq := st.ancestorsLiveUnique pid
-        let childLife :=
-          if po.life == .downgraded || po.life == .maybeDowngraded then po.life
-          else if decl.isUnique && !xNonDown && !parentLiveUniq then .downgraded
-          else .live
-        let childUniq := xNonDown || (decl.isUnique && parentLiveUniq)
-        let childFromClaim := xClaim && !decl.isUnique && !xNonDown && !po.isUnique && !po.nonDowngradeable && !po.borrowed
-        return st.newObj x {
-          name := decl.binderName
-          nonDowngradeable := xNonDown
-          isUnique := childUniq
-          borrowed := po.borrowed
-          fromClaimSeed := childFromClaim
-          owners := .exact 0
-          heldBy := some (pid, i)
-          life := childLife
-        }
-      return st
-    | none =>
-      if decl.isUnique || xNonDown then
-        return st.newObj x {
-          name := decl.binderName
-          nonDowngradeable := xNonDown
-          isUnique := true
-          escaped := true
-          owners := .exact 0
-          life := .live
-        }
-      return st
-  | .uproj _ y | .sproj _ _ y | .unbox y =>
-    checkReadable st y
-    return st
-  | .box _ y =>
-    checkReadable st y
-    if (← read).claimTracked.contains x then
-      return st.newObj x {
-        name := decl.binderName
-        fromClaimSeed := true
-        owners := .exact 1
-        life := .live
-      }
-    return st
-  | .isShared y =>
-    checkReadable st y
-    let target := st.canon y
-    return { st with isSharedOf := st.isSharedOf.insert x target }
-  | .ctor info args =>
-    let xNonDown ← isNonDowngradeableVar x
-    checkAliasedCallArgs st s!"constructor `{info.name}`" args (fun _ => true) (fun _ => false)
-    let mut st ← if info.isRef then bindTrackedResult st decl (forceNonDown := xNonDown) else pure st
-    let self? := (st.obj? x).map (·.1)
-    for h : i in *...args.size do
-      if let .fvar a := args[i] then
-        st ← consume st a s!"stored in `{info.name}`" liveAfter
-          (field := self?.map (·, i)) (unknown := self?.isNone)
-    return st
-  | .fap f args =>
-    if args.isEmpty then
-      -- Persistent zero-arity heap global constant (read-only); skip scalar constants.
-      if (← read).trackBorrows && decl.type.isPossibleRef then
-        return st.newObj x {
-          name := decl.binderName
-          persistent := true
-          owners := .exact 0
-          life := .live
-        }
-      return st
-    -- `Array.*Borrowed` returns a derived borrow of `args[1]` (no new ownership).
-    if isArrayBorrowFn f then
-      for a in args do
-        if let .fvar v := a then checkReadable st v
-      if let some (Arg.fvar parent) := args[1]? then
-        if let some (pid, _) := st.obj? parent then
-          return st.newObj x {
-            name := decl.binderName
-            nonDowngradeable := ← isNonDowngradeableVar x
-            isUnique := false
-            borrowed := true
-            isArrayBorrow := true
-            owners := .exact 0
-            heldBy := some (pid, 0)
-            life := .live
-          }
-      return st
-    -- `dbgTraceIfShared` (`claim%` / uniqueness markers / manual tracing) returns its value
-    -- argument `args[2]` directly (alias, NOT a fresh object), transferring that owned reference.
-    if f == ``dbgTraceIfShared then
-      if let some (Arg.fvar tagVar) := args[1]? then
-        checkReadable st tagVar
-      let some (Arg.fvar y) := args[2]? | return st
-      checkReadable st y
-      let tagKind ← match args[1]? with
-        | some ta => dbgTraceTagKind ta
-        | none => pure .other
-      let isClaim := tagKind == .claim
-      match st.obj? y with
-      | some (yid, yo) =>
-        if yo.refinedScalar then
-          return { st with aliasOf := st.aliasOf.insert x yid }
-        if yo.life matches .moved _ | .freed _ | .maybeMoved _ | .maybeFreed _ then
-          return { st with aliasOf := st.aliasOf.insert x yid }
-        if yo.borrowed && yo.owners.isZero then
-          if isClaim then
-            err "E0004" s!"cannot claim borrowed handle `{← nameOf y}` as unique (`@*`)"
-          else
-            err "E0004" s!"borrowed handle `{← nameOf y}` is passed to `dbgTraceIfShared`, but this function holds no reference of its own to it"
-          return { st with aliasOf := st.aliasOf.insert x yid }
-        if yo.persistent && yo.owners.isZero then
-          if isClaim then
-            err "E0004" s!"cannot claim persistent constant `{← nameOf y}` as unique (`@*`)"
-          return { st with aliasOf := st.aliasOf.insert x yid }
-        let mut st := st
-        let mut yo := yo
-        if yo.owners.isZero then
-          -- Allow `eraseProjIncFor` slot-ownership transfer out of an exclusive parent container
-          -- into `dbgTraceIfShared` (e.g. `compiler.unique.debug = true` markers on `resetjp` fast
-          -- path before `oset` refills the slot).
-          let mut transferred := false
-          if let some (pid, slot) := yo.heldBy then
-            if !yo.isArrayBorrow then
-              if let some po := st.objs[pid]? then
-                if st.isExclusive pid po && !po.emptySlots.contains slot then
-                  checkLoans st pid po.name liveAfter s!"move slot {slot} of" (slot? := some slot) (exemptVar? := some y)
-                  st := st.set pid { po with
-                    emptySlots := po.emptySlots.push slot
-                    promotedSlots := po.promotedSlots.filter (· != slot)
-                  }
-                  let siblingIds := st.objs.fold (init := #[]) fun acc cid co =>
-                    if cid != yid && co.heldBy == some (pid, slot) then acc.push cid else acc
-                  for cid in siblingIds do
-                    if let some co := st.objs[cid]? then
-                      let co' := { co with heldBy := none }
-                      let co' := if co'.owners.isZero && !(co'.life matches .freed _ | .moved _)
-                        then { co' with life := .moved "moved" } else co'
-                      st := st.set cid co'
-                  yo := { yo with heldBy := none, owners := .exact 1 }
-                  st := st.set yid yo
-                  transferred := true
-          if !transferred then
-            if isClaim then
-              err "E0003" s!"cannot claim un-owned borrow `{← nameOf y}` as unique (`@*`)"
-            else
-              err "E0005" s!"un-owned borrow `{← nameOf y}` escapes by being passed to `dbgTraceIfShared`"
-            return { st with aliasOf := st.aliasOf.insert x yid }
-        st := { st with aliasOf := st.aliasOf.insert x yid }
-        let liveParent? : Option Obj :=
-          match yo.heldBy with
-          | some (pid, _) =>
-            match st.objs[pid]? with
-            | some po => if !(po.life matches .freed _ | .moved _) then some po else none
-            | none => none
-          | none => none
-        if isClaim then
-          if yo.borrowed then
-            err "E0004" s!"cannot claim borrowed handle `{← nameOf y}` as unique (`@*`)"
-          else if yo.persistent then
-            err "E0004" s!"cannot claim persistent constant `{← nameOf y}` as unique (`@*`)"
-          else if yo.owners != .exact 1 then
-            err "E0003" s!"cannot claim `{← nameOf y}` as unique (`@*`) while another local reference to it is held"
-          else if let some po := liveParent? then
-            err "E0003" s!"cannot claim `{← nameOf y}` as unique (`@*`) while `{po.name}` still holds it"
-          else if yo.life == .downgraded then
-            err "E0003" s!"cannot claim `{← nameOf y}` as unique (`@*`) after it was downgraded to shared by `inc`"
-          else if yo.life == .maybeDowngraded then
-            err "E0008" s!"cannot claim `{← nameOf y}` as unique (`@*`) after it was possibly downgraded on another branch"
-          else
-            st := st.set yid { yo with isUnique := true, fromClaimSeed := false, life := .live }
-        else if tagKind == .uniqMarker && decl.isUnique then
-          -- Under `compiler.unique.debug = true`, `uniq:` markers remain on compiler-verified
-          -- unique values (e.g., extracted from a generic `Prod`/`Option` container). Promote
-          -- only when exclusivity holds locally.
-          if !yo.borrowed && !yo.persistent && yo.owners == .exact 1 && liveParent?.isNone && yo.life == .live then
-            st := st.set yid { yo with isUnique := true, fromClaimSeed := false, life := .live }
-        return st
-      | none =>
-        return st
-    let sig? ← getImpureSignature? f
-    let ps := (sig?.map (·.params)).getD #[]
-    let mut reqUnique := Array.replicate args.size false
-    for i in *...args.size do
-      reqUnique := reqUnique.set! i (← calleeParamRequiresUnique f ps i)
-    checkAliasedCallArgs st s!"`{f}`" args
-      (fun i => !((ps[i]?.map (·.borrow)).getD false))
-      (fun i => reqUnique.getD i false)
-    let mut st := st
-    for h : i in *...args.size do
-      let .fvar a := args[i] | continue
-      let isBorrow := (ps[i]?.map (·.borrow)).getD false
-      if isBorrow then
-        checkReadable st a
-      else
-        st ← consume st a s!"passed to `{f}`" liveAfter (requireUnique := reqUnique.getD i false)
-    let retUniq ← calleeResultIsUnique f sig? args.size
-    let retNonDown ← isNonDowngradeableVar x
-    if decl.isUnique || retUniq || retNonDown then
-      return st.newObj x {
-        name := decl.binderName
-        nonDowngradeable := retNonDown
-        isUnique := true
-        owners := .exact 1
-        life := .live
-      }
-    if (← read).claimTracked.contains x && decl.type.isPossibleRef then
-      return st.newObj x {
-        name := decl.binderName
-        nonDowngradeable := false
-        isUnique := false
-        fromClaimSeed := true
-        owners := .exact 1
-        life := .live
-      }
-    return st
-  | .pap f args =>
-    let mut st := st
-    for a in args do
-      let .fvar v := a | continue
-      if let some (_, o) := st.obj? v then
-        if !o.refinedScalar && o.nonDowngradeable then
-          err "E0005" s!"non-downgradeable handle `{← nameOf v}` cannot be captured in closure `pap {f}`"
-      st ← consume st v s!"captured by closure `pap {f}`" liveAfter (unknown := true)
-    return st
-  | .fvar g args =>
-    checkReadable st g
-    let mut st ← consume st g "invoked as closure" liveAfter
-    checkAliasedCallArgs st "indirect closure call" args (fun _ => true) (fun _ => false)
-    for a in args do
-      if let .fvar v := a then
-        if let some (_, o) := st.obj? v then
-          if !o.refinedScalar && o.nonDowngradeable then
-            err "E0005" s!"non-downgradeable handle `{← nameOf v}` cannot be passed to indirect closure call"
-        st ← consume st v "passed to a closure" liveAfter
-    bindTrackedResult st decl
-  | .reset _ y =>
-    checkWritable st y liveAfter "reset"
-    let mut st ← consume st y "reset" liveAfter
-    if let some (yid, yo) := st.obj? y then
-      st := st.newObj x {
-        name := decl.binderName
-        nonDowngradeable := yo.nonDowngradeable
-        isUnique := yo.isUnique
-        resetOf := some yid
-        owners := .exact 1
-        life := .live
-      }
-    return st
-  | .reuse tok info _ args =>
-    checkWritable st tok liveAfter "reuse"
-    let mut st := st
-    if let some (tid, to_) := st.obj? tok then
-      st := st.set tid { to_ with owners := .exact 0, life := .moved "reused" }
-    checkAliasedCallArgs st s!"reuse `{info.name}`" args (fun _ => true) (fun _ => false)
-    st ← bindTrackedResult st decl
-    let self? := (st.obj? x).map (·.1)
-    for h : i in *...args.size do
-      if let .fvar a := args[i] then
-        st ← consume st a s!"stored in reused `{info.name}`" liveAfter
-          (field := self?.map (·, i)) (unknown := self?.isNone)
-    return st
-  | .lit _ | .erased => return st
-
-/-- Check for leaked owned handles at `Code.return` (`E0007`). -/
-def checkLeaks (st : St) : M Unit := do
-  for (_, o) in st.objs do
-    if o.refinedScalar || o.borrowed || o.persistent || o.escaped || o.fromClaimSeed then
-      continue
-    match o.life with
-    | .moved _ | .freed _ => continue
-    | .live | .downgraded | .maybeDowngraded | .maybeMoved _ | .maybeFreed _ =>
-      if o.owners.isPositive then
-        err "E0007" s!"`{o.name}` is neither returned, passed on nor freed on some path"
-
-/--
-Prepare incoming state for a `.jmp j args` edge, binding `jp` parameters and projecting away
-already-discharged branch-local handles so `St.join` stays compact and canonical.
--/
-def transferJmp (st : St) (info : JpInfo) (args : Array (Arg .impure)) : M (JpKey × St) := do
-  let mut st := st
-  let ps := info.decl.params
-  -- Map moved non-borrowed argument canonical IDs to their target `jp` parameter IDs so
-  -- `isSharedOf[flagParam]` tracks the new `jp` parameter name inside `resetjp`.
-  let mut argCanonToParam : Std.HashMap FVarId FVarId := {}
-  for h : i in *...ps.size do
-    if !ps[i].borrow then
-      if let some (.fvar a) := args[i]? then
-        argCanonToParam := argCanonToParam.insert (st.canon a) ps[i].fvarId
-  -- Detect correlated `(isShared, resetToken)` join point (`resetjp`): split ONLY on the single
-  -- `uint8` parameter that receives an `isShared` check with known `Bool` branch value.
-  let mut splitKey : Option (Nat × Bool) := none
-  let mut newKnownBool := st.knownBool
-  let mut newIsSharedOf := st.isSharedOf
-  for h : i in *...ps.size do
-    if let some (.fvar a) := args[i]? then
-      if st.isSharedOf.contains a then
-        if let some target := st.isSharedOf[a]? then
-          let mappedTarget := argCanonToParam.getD target target
-          newIsSharedOf := newIsSharedOf.insert ps[i].fvarId mappedTarget
-        if let some bv := st.knownBool[a]? then
-          newKnownBool := newKnownBool.insert ps[i].fvarId bv
-          if splitKey.isNone then
-            splitKey := some (i, bv)
-  st := { st with knownBool := newKnownBool, isSharedOf := newIsSharedOf }
-  -- First validate duplicate tracked arguments passed to `jp`.
-  -- Join-point parameters are compiler phi nodes rather than user `@*` contract boundaries, so
-  -- only non-downgradeable parameters enforce strict uniqueness at the `jmp` edge; downgradeable
-  -- uniqueness/downgrade state flows into the `jp` parameter and is checked at actual uses.
-  let mut nonDownJpParams := Array.replicate ps.size false
-  for h : i in *...ps.size do
-    if (← isNonDowngradeableVar ps[i].fvarId) then
-      nonDownJpParams := nonDownJpParams.set! i true
-  checkAliasedCallArgs st s!"join point `{info.decl.binderName}`" args
-    (fun i => !((ps[i]?.map (·.borrow)).getD false))
-    (fun i => nonDownJpParams.getD i false)
-  -- Transfer each `args[i]` to `ps[i]`.
-  let mut paramObjs : Array (FVarId × Obj) := #[]
-  let mut paramExclusive : Array FVarId := #[]
-  for h : i in *...ps.size do
-    let p := ps[i]
-    let pNonDownParam := nonDownJpParams.getD i false
-    match args[i]? with
-    | some (.fvar a) =>
-      if p.borrow then
-        checkReadable st a
-        if let some (_, ao) := st.obj? a then
-          paramObjs := paramObjs.push (p.fvarId, {
-            ao with
-            name := p.binderName
-            borrowed := true
-            owners := .exact 0
-            heldBy := none
-            escaped := false
-          })
-      else
-        if let some (aid, ao) := st.obj? a then
-          let wasExcl := st.isExclusive aid ao ||
-            (st.exclusiveVars.contains aid && !ao.borrowed && !ao.persistent &&
-              (ao.life matches .live | .downgraded | .maybeDowngraded))
-          let savedEmpty := ao.emptySlots
-          let savedPromoted := ao.promotedSlots
-          -- Moving `a` directly into a `jp` param `p` (such as `goto resetjp orig isShared`)
-          -- preserves the same underlying live object under the new SSA parameter name `p`,
-          -- so re-parent any un-`inc`'d `oproj` children from `aid` to `p.fvarId` before consuming `a`.
-          if !ao.borrowed && !ao.persistent && !(ao.life matches .moved _ | .freed _ | .maybeMoved _ | .maybeFreed _) then
-            let childIds := st.objs.fold (init := #[]) fun acc cid co =>
-              if (co.heldBy.map (·.1)) == some aid then acc.push cid else acc
-            for cid in childIds do
-              if let some co := st.objs[cid]? then
-                if let some (_, slot) := co.heldBy then
-                  st := st.set cid { co with heldBy := some (p.fvarId, slot) }
-            if !savedEmpty.isEmpty then
-              st := st.set aid { ao with emptySlots := #[] }
-          let aoSnap := (st.objs[aid]?).getD ao
-          st ← consume st a s!"passed to join point `{info.decl.binderName}`" info.liveIn
-            (requireUnique := pNonDownParam)
-          if !(aoSnap.life matches .moved _ | .freed _ | .maybeMoved _ | .maybeFreed _) then
-            let pNonDown := aoSnap.nonDowngradeable || pNonDownParam
-            let pLife := if aoSnap.life == .downgraded || aoSnap.life == .maybeDowngraded
-              then aoSnap.life else .live
-            let pUniq := pNonDown || (!aoSnap.persistent && pLife == .live && (p.isUnique || aoSnap.isUnique))
-            paramObjs := paramObjs.push (p.fvarId, {
-              name := p.binderName
-              nonDowngradeable := pNonDown
-              isUnique := pUniq
-              borrowed := false
-              fromClaimSeed := aoSnap.fromClaimSeed && !pUniq && !pNonDown
-              owners := .exact 1
-              emptySlots := savedEmpty
-              promotedSlots := savedPromoted
-              life := pLife
-            })
-            if wasExcl then
-              paramExclusive := paramExclusive.push p.fvarId
-        else if p.isUnique || pNonDownParam then
-          paramObjs := paramObjs.push (p.fvarId, {
-            name := p.binderName
-            nonDowngradeable := pNonDownParam
-            isUnique := true
-            owners := .exact 1
-            life := .live
-          })
-    | some .erased =>
-      -- e.g. `goto resetjp ◾ isSharedCheck`: `p` receives tagged `lean_box(0)` (scalar, no drop).
-      paramObjs := paramObjs.push (p.fvarId, {
-        name := p.binderName
-        refinedScalar := true
-        owners := .exact 0
-        life := .live
-      })
-    | none => pure ()
-  for (pid, po) in paramObjs do
-    st := st.newObj pid po
-  for pid in paramExclusive do
-    st := { st with exclusiveVars := st.exclusiveVars.insert pid }
-  -- Prune dead, already-discharged local variables not live in `info.liveIn` so `St.join` stays
-  -- compact while preserving any leaked branch-local handles (`owners > 0`).
-  let paramSet := ps.foldl (init := ({} : FVarIdSet)) fun acc p => acc.insert p.fvarId
-  -- Keep transitive `heldBy` ancestors of any variable live in `info.liveIn` / `paramSet`.
-  let mut neededAncestors : FVarIdSet := info.liveIn.union paramSet
-  for (cid, _) in st.objs do
-    if neededAncestors.contains cid then
-      let mut cur := cid
-      for _ in *...16 do
-        match st.objs[cur]?.bind (·.heldBy) with
-        | some (pid, _) =>
-          neededAncestors := neededAncestors.insert pid
-          cur := pid
-        | none => break
-  let keepVar (id : FVarId) (o : Obj) : Bool :=
-    neededAncestors.contains id ||
-    -- Keep if any live alias points to `id`, or if `id` is an un-discharged owned leak.
-    (!o.refinedScalar && !o.borrowed && !o.persistent && !o.escaped && !o.fromClaimSeed &&
-      !(o.life matches .moved _ | .freed _) && o.owners.isPositive)
-  let mut prunedObjs : Std.HashMap FVarId Obj := {}
-  for (id, o) in st.objs do
-    if keepVar id o then
-      prunedObjs := prunedObjs.insert id o
-  let mut prunedAliases : Std.HashMap FVarId FVarId := {}
-  for (v, target) in st.aliasOf do
-    if prunedObjs.contains target && (info.liveIn.contains v || paramSet.contains v || v == target) then
-      prunedAliases := prunedAliases.insert v target
-  st := { st with objs := prunedObjs, aliasOf := prunedAliases }
-  return ((info.decl.fvarId, splitKey), st)
-
-/--
-Forward CFG evaluation over `LCode`. LCNF join points are lexically scoped and acyclic, so
-evaluating `k` before `decl.value` visits every `jp` body once per key (`1` normally, at most `2`
-for correlated `(isShared, resetToken)` `resetjp`) in topological order without unfolding diamonds.
--/
-partial def evalCode (st : St) (code : LCode) : M Unit := do
-  modify fun o => { o with steps := o.steps + 1 }
-  match code with
-  | .let decl liveAfter k =>
-    let st ← evalLet st decl liveAfter
-    evalCode st k
-  | .jp decl body bodyLiveIn k =>
-    let info : JpInfo := { decl, body, liveIn := bodyLiveIn }
-    modify fun o =>
-      let entries := o.jpEntries.fold (init := {}) fun acc key val =>
-        if key.1 == decl.fvarId then acc else acc.insert key val
-      { o with jpInfos := o.jpInfos.insert decl.fvarId info, jpEntries := entries }
-    evalCode st k
-    -- Collect all joined entry states recorded for `decl.fvarId` (at most 1 normally, or 2 for `resetjp`).
-    let keys := (← get).jpEntries.fold (init := #[]) fun acc key _ =>
-      if key.1 == decl.fvarId then acc.push key else acc
-    for key in keys do
-      if let some entrySt := (← get).jpEntries[key]? then
-        evalCode entrySt body
-  | .jmp j args =>
-    let some info := (← get).jpInfos[j]? | return
-    let (key, nextSt) ← transferJmp st info args
-    modify fun o =>
-      let merged := match o.jpEntries[key]? with
-        | some prev => prev.join nextSt
-        | none => nextSt
-      { o with jpEntries := o.jpEntries.insert key merged }
-  | .cases typeName _ discr alts =>
-    checkReadable st discr
-    let known? := st.knownBool[discr]?
-    let isSharedTarget? := st.isSharedOf[discr]?
-    let defaultIsScalar ← do
-      if alts.any (·.1.isNone) then
-        let env ← getEnv
-        match env.find? typeName with
-        | some (.inductInfo iv) =>
-          let matchedCtors := alts.foldl (init := ({} : NameSet)) fun acc (i?, _) =>
-            match i? with | some ci => acc.insert ci.name | none => acc
-          let mut allRemainingScalar := true
-          for c in iv.ctors do
-            unless matchedCtors.contains c do
-              let layout? ← (try some <$> getCtorLayout c catch _ => pure none)
-              if !(layout?.any (·.ctorInfo.isScalar)) then
-                allRemainingScalar := false
-                break
-          pure allRemainingScalar
-        | _ => pure false
-      else
-        pure false
-    for (info?, altCode) in alts do
-      match info?, known? with
-      | some info, some true =>
-        if info.name == ``Bool.false then continue
-      | some info, some false =>
-        if info.name == ``Bool.true then continue
-      | _, _ => pure ()
-      let mut armSt := st
-      match info? with
-      | some info =>
-        if info.name == ``Bool.false then
-          armSt := { armSt with knownBool := armSt.knownBool.insert discr false }
-          if let some target := isSharedTarget? then
-            armSt := { armSt with exclusiveVars := armSt.exclusiveVars.insert target }
-        else if info.name == ``Bool.true then
-          armSt := { armSt with knownBool := armSt.knownBool.insert discr true }
-        else if info.isScalar then
-          -- Scalar constructor refinement (e.g. `Option.none`, `List.nil`): no heap drop needed.
-          if let some (did, do_) := armSt.obj? discr then
-            armSt := armSt.set did { do_ with refinedScalar := true }
-      | none =>
-        if defaultIsScalar then
-          if let some (did, do_) := armSt.obj? discr then
-            armSt := armSt.set did { do_ with refinedScalar := true }
-      evalCode armSt altCode
-  | .return x =>
-    checkReadable st x "returned"
-    let resUniq := (← read).resultUnique
-    let st ← consume st x "returned" {} (unknown := true) (requireUnique := resUniq) (isReturn := true)
-    checkLeaks st
-  | .unreach => return
-  | .inc x n _ persistent _ k =>
-    let st ← evalInc st x n persistent
-    evalCode st k
-  | .dec x n _ persistent _ liveAfter k =>
-    let st ← dropHandle st x n (isDel := false) (decPersistent := persistent) liveAfter
-    evalCode st k
-  | .del x liveAfter k =>
-    let st ← dropHandle st x 1 (isDel := true) (decPersistent := false) liveAfter
-    evalCode st k
-  | .oset x i y liveAfter k =>
-    let exempt? := match y with | .fvar v => some v | .erased => none
-    checkWritable st x liveAfter s!"write slot {i} of" (slot? := some i) (exemptVar? := exempt?)
-    let mut st := st
-    -- Refilling a previously emptied slot of `x` clears it from `emptySlots` and `promotedSlots`.
-    if let some (xid, xo) := st.obj? x then
-      if xo.emptySlots.contains i || xo.promotedSlots.contains i then
-        st := st.set xid { xo with
-          emptySlots := xo.emptySlots.filter (· != i)
-          promotedSlots := xo.promotedSlots.filter (· != i)
-        }
-    if let .fvar a := y then
-      let p? := (st.obj? x).map (·.1)
-      -- Self-oset (impossible after `isSelfOset`, but safe to guard):
-      let isSelf := match st.obj? a, p? with
-        | some (_, ao), some pid => ao.heldBy == some (pid, i) && ao.owners.isZero
-        | _, _ => false
-      if !isSelf then
-        st ← consume st a s!"stored in slot {i} of `{← nameOf x}`" liveAfter
-          (field := p?.map (·, i)) (unknown := p?.isNone)
-    evalCode st k
-  | .uset x _ _ liveAfter k | .sset x _ _ _ _ liveAfter k =>
-    checkWritable st x liveAfter "write scalar field of" (checkObjLoans := false)
-    evalCode st k
-  | .setTag x _ liveAfter k =>
-    checkWritable st x liveAfter "set tag of" (checkObjLoans := false)
-    evalCode st k
-
-/-! ## Non-Downgradeable Mono-Type Propagation & Declaration Screening -/
-
-partial def isInductiveAuxDecl (env : Environment) (declName : Name) : Bool :=
-  isAuxRecursor env declName ||
-  isNoConfusion env declName ||
-  match declName with
-  | .str p "_redArg" | .str p "_impl" | .str p "_boxed" =>
-    isInductiveAuxDecl env p
-  | .str p "ctorElim" | .str p "ctorIdx" | .str p "casesOn" | .str p "recOn" | .str p "below" =>
-    (env.find? p matches some (.inductInfo _))
-  | .str p "elim" =>
-    (env.find? p matches some (.ctorInfo _))
-  | _ => false
+def isArrayBorrowFn (f : Name) : Bool :=
+  f == ``Array.getInternalBorrowed || f == ``Array.get!InternalBorrowed || f == ``Array.ugetBorrowed
 
 private def monoResultForArity (type : Expr) : Nat → Expr
   | 0 => type
@@ -1505,9 +137,8 @@ private structure NonDownScanState where
   jpArgs : Std.HashMap FVarId (Array (Option Expr)) := {}
 
 /--
-Collect all `FVarId`s (parameters, let-bindings, and join-point parameters) in `decl` whose
-monomorphic type resolves to a registered non-downgradeable heap type (`isNonDowngradeable`).
-Returns `{}` in `O(1)` when no non-downgradeable types are registered in the environment.
+Collect all `FVarId`s in `decl` whose monomorphic type resolves to a registered non-downgradeable
+heap type (`isNonDowngradeable`). Returns `{}` in `O(1)` when no non-downgradeable types exist.
 -/
 partial def collectNonDowngradeableVars (decl : Decl .impure) (code : Code .impure) :
     CompilerM FVarIdSet := do
@@ -1632,18 +263,18 @@ partial def codeHasUniqueOrReset (code : Code .impure) : Bool :=
   | .jmp .. | .return .. | .unreach .. => false
 
 partial def collectClaimTracked (code : Code .impure) : FVarIdSet := Id.run do
-  -- Collect direct value args of `dbgTraceIfShared` and map `jp` params for backward closure.
   let mut tracked : FVarIdSet := {}
-  let mut jpParams : Std.HashMap FVarId (Array (Param .impure)) := {}
-  let rec seed (c : Code .impure) (acc : FVarIdSet) (jps : Std.HashMap FVarId (Array (Param .impure))) :
-      FVarIdSet × Std.HashMap FVarId (Array (Param .impure)) :=
+  let mut jpParams : Std.HashMap FVarId (Array (LCNF.Param .impure)) := {}
+  let rec seed (c : Code .impure) (acc : FVarIdSet)
+      (jps : Std.HashMap FVarId (Array (LCNF.Param .impure))) :
+      FVarIdSet × Std.HashMap FVarId (Array (LCNF.Param .impure)) :=
     match c with
     | .let decl k =>
       let acc := match decl.value with
         | .fap f args =>
           if f == ``dbgTraceIfShared then
             match args[2]? with
-            | some (Arg.fvar y) => acc.insert y
+            | some (LCNF.Arg.fvar y) => acc.insert y
             | _ => acc
           else acc
         | _ => acc
@@ -1661,8 +292,6 @@ partial def collectClaimTracked (code : Code .impure) : FVarIdSet := Id.run do
   tracked := t0
   jpParams := jps
   if tracked.isEmpty then return tracked
-  -- Backward closure across `oproj`, `reset`, `dbgTraceIfShared`, and `jmp` edges so parents and
-  -- branch inputs flowing into a `claim%` are tracked before any `inc` on them.
   let rec step (c : Code .impure) (acc : FVarIdSet) : FVarIdSet :=
     match c with
     | .let decl k =>
@@ -1673,7 +302,7 @@ partial def collectClaimTracked (code : Code .impure) : FVarIdSet := Id.run do
           | .fap f args =>
             if f == ``dbgTraceIfShared then
               match args[2]? with
-              | some (Arg.fvar y) => acc.insert y
+              | some (LCNF.Arg.fvar y) => acc.insert y
               | _ => acc
             else acc
           | _ => acc
@@ -1703,63 +332,2074 @@ partial def collectClaimTracked (code : Code .impure) : FVarIdSet := Id.run do
     tracked := next
   return tracked
 
-/-- Check one declaration. Returns diagnostics, tracked root count, and CFG steps taken. -/
+private inductive DbgTraceTagKind where
+  | claim
+  | uniqMarker
+  | other
+  deriving BEq
+
+private def dbgTraceTagKind (closedStrs : Std.HashMap Name String) (arg : LCNF.Arg .impure) :
+    CompilerM DbgTraceTagKind := do
+  let .fvar tv := arg | return .other
+  let s? ← match ← findLetValue? (pu := .impure) tv with
+    | some (.lit (.str s)) => pure (some s)
+    | some (.fap fn #[]) =>
+      if let some s := closedStrs[fn]? then
+        pure (some s)
+      else if let some d ← getLocalImpureDecl? fn then
+        pure (extractClosedStrLit? d)
+      else
+        pure none
+    | _ => pure none
+  let some s := s? | return .other
+  if s.startsWith "claim:" then return .claim
+  if s.startsWith "uniq:" then return .uniqMarker
+  return .other
+
+private def calleeParamRequiresUnique (f : Name) (ps : Array (LCNF.Param .impure)) (i : Nat) :
+    CompilerM Bool := do
+  if (ps[i]?.map (·.isUnique)).getD false then
+    return true
+  if let some c ← Uniqueness.getContract? f then
+    if c.params.size == ps.size then
+      if let some ts := c.params[i]? then
+        return ts.mark == .hard
+  return false
+
+private def calleeResultIsUnique (f : Name) (sig? : Option (Signature .impure)) (numArgs : Nat) :
+    CompilerM Bool := do
+  if numArgs == 0 then return false
+  if sig?.any (·.resultOwn == .unique) then return true
+  if let some c ← Uniqueness.getContract? f then
+    if c.params.size == numArgs && c.result.mark == .hard then return true
+  return false
+
+/-- Pre-scan 2-parameter `resetjp` join points jumped to with `.erased` in arg 0 (`(erasedIdx, isSharedIdx)`). -/
+private partial def computeJpErasedParamIdx (body : Code .impure) :
+    Std.HashMap FVarId (Nat × Nat) × FVarIdSet := Id.run do
+  let rec collectJps (c : Code .impure) (m : Std.HashMap FVarId (FunDecl .impure)) :
+      Std.HashMap FVarId (FunDecl .impure) :=
+    match c with
+    | .jp jd k => collectJps k (collectJps jd.value (m.insert jd.fvarId jd))
+    | .let _ k | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => collectJps k m
+    | .cases cs => cs.alts.foldl (init := m) fun a alt => collectJps alt.getCode a
+    | .jmp .. | .return .. | .unreach .. => m
+  let jpDecls := collectJps body {}
+  let rec findErasedJmps (c : Code .impure) (acc : Std.HashMap FVarId (Nat × Nat)) :
+      Std.HashMap FVarId (Nat × Nat) :=
+    match c with
+    | .jmp j args =>
+      if args.size == 2 && (args[0]! matches .erased) then
+        if jpDecls.contains j then acc.insert j (0, 1) else acc
+      else acc
+    | .jp jd k => findErasedJmps k (findErasedJmps jd.value acc)
+    | .let _ k | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => findErasedJmps k acc
+    | .cases cs => cs.alts.foldl (init := acc) fun a alt => findErasedJmps alt.getCode a
+    | .return .. | .unreach .. => acc
+  let erasedMap := findErasedJmps body {}
+  let mut objParams : FVarIdSet := {}
+  for (j, (eIdx, _)) in erasedMap do
+    if let some jd := jpDecls[j]? then
+      if let some p := jd.params[eIdx]? then
+        objParams := objParams.insert p.fvarId
+  return (erasedMap, objParams)
+
+/-- Collect `FVarId`s guarded by `LetValue.isShared y` anywhere in `c`. -/
+private partial def collectIsSharedTargets (c : Code .impure) (acc : FVarIdSet := {}) : FVarIdSet :=
+  match c with
+  | .let ld k =>
+    let acc := match ld.value with | .isShared y => acc.insert y | _ => acc
+    collectIsSharedTargets k acc
+  | .jp jd k => collectIsSharedTargets k (collectIsSharedTargets jd.value acc)
+  | .cases cs => cs.alts.foldl (init := acc) fun a alt => collectIsSharedTargets alt.getCode a
+  | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => collectIsSharedTargets k acc
+  | .jmp .. | .return .. | .unreach .. => acc
+
+/-- Collect `FVarId`s that are stamped `@*` or flow into a `@*`-requiring position (`call`, `return`,
+    `@*` `jp` param, unguarded in-place mutation, `claimTracked`, `nonDownVars`, or ancestor of one). -/
+private partial def collectUniqueUsedVars (d : Decl .impure) (code : Code .impure)
+    (nonDownVars claimTracked resetJpObjParams : FVarIdSet) : CompilerM FVarIdSet := do
+  let shTargets := (collectIsSharedTargets code).union resetJpObjParams
+  let mut initSet : FVarIdSet := nonDownVars.union claimTracked
+  for p in d.params do
+    if p.isUnique then initSet := initSet.insert p.fvarId
+  let jpMapRef ← IO.mkRef ({} : Std.HashMap FVarId (Array (LCNF.Param .impure)))
+  let rec seed (c : Code .impure) (acc : FVarIdSet) : CompilerM FVarIdSet := do
+    match c with
+    | .let ld k =>
+      let mut acc := if ld.isUnique then acc.insert ld.fvarId else acc
+      match ld.value with
+      | .fap f args =>
+        if !args.isEmpty && f != ``dbgTraceIfShared && !isArrayBorrowFn f then
+          let sig? ← getImpureSignature? f
+          let ps := (sig?.map (·.params)).getD #[]
+          for h : i in *...args.size do
+            if let .fvar v := args[i] then
+              if ← calleeParamRequiresUnique f ps i then
+                acc := acc.insert v
+      | .reset _ y =>
+        if !shTargets.contains y then acc := acc.insert y
+      | _ => pure ()
+      seed k acc
+    | .jp jd k =>
+      let m ← liftM (m := IO) jpMapRef.get
+      liftM (m := IO) <| jpMapRef.set (m.insert jd.fvarId jd.params)
+      let mut acc := acc
+      for p in jd.params do
+        if p.isUnique then acc := acc.insert p.fvarId
+      acc ← seed jd.value acc
+      seed k acc
+    | .cases cs =>
+      cs.alts.foldlM (init := acc) fun a alt => seed alt.getCode a
+    | .return x =>
+      return if d.resultOwn == .unique then acc.insert x else acc
+    | .oset x _ _ k | .uset x _ _ k | .sset x _ _ _ _ k | .setTag x _ k =>
+      let acc := if !shTargets.contains x then acc.insert x else acc
+      seed k acc
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => seed k acc
+    | .jmp .. | .unreach .. => return acc
+  let mut tracked ← seed code initSet
+  let jpParams ← liftM (m := IO) jpMapRef.get
+  let rec propStep (c : Code .impure) (acc : FVarIdSet) : FVarIdSet :=
+    match c with
+    | .let ld k =>
+      let acc :=
+        if acc.contains ld.fvarId then
+          match ld.value with
+          | .oproj _ parent | .reset _ parent => acc.insert parent
+          | .fap f args =>
+            if f == ``dbgTraceIfShared then
+              match args[2]? with
+              | some (LCNF.Arg.fvar y) => acc.insert y
+              | _ => acc
+            else acc
+          | _ => acc
+        else acc
+      propStep k acc
+    | .jp jd k => propStep k (propStep jd.value acc)
+    | .jmp j args =>
+      match jpParams[j]? with
+      | some ps =>
+        Id.run do
+          let mut a := acc
+          for h : i in *...ps.size do
+            if a.contains ps[i].fvarId then
+              if let some (LCNF.Arg.fvar v) := args[i]? then
+                a := a.insert v
+          return a
+      | none => acc
+    | .cases cs => cs.alts.foldl (init := acc) fun a alt => propStep alt.getCode a
+    | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => propStep k acc
+    | .return .. | .unreach .. => acc
+  for _ in *...16 do
+    let next := propStep code tracked
+    if next.size == tracked.size then break
+    tracked := next
+  return tracked
+
+/-- Check whether `c` contains any `uniqUsed` `oproj` on `(parent, slot)`. -/
+private partial def hasUniqUsedOprojOnSlot (uniqUsed : FVarIdSet) (parent : FVarId) (slot : Nat)
+    (c : Code .impure) : Bool :=
+  match c with
+  | .let ld k =>
+    let hit := uniqUsed.contains ld.fvarId &&
+      (match ld.value with | .oproj s p => p == parent && s == slot | _ => false)
+    hit || hasUniqUsedOprojOnSlot uniqUsed parent slot k
+  | .jp jd k =>
+    hasUniqUsedOprojOnSlot uniqUsed parent slot jd.value || hasUniqUsedOprojOnSlot uniqUsed parent slot k
+  | .cases cs => cs.alts.any fun alt => hasUniqUsedOprojOnSlot uniqUsed parent slot alt.getCode
+  | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => hasUniqUsedOprojOnSlot uniqUsed parent slot k
+  | .jmp .. | .return .. | .unreach .. => false
+
+private def prettyVarName (n : Name) : Name :=
+  match n with
+  | .num p _ => if !p.isAnonymous && !p.getRoot.toString.startsWith "_" then p else n
+  | _ => n
+
+private def mapOwn : LCNF.Ownership → Verification.ParamOwn
+  | .shared => .shared
+  | .borrowed => .borrowed
+  | .unique => .unique
+
+/-! ## Raw Impure-LCNF → `OwnershipCore` Translation Bridge -/
+
+/-- Collect free variable uses in a raw `Code .impure` subtree (for scalar-arm & `eraseProjIncFor` analysis). -/
+private partial def codeFreeUses (jpUses : Std.HashMap FVarId FVarIdSet) (c : Code .impure) : FVarIdSet :=
+  let addArg (s : FVarIdSet) : LCNF.Arg .impure → FVarIdSet
+    | .fvar x => s.insert x
+    | .erased => s
+  match c with
+  | .let ld k =>
+    let u := (codeFreeUses jpUses k).erase ld.fvarId
+    match ld.value with
+    | .ctor _ as | .fap _ as | .pap _ as => as.foldl addArg u
+    | .fvar g as => as.foldl addArg (u.insert g)
+    | .oproj _ y | .uproj _ y | .sproj _ _ y | .reset _ y | .box _ y | .unbox y | .isShared y =>
+      u.insert y
+    | .reuse x _ _ as => as.foldl addArg (u.insert x)
+    | .lit _ | .erased => u
+  | .jp jd k =>
+    let bu0 := codeFreeUses jpUses jd.value
+    let bu := jd.params.foldl (init := bu0) fun acc p => acc.erase p.fvarId
+    let jpUses' := jpUses.insert jd.fvarId bu
+    (codeFreeUses jpUses' k).union bu
+  | .jmp j as => as.foldl addArg (jpUses.getD j {})
+  | .cases cs =>
+    cs.alts.foldl (init := ({} : FVarIdSet).insert cs.discr) fun acc alt =>
+      acc.union (codeFreeUses jpUses alt.getCode)
+  | .return x => ({} : FVarIdSet).insert x
+  | .unreach _ => {}
+  | .oset x _ y k => addArg ((codeFreeUses jpUses k).insert x) y
+  | .uset x _ y k | .sset x _ _ y _ k => ((codeFreeUses jpUses k).insert x).insert y
+  | .setTag x _ k | .inc x _ _ _ k | .dec x _ _ _ _ k | .del x k => (codeFreeUses jpUses k).insert x
+
+/-- Check whether `x` receives any `Code.inc` inside `c`. -/
+private partial def hasIncIn (x : FVarId) (c : Code .impure) : Bool :=
+  match c with
+  | .inc y _ _ _ k => y == x || hasIncIn x k
+  | .let _ k | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .dec _ _ _ _ _ k | .del _ k => hasIncIn x k
+  | .jp jd k => hasIncIn x jd.value || hasIncIn x k
+  | .cases cs => cs.alts.any fun alt => hasIncIn x alt.getCode
+  | .jmp .. | .return .. | .unreach .. => false
+
+/-- Check whether `x` receives any `Code.dec` inside `c`. -/
+private partial def hasDecIn (x : FVarId) (c : Code .impure) : Bool :=
+  match c with
+  | .dec y _ _ _ _ k => y == x || hasDecIn x k
+  | .let _ k | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k | .del _ k => hasDecIn x k
+  | .jp jd k => hasDecIn x jd.value || hasDecIn x k
+  | .cases cs => cs.alts.any fun alt => hasDecIn x alt.getCode
+  | .jmp .. | .return .. | .unreach .. => false
+
+/-- Check whether `x` is reused/freed as a shell via `Code.oset` or `Code.del` inside `c`. -/
+private partial def hasOsetOrDelIn (x : FVarId) (c : Code .impure) : Bool :=
+  match c with
+  | .oset y _ _ k | .del y k => y == x || hasOsetOrDelIn x k
+  | .let _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k | .dec _ _ _ _ _ k => hasOsetOrDelIn x k
+  | .jp jd k => hasOsetOrDelIn x jd.value || hasOsetOrDelIn x k
+  | .cases cs => cs.alts.any fun alt => hasOsetOrDelIn x alt.getCode
+  | .jmp .. | .return .. | .unreach .. => false
+
+/-- Check whether `x` is freed as a shell via `Code.del` inside `c`. -/
+private partial def hasDelIn (x : FVarId) (c : Code .impure) : Bool :=
+  match c with
+  | .del y k => y == x || hasDelIn x k
+  | .let _ k | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k | .dec _ _ _ _ _ k => hasDelIn x k
+  | .jp jd k => hasDelIn x jd.value || hasDelIn x k
+  | .cases cs => cs.alts.any fun alt => hasDelIn x alt.getCode
+  | .jmp .. | .return .. | .unreach .. => false
+
+/-- Check whether every path in `c` either `oset`s or `del`s `x` (and never `dec`s `x`). -/
+private partial def everyPathOsetsOrDels (x : FVarId) (c : Code .impure) : Bool :=
+  match c with
+  | .oset y _ _ k => y == x || everyPathOsetsOrDels x k
+  | .del y k => y == x || everyPathOsetsOrDels x k
+  | .dec y _ _ _ _ k => if y == x then false else everyPathOsetsOrDels x k
+  | .let _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k => everyPathOsetsOrDels x k
+  | .jp jd k => everyPathOsetsOrDels x jd.value || everyPathOsetsOrDels x k
+  | .cases cs => !cs.alts.isEmpty && cs.alts.all fun alt => everyPathOsetsOrDels x alt.getCode
+  | .jmp .. | .return .. => false
+  | .unreach .. => true
+
+/-- Check whether `c` is a compiler-specialized `._at_.` helper declaration. -/
+private def isAtSpecHelperName (n : Name) : Bool :=
+  n.components.any fun | .str .anonymous "_at_" => true | _ => false
+
+/-- Check whether `k` overwrites `arr[idx]` via `Array.uset`/`Array.set` before `elem` is used. -/
+private partial def hasArrayStoreBeforeElemUse (arr idx elem : FVarId) (c : Code .impure) : Bool :=
+  let argUsesElem : LCNF.Arg .impure → Bool
+    | .fvar v => v == elem
+    | .erased => false
+  match c with
+  | .let ld k =>
+    match ld.value with
+    | .fap g args =>
+      if args.any argUsesElem then false
+      else if (g == ``Array.uset || g == ``Array.set) &&
+          (args[1]? == some (LCNF.Arg.fvar arr)) && (args[2]? == some (LCNF.Arg.fvar idx)) then
+        true
+      else
+        hasArrayStoreBeforeElemUse arr idx elem k
+    | .ctor _ as | .pap _ as =>
+      if as.any argUsesElem then false else hasArrayStoreBeforeElemUse arr idx elem k
+    | .lit _ | .erased => hasArrayStoreBeforeElemUse arr idx elem k
+    | _ => false
+  | .inc v _ _ _ k | .dec v _ _ _ _ k =>
+    if v == elem then false else hasArrayStoreBeforeElemUse arr idx elem k
+  | _ => false
+
+/-- Check whether `body` returns any object `FVarId` (e.g. after `retborrow` fault on a scalar fn). -/
+private partial def bodyReturnsObjVar (knownObjs : FVarIdSet) (c : Code .impure) : Bool :=
+  match c with
+  | .let ld k =>
+    let knownObjs := if ld.type.isPossibleRef then knownObjs.insert ld.fvarId else knownObjs
+    bodyReturnsObjVar knownObjs k
+  | .jp jd k =>
+    let knownBody := jd.params.foldl (init := knownObjs) fun acc p =>
+      if p.type.isPossibleRef then acc.insert p.fvarId else acc
+    bodyReturnsObjVar knownBody jd.value || bodyReturnsObjVar knownObjs k
+  | .cases cs => cs.alts.any fun alt => bodyReturnsObjVar knownObjs alt.getCode
+  | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => bodyReturnsObjVar knownObjs k
+  | .return x => knownObjs.contains x
+  | .jmp .. | .unreach .. => false
+
+/-- Check whether `x` is mutated via `oset` inside `c`. -/
+private partial def collectOsetSlotsOn (x : FVarId) (c : Code .impure) : Array Nat :=
+  match c with
+  | .oset y slot _ k =>
+    let rest := collectOsetSlotsOn x k
+    if y == x && !rest.contains slot then #[slot] ++ rest else rest
+  | .let _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => collectOsetSlotsOn x k
+  | .jp jd k =>
+    let a := collectOsetSlotsOn x jd.value
+    (collectOsetSlotsOn x k).foldl (init := a) fun acc s => if acc.contains s then acc else acc.push s
+  | .cases cs =>
+    cs.alts.foldl (init := #[]) fun acc alt =>
+      (collectOsetSlotsOn x alt.getCode).foldl (init := acc) fun a s => if a.contains s then a else a.push s
+  | .jmp .. | .return .. | .unreach .. => #[]
+
+/-- Detect whether `c` starts with an immediate `dec u 1` and never uses `u` afterward (`ExpandResetReuse` unused-slot drop). -/
+private def isImmediateUnusedDrop (u : FVarId) : Code .impure → Option (Code .impure)
+  | .dec y 1 _ _ _ k =>
+    if y == u && !(codeFreeUses {} k).contains u then some k else none
+  | _ => none
+
+/-- Check whether `c` contains an `ExpandResetReuse` unread-field drop `let u := oproj slot parent; dec u 1` on `(parent, slot)`. -/
+private partial def hasUnusedDropOnSlot (parent : FVarId) (slot : Nat) (c : Code .impure) : Bool :=
+  match c with
+  | .let ld k =>
+    let hit := match ld.value with
+      | .oproj s p => p == parent && s == slot && (isImmediateUnusedDrop ld.fvarId k).isSome
+      | _ => false
+    hit || hasUnusedDropOnSlot parent slot k
+  | .jp jd k => hasUnusedDropOnSlot parent slot jd.value || hasUnusedDropOnSlot parent slot k
+  | .cases cs => cs.alts.any fun alt => hasUnusedDropOnSlot parent slot alt.getCode
+  | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => hasUnusedDropOnSlot parent slot k
+  | .jmp .. | .return .. | .unreach .. => false
+
+/-- Extract `(incVars, resetJpId, isSharedId)` from a `resetjp` slow-path `Bool.true` arm:
+    `inc f_1; ...; inc f_m; dec orig; jmp resetJp #[.erased, .fvar isSharedId]`. -/
+private partial def matchResetSlowArm? (orig : FVarId) (c : Code .impure) (incs : Array FVarId := #[]) :
+    Option (Array FVarId × FVarId × FVarId) :=
+  match c with
+  | .inc v 1 _ _ k => matchResetSlowArm? orig k (incs.push v)
+  | .dec d 1 _ _ _ (.jmp jpId #[.erased, .fvar shId]) =>
+    if d == orig then some (incs, jpId, shId) else none
+  | _ => none
+
+/-- Match `resetjp` fast-path `Bool.false` arm ending in `jmp resetJp #[.fvar orig, .fvar shId]`. -/
+private partial def matchResetFastArm? (orig : FVarId) (resetJp : FVarId) (shId : FVarId)
+    (c : Code .impure) : Bool :=
+  match c with
+  | .jmp jpId #[.fvar a, .fvar s] => jpId == resetJp && a == orig && s == shId
+  | .let ld (.dec u 1 _ _ _ k) =>
+    match ld.value with
+    | .oproj _ p => p == orig && u == ld.fvarId && matchResetFastArm? orig resetJp shId k
+    | _ => false
+  | _ => false
+
+/-- Detect `.jp resetJpDecl (.let shDecl (.cases cs))` where `shDecl` is `.isShared orig` and `cs`
+    is an `ExpandResetReuse.expand` fast/slow diamond on `orig`. -/
+private def matchResetJpBlockOn? (orig : FVarId) (c : Code .impure) : Option FVarId :=
+  match c with
+  | .jp jd (.let shLd (.cases cs)) =>
+    match shLd.value with
+    | .isShared y =>
+      if y != orig || cs.alts.size != 2 then none
+      else
+        match cs.alts.toList with
+        | [.ctorAlt i0 b0, .ctorAlt i1 b1] =>
+          let (falseArm?, trueArm?) :=
+            if i0.name == ``Bool.false && i1.name == ``Bool.true then (some b0, some b1)
+            else if i1.name == ``Bool.false && i0.name == ``Bool.true then (some b1, some b0)
+            else (none, none)
+          match falseArm?, trueArm? with
+          | some bFalse, some bTrue =>
+            match matchResetSlowArm? orig bTrue with
+            | some (_, rJpId, shId) =>
+              if rJpId == jd.fvarId && shId == shLd.fvarId && matchResetFastArm? orig rJpId shId bFalse then
+                some jd.fvarId
+              else none
+            | none => none
+          | _, _ => none
+        | _ => none
+    | _ => none
+  | _ => none
+
+/-- True iff `c` (after any remaining sibling `oproj`s on `orig`) immediately enters a `resetjp` diamond on `orig`. -/
+private partial def isFollowedByResetJpOn (orig : FVarId) (c : Code .impure) : Bool :=
+  if (matchResetJpBlockOn? orig c).isSome then true
+  else match c with
+    | .let ld k =>
+      match ld.value with
+      | .oproj _ p => p == orig && isFollowedByResetJpOn orig k
+      | _ => false
+    | _ => false
+
+/-- Strip `let u := oproj _ orig; dec u 1` fast-path unread-slot drops when `orig` was pre-dismantled. -/
+private partial def stripFastArmUnusedDrops (orig : FVarId) (c : Code .impure) : Code .impure :=
+  match c with
+  | .let ld (.dec u 1 _ _ _ k) =>
+    match ld.value with
+    | .oproj _ p => if p == orig && u == ld.fvarId then stripFastArmUnusedDrops orig k else c
+    | _ => c
+  | _ => c
+
+/-- Strip `inc f_i 1` slow-path field increments when `orig` was pre-dismantled before `resetjp`. -/
+private partial def stripSlowArmFieldIncs (c : Code .impure) : Code .impure :=
+  match c with
+  | .inc _ 1 _ _ k => stripSlowArmFieldIncs k
+  | _ => c
+
+/-- Union-find & layout accumulator for typing all object `VarId`s of one `Decl .impure`. -/
+private structure UFState where
+  parent : Std.HashMap Nat Nat := {}
+  nonDownNodes : Std.HashSet Nat := {}
+  closureNodes : Std.HashSet Nat := {}
+  structNodes : Std.HashSet Nat := {}
+  maxBytes : Std.HashMap Nat Nat := {}
+  /-- `(node, slot) ↦ (slotChildNode, requiresUniqueField)` -/
+  slotMap : Std.HashMap (Nat × Nat) (Nat × Bool) := {}
+  nextNode : Nat := 100000
+
+private partial def ufFind (st : UFState) (x : Nat) : Nat :=
+  match st.parent[x]? with
+  | some p => if p == x then x else ufFind st p
+  | none => x
+
+private def ufUnion (st : UFState) (a b : Nat) : UFState :=
+  let ra := ufFind st a
+  let rb := ufFind st b
+  if ra == rb then st else { st with parent := st.parent.insert ra rb }
+
+private def ufEnsureSlot (st : UFState) (node : Nat) (slot : Nat) (reqUniq : Bool := false) :
+    UFState × Nat :=
+  let r := ufFind st node
+  let st := { st with structNodes := st.structNodes.insert r }
+  match st.slotMap[(r, slot)]? with
+  | some (childNode, oldU) =>
+    let st := if reqUniq && !oldU then
+        { st with slotMap := st.slotMap.insert (r, slot) (childNode, true) }
+      else st
+    (st, childNode)
+  | none =>
+    let fresh := st.nextNode
+    let st := { st with
+      nextNode := fresh + 1
+      slotMap := st.slotMap.insert (r, slot) (fresh, reqUniq)
+    }
+    (st, fresh)
+
+private def ufNoteBytes (st : UFState) (node : Nat) (minBytes : Nat) : UFState :=
+  let r := ufFind st node
+  let cur := st.maxBytes.getD r 8
+  { st with
+    structNodes := st.structNodes.insert r
+    maxBytes := st.maxBytes.insert r (Nat.max cur minBytes)
+  }
+
+/-- Output of translating a `Decl .impure` into `Verification.OwnershipCore`. -/
+structure TranslatedDecl where
+  isNonDowngradeable : Verification.TypeTag → Bool
+  layouts : Verification.LayoutEnv
+  prog : Verification.Prog
+  fn : Verification.FnDecl
+  varNames : Std.HashMap Verification.VarId Name
+  trackedCount : Nat
+
+private structure BridgeState where
+  nextVarId : Nat := 1
+  uf : UFState := {}
+  varNames : Std.HashMap Nat Name := {}
+  objVars : Std.HashSet Nat := {}
+  /-- `VarId`s of persistent zero-arity globals (lifted to synthetic borrowed entry params with `lends := false`). -/
+  globalConsts : Array (Nat × Nat) := #[]
+  isSharedVars : FVarIdSet := {}
+  /-- Active `oproj` bindings `(fvarId, varId, parentFVar, slot, wantUniq, explicitUniq)` in lexical scope. -/
+  oprojInScope : Array (FVarId × Nat × FVarId × Nat × Bool × Bool) := #[]
+  /-- `resetjp` `isShared` formal param `FVarId ↦ erasedObjParamVarId` (for dropping dummy token on `cidx == 1`). -/
+  resetJpSharedToObj : Std.HashMap FVarId Nat := {}
+  /-- Pre-dismantled `resetjp` `FVarId ↦ (origFVar, #[(slot, projFVar)])`. -/
+  preDismantledResetJps : Std.HashMap FVarId (FVarId × Array (Nat × FVarId)) := {}
+  /-- `resetjp` `isShared` formal param `FVarId ↦ (resetObjParamFVar, resetObjParamVid, #[(slot, projFVar)])`. -/
+  resetJpSharedToExtracted : Std.HashMap FVarId (FVarId × Nat × Array (Nat × FVarId)) := {}
+
+private abbrev BridgeM := StateRefT BridgeState CompilerM
+
+private def mintVar (name : Name) (isObj : Bool) (isNonDown : Bool := false)
+    (isClos : Bool := false) : BridgeM Nat := do
+  let st ← get
+  let id := st.nextVarId
+  let mut uf := st.uf
+  if isNonDown then uf := { uf with nonDownNodes := uf.nonDownNodes.insert id }
+  if isClos then uf := { uf with closureNodes := uf.closureNodes.insert id }
+  let objVars := if isObj then st.objVars.insert id else st.objVars
+  set { st with
+    nextVarId := id + 1
+    uf
+    varNames := st.varNames.insert id (prettyVarName name)
+    objVars
+  }
+  return id
+
+private def unifyVars (a b : Nat) : BridgeM Unit :=
+  modify fun s => { s with uf := ufUnion s.uf a b }
+
+private def ensureSlotVar (parentVar : Nat) (slot : Nat) (reqUniq : Bool := false) : BridgeM Nat := do
+  let st ← get
+  let (uf', childNode) := ufEnsureSlot st.uf parentVar slot reqUniq
+  set { st with uf := uf' }
+  return childNode
+
+private def noteScalarBytes (parentVar : Nat) (minBytes : Nat) : BridgeM Unit :=
+  modify fun s => { s with uf := ufNoteBytes s.uf parentVar minBytes }
+
+private def markStructVar (v : Nat) : BridgeM Unit :=
+  modify fun s => { s with uf := { s.uf with structNodes := s.uf.structNodes.insert (ufFind s.uf v) } }
+
+/--
+Intermediate untyped `RawLCNFCode` skeleton referencing `UFState` node IDs for `TypeTag`s; resolved
+to concrete `TypeTag` strings and padded constructor layouts once union-find completes.
+-/
+private inductive PreLetVal where
+  | litNat (n : Nat)
+  | copy (src : Nat)
+  | binOp (op : Verification.BinOp) (lhs rhs : Verification.Arg)
+  | globalConst (node : Nat)
+  | dummyObj (node : Nat)
+  | dummySharedObj (node : Nat)
+  | ctor (node : Nat) (cidx : Nat) (args : List Verification.Arg)
+  | oproj (slot : Nat) (src : Nat)
+  | sproj (byteOff : Nat) (src : Nat)
+  | isShared (src : Nat)
+  | reset (n : Nat) (src : Nat)
+  | reuse (tok : Nat) (node : Nat) (cidx : Nat) (args : List Verification.Arg)
+  | pap (fn : String) (args : List Verification.Arg)
+  | call (fn : String) (args : List Verification.Arg)
+
+mutual
+private inductive PreAlt where
+  | ctorAlt (cidx : Nat) (code : PreCode)
+  | defaultAlt (code : PreCode)
+
+private inductive PreCode where
+  | letDecl (x : Nat) (own : Verification.ParamOwn) (tyNode? : Option Nat) (val : PreLetVal) (k : PreCode)
+  | jpDecl (j : Nat) (params : List (Nat × Option Nat × Verification.ParamOwn)) (body : PreCode) (k : PreCode)
+  | jmp (j : Nat) (args : List Verification.Arg)
+  | cases (discr : Nat) (alts : List PreAlt)
+  | ret (x : Nat)
+  | unreach
+  | oset (x : Nat) (slot : Nat) (y : Verification.Arg) (k : PreCode)
+  | sset (x : Nat) (byteOff : Nat) (y : Nat) (k : PreCode)
+  | setTag (x : Nat) (cidx : Nat) (k : PreCode)
+  | inc (x : Nat) (n : Nat) (p : Bool) (k : PreCode)
+  | dec (x : Nat) (n : Nat) (p : Bool) (k : PreCode)
+  | del (x : Nat) (k : PreCode)
+end
+
+private structure PreCallee where
+  name : String
+  params : List (Nat × Option Nat × Verification.ParamOwn × Bool)
+  resultOwn : Verification.ParamOwn
+  resultTyNode? : Option Nat
+
+private structure ScopeCtx where
+  closedStrs : Std.HashMap Name String
+  nonDownVars : FVarIdSet
+  claimTracked : FVarIdSet
+  uniqUsed : FVarIdSet
+  retTyNode? : Option Nat
+  borrowedFVars : FVarIdSet
+  persistentFVars : FVarIdSet
+  /-- Non-`@*` projections copied out via `inc` from a `@*` container (rebound to `.dummySharedObj` at `inc`). -/
+  sharedProjCopyFVars : FVarIdSet := {}
+  uniqueHintFVars : FVarIdSet := {}
+  /-- Un-`inc`'d `oproj` `FVarId`s (`owners == 0`, so never auto-dropped on scalar `ctorAlt`s). -/
+  unownedProjFVars : FVarIdSet := {}
+  /-- `oproj` `FVarId`s that already executed `Code.inc` prior to a container dismantle. -/
+  incdProjFVars : FVarIdSet := {}
+  /-- Owned `FVarId`s duplicated via `Code.inc` in the current scope. -/
+  incdFVars : FVarIdSet := {}
+  /-- Dummy `resetjp` object tokens already dropped on the current path. -/
+  droppedResetTokens : Std.HashSet Nat := {}
+  /-- Dismantled containers already re-shelled on the current path. -/
+  dismantledFVars : FVarIdSet := {}
+  varMap : Std.HashMap FVarId Nat := {}
+  jpParamMap : Std.HashMap FVarId (Array (FVarId × Nat × Bool × Bool)) := {}
+
+private def allocDummyObjFor (targetNode : Nat) (forBorrow : Bool := false) :
+    BridgeM (Nat × (PreCode → PreCode)) := do
+  let vid ← mintVar `_dummy true
+  unifyVars vid targetNode
+  markStructVar vid
+  if forBorrow then
+    modify fun s => { s with globalConsts := s.globalConsts.push (vid, targetNode) }
+    return (vid, fun k => .letDecl vid .shared (some vid) (.globalConst vid) k)
+  else
+    return (vid, fun k => .letDecl vid .unique (some vid) (.dummyObj vid) k)
+
+/-- Convert an `Arg .impure` into a `Verification.Arg` matching expected `.obj targetNode` or `.scalar`. -/
+private def lowerArgFor (ctx : ScopeCtx) (a : LCNF.Arg .impure) (expectObjNode? : Option Nat)
+    (forBorrow : Bool := false) : BridgeM (Verification.Arg × (PreCode → PreCode)) := do
+  match expectObjNode?, a with
+  | none, .erased => return (.lit 0, id)
+  | none, .fvar x =>
+    let vid := ctx.varMap.getD x 0
+    if (← get).objVars.contains vid then
+      return (.lit 0, id)
+    else
+      return (.var vid, id)
+  | some targetNode, .erased =>
+    let (d, w) ← allocDummyObjFor targetNode forBorrow
+    return (.var d, w)
+  | some targetNode, .fvar x =>
+    let vid := ctx.varMap.getD x 0
+    if (← get).objVars.contains vid then
+      unifyVars vid targetNode
+      return (.var vid, id)
+    else
+      let (boxId, w) ← allocDummyObjFor targetNode forBorrow
+      return (.var boxId, w)
+
+/--
+Translate `Decl .impure` into `TranslatedDecl` ready for `Verification.checkFnDecl`.
+-/
+partial def translateToCore (d : Decl .impure)
+    (closedStrs : Std.HashMap Name String := {}) : CompilerM TranslatedDecl := do
+  let .code body := d.value | return {
+    isNonDowngradeable := fun _ => false, layouts := [], prog := [],
+    fn := { name := d.name.toString, params := [], resultOwn := .shared, resultTy := .scalar, body := .unreach },
+    varNames := {}, trackedCount := 0
+  }
+  let nonDownVars ← collectNonDowngradeableVars d body
+  let claimTracked := collectClaimTracked body
+  let (jpErasedParamIdx, resetJpObjParams) := computeJpErasedParamIdx body
+  let uniqUsed ← collectUniqueUsedVars d body nonDownVars claimTracked resetJpObjParams
+
+  let isSpecHelper :=
+    isAtSpecHelperName d.name && !d.params.any (·.isUnique) && nonDownVars.isEmpty &&
+    (d.resultOwn == .unique || codeHasUniqueOrReset body)
+
+  let action : BridgeM (List (Nat × Option Nat × Verification.ParamOwn) × Option Nat × PreCode × Array PreCallee × Nat) := do
+    let mut varMap : Std.HashMap FVarId Nat := {}
+    let mut borrowedFVars : FVarIdSet := {}
+    let mut uniqueHintFVars : FVarIdSet := {}
+    let mut knownObjs : FVarIdSet := {}
+    let mut preParams : List (Nat × Option Nat × Verification.ParamOwn) := []
+    let mut trackedCount := nonDownVars.size
+    for p in d.params do
+      let isObj := p.type.isPossibleRef
+      if isObj then knownObjs := knownObjs.insert p.fvarId
+      let isND := isObj && nonDownVars.contains p.fvarId
+      let seedClaim := isObj && !p.borrow && claimTracked.contains p.fvarId
+      let specUniq := isObj && !p.borrow && isSpecHelper && !hasIncIn p.fvarId body
+      let pOwn : Verification.ParamOwn :=
+        if !isObj then .shared
+        else if p.borrow then .borrowed
+        else if p.isUnique || isND || seedClaim || specUniq then .unique
+        else .shared
+      if isObj && (p.isUnique || isND || p.borrow || seedClaim || specUniq) then
+        trackedCount := trackedCount + 1
+      if pOwn == .unique then
+        uniqueHintFVars := uniqueHintFVars.insert p.fvarId
+      if p.borrow then
+        borrowedFVars := borrowedFVars.insert p.fvarId
+      let vid ← mintVar p.binderName isObj isND
+      varMap := varMap.insert p.fvarId vid
+      preParams := preParams ++ [(vid, if isObj then some vid else none, pOwn)]
+
+    let retIsObj := d.type.isPossibleRef || bodyReturnsObjVar knownObjs body
+    let retNode? ← if retIsObj then
+        let r ← mintVar `_ret true
+        pure (some r)
+      else pure none
+
+    let calleesBox ← IO.mkRef (#[] : Array PreCallee)
+
+    let rec go (ctx : ScopeCtx) (code : Code .impure) : BridgeM PreCode := do
+      let isAtSpecFn := isAtSpecHelperName d.name
+      let mkUnpromoteCall (srcVid : Nat) (isNDChild : Bool) : BridgeM (Nat × (PreCode → PreCode)) := do
+        let cleanVid ← mintVar `_unprom true isNDChild
+        unifyVars cleanVid srcVid
+        markStructVar cleanVid
+        let pid ← mintVar `_upArg true
+        unifyVars pid srcVid
+        let stubName := s!"__unprom@{cleanVid}"
+        let cs ← liftM (m := IO) calleesBox.get
+        liftM (m := IO) <| calleesBox.set (cs.push {
+          name := stubName
+          params := [(pid, some pid, .unique, true)]
+          resultOwn := .unique
+          resultTyNode? := some cleanVid
+        })
+        return (cleanVid, fun inner => .letDecl cleanVid .unique (some cleanVid) (.call stubName [.var srcVid]) inner)
+
+      let lowerCtorSlotArg (ctx : ScopeCtx) (a : LCNF.Arg .impure) (sNode : Nat) :
+          BridgeM (Verification.Arg × (PreCode → PreCode)) := do
+        if isAtSpecFn then
+          if let .fvar v := a then
+            if ctx.incdFVars.contains v && !ctx.nonDownVars.contains v then
+              let vid := ctx.varMap.getD v 0
+              if (← get).objVars.contains vid then
+                unifyVars vid sNode
+                let cvid ← mintVar `_varField true false
+                unifyVars cvid sNode
+                markStructVar cvid
+                let pid ← mintVar `_vfArg true
+                unifyVars pid sNode
+                let stubName := s!"__var_field@{cvid}"
+                let cs ← liftM (m := IO) calleesBox.get
+                liftM (m := IO) <| calleesBox.set (cs.push {
+                  name := stubName
+                  params := [(pid, some pid, .shared, true)]
+                  resultOwn := .unique
+                  resultTyNode? := some cvid
+                })
+                return (.var cvid, fun inner => .letDecl cvid .unique (some cvid) (.call stubName [.var vid]) inner)
+        lowerArgFor ctx a (some sNode)
+
+      -- Helper to dismantle an `ExpandResetReuse` container `pfv` (or pre-`resetjp` container):
+      let dismantleContainer (ctx : ScopeCtx) (pfv : FVarId) (restCode : Code .impure)
+          (forResetJp? : Option FVarId := none) : BridgeM (ScopeCtx × (PreCode → PreCode)) := do
+        let some origVid := ctx.varMap[pfv]? | return (ctx, id)
+        let overwritten := collectOsetSlotsOn pfv restCode
+        let liveAfter := codeFreeUses {} restCode
+        let extractAll := forResetJp?.isSome
+        -- Latest un-`inc`'d projection per slot of `pfv`:
+        let mut bySlot : Std.HashMap Nat (FVarId × Nat × Bool × Bool) := {}
+        for (cfv, cvid, p, slot, wU, expU) in (← get).oprojInScope do
+          if p == pfv && !ctx.incdProjFVars.contains cfv then
+            bySlot := bySlot.insert slot (cfv, cvid, wU, expU)
+        -- Remove old `oprojInScope` entries for `pfv` so `del` never double-promotes consumed slots:
+        modify fun st => { st with
+          oprojInScope := st.oprojInScope.filter fun (_, _, p, _, _, _) => p != pfv }
+        let maxSlot := bySlot.fold (init := overwritten.foldl (init := 0) (fun m s => Nat.max m (s + 1)))
+          fun m s _ => Nat.max m (s + 1)
+        let shellVid ← mintVar `_shell true (ctx.nonDownVars.contains pfv)
+        unifyVars shellVid origVid
+        markStructVar shellVid
+        let mut dummyWraps : PreCode → PreCode := id
+        let mut unpromWraps : PreCode → PreCode := id
+        let mut ctorArgs : List Verification.Arg := []
+        let mut uniqIncList : Array Nat := #[]
+        let mut sharedAfterDec : Array (Nat × Nat) := #[]
+        let mut reprojs : Array (FVarId × Nat × Nat × Bool × Bool) := #[]
+        let mut borrowedKeep : Array (Nat × Nat) := #[]
+        let mut extractedPairs : Array (Nat × FVarId) := #[]
+        let mut nextVarMap := ctx.varMap.insert pfv shellVid
+        let mut nextUnowned := ctx.unownedProjFVars
+        let mut nextBorrowed := ctx.borrowedFVars
+        for s in 0...maxSlot do
+          let sNode ← ensureSlotVar shellVid s
+          match bySlot[s]? with
+          | some (cfv, cvid, wU, expU) =>
+            if extractAll || overwritten.contains s then
+              if liveAfter.contains cfv then
+                nextUnowned := nextUnowned.erase cfv
+                extractedPairs := extractedPairs.push (s, cfv)
+                if wU then
+                  uniqIncList := uniqIncList.push cvid
+                  let (cleanVid, uw) ← mkUnpromoteCall cvid (ctx.nonDownVars.contains cfv)
+                  unpromWraps := unpromWraps ∘ uw
+                  nextVarMap := nextVarMap.insert cfv cleanVid
+                else
+                  let freshShared ← mintVar `_extShared true false
+                  unifyVars freshShared cvid
+                  unifyVars freshShared sNode
+                  markStructVar freshShared
+                  nextVarMap := nextVarMap.insert cfv freshShared
+                  sharedAfterDec := sharedAfterDec.push (freshShared, sNode)
+              let (d, dw) ← allocDummyObjFor sNode false
+              dummyWraps := dummyWraps ∘ dw
+              ctorArgs := ctorArgs ++ [.var d]
+            else
+              if expU then
+                uniqIncList := uniqIncList.push cvid
+                unifyVars cvid sNode
+                ctorArgs := ctorArgs ++ [.var cvid]
+                if liveAfter.contains cfv then
+                  let rvid ← mintVar `_reproj true (ctx.nonDownVars.contains cfv)
+                  unifyVars rvid sNode
+                  nextVarMap := nextVarMap.insert cfv rvid
+                  nextUnowned := nextUnowned.insert cfv
+                  reprojs := reprojs.push (cfv, rvid, s, wU, expU)
+              else
+                let (d, dw) ← allocDummyObjFor sNode false
+                dummyWraps := dummyWraps ∘ dw
+                ctorArgs := ctorArgs ++ [.var d]
+                if liveAfter.contains cfv then
+                  let bvid ← mintVar `_keepBorrow true false
+                  unifyVars bvid cvid
+                  unifyVars bvid sNode
+                  markStructVar bvid
+                  modify fun st => { st with globalConsts := st.globalConsts.push (bvid, sNode) }
+                  nextVarMap := nextVarMap.insert cfv bvid
+                  nextBorrowed := nextBorrowed.insert cfv
+                  nextUnowned := nextUnowned.insert cfv
+                  borrowedKeep := borrowedKeep.push (bvid, sNode)
+          | none =>
+            let (d, dw) ← allocDummyObjFor sNode false
+            dummyWraps := dummyWraps ∘ dw
+            ctorArgs := ctorArgs ++ [.var d]
+        if let some rJpId := forResetJp? then
+          modify fun st => { st with
+            preDismantledResetJps := st.preDismantledResetJps.insert rJpId (pfv, extractedPairs) }
+        for (cfv, rvid, s, wU, expU) in reprojs do
+          modify fun st => { st with oprojInScope := st.oprojInScope.push (cfv, rvid, pfv, s, wU, expU) }
+        let wrap (inner : PreCode) : PreCode := Id.run do
+          let mut bodyWithReprojs := inner
+          for (bvid, _) in borrowedKeep.reverse do
+            bodyWithReprojs := .letDecl bvid .shared (some bvid) (.globalConst bvid) bodyWithReprojs
+          for (_, rvid, s, wU, _) in reprojs.reverse do
+            let own : Verification.ParamOwn := if wU then .unique else .shared
+            bodyWithReprojs := .letDecl rvid own (some rvid) (.oproj s shellVid) bodyWithReprojs
+          for (fvid, sNode) in sharedAfterDec.reverse do
+            bodyWithReprojs := .letDecl fvid .shared (some sNode) (.dummySharedObj sNode) bodyWithReprojs
+          bodyWithReprojs := unpromWraps bodyWithReprojs
+          let mut out : PreCode :=
+            dummyWraps (.letDecl shellVid .unique (some shellVid) (.ctor shellVid 0 ctorArgs) bodyWithReprojs)
+          out := .dec origVid 1 false out
+          for cvid in uniqIncList do
+            out := .inc cvid 1 false out
+          out := .setTag origVid 0 out
+          return out
+        let ctx' := { ctx with
+          varMap := nextVarMap
+          borrowedFVars := nextBorrowed
+          unownedProjFVars := nextUnowned
+          dismantledFVars := if forResetJp?.isSome then ctx.dismantledFVars else ctx.dismantledFVars.insert pfv
+        }
+        return (ctx', wrap)
+
+      -- Detect `ExpandResetReuse` `expandUnique` un-`inc`'d slot move before consuming instruction:
+      let maybeDismantle (ctx : ScopeCtx) (consumedArgs : Array (LCNF.Arg .impure))
+          (restK : Code .impure) : BridgeM (ScopeCtx × (PreCode → PreCode)) := do
+        let mut targetParent? : Option FVarId := none
+        for a in consumedArgs do
+          if let .fvar v := a then
+            for (cfv, _, pfv, _, _, _) in (← get).oprojInScope do
+              if cfv == v && !ctx.dismantledFVars.contains pfv &&
+                  !ctx.borrowedFVars.contains pfv && !ctx.persistentFVars.contains pfv &&
+                  !ctx.incdProjFVars.contains cfv &&
+                  !hasDecIn pfv code && hasOsetOrDelIn pfv restK then
+                targetParent? := some pfv
+                break
+        let some pfv := targetParent? | return (ctx, id)
+        dismantleContainer ctx pfv code
+
+      match code with
+      | .let ld k =>
+        -- Pattern 1: `ExpandResetReuse` unread-field immediate drop `let unused := oproj slot orig; dec unused 1 k`:
+        if let .oproj slot orig := ld.value then
+          if ld.type.isPossibleRef then
+            if let some kAfterDrop := isImmediateUnusedDrop ld.fvarId k then
+              if let some origVid := ctx.varMap[orig]? then
+                if (← get).objVars.contains origVid then
+                  if !ctx.dismantledFVars.contains orig && !ctx.borrowedFVars.contains orig &&
+                      !ctx.persistentFVars.contains orig && !hasDecIn orig kAfterDrop &&
+                      everyPathOsetsOrDels orig kAfterDrop then
+                    let (ctx', dWrap) ← dismantleContainer ctx orig kAfterDrop
+                    return dWrap (← go ctx' kAfterDrop)
+                  else if (match stripFastArmUnusedDrops orig kAfterDrop with
+                      | .jmp j #[.fvar a, _] => a == orig && jpErasedParamIdx.contains j
+                      | _ => false) then
+                    return ← go ctx kAfterDrop
+                  else
+                    let sNode ← ensureSlotVar origVid slot
+                    let (d, dw) ← allocDummyObjFor sNode false
+                    return dw (.oset origVid slot (.var d) (← go ctx kAfterDrop))
+
+        let isND := ld.type.isPossibleRef && ctx.nonDownVars.contains ld.fvarId
+        let seedClaim := ld.type.isPossibleRef && ctx.claimTracked.contains ld.fvarId
+        match ld.value with
+        | .lit (.uint64 v) =>
+          let x ← mintVar ld.binderName false
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          return .letDecl x .shared none (.litNat v.toNat) (← go ctx' k)
+        | .lit (.uint32 v) =>
+          let x ← mintVar ld.binderName false
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          return .letDecl x .shared none (.litNat v.toNat) (← go ctx' k)
+        | .lit (.uint16 v) =>
+          let x ← mintVar ld.binderName false
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          return .letDecl x .shared none (.litNat v.toNat) (← go ctx' k)
+        | .lit (.uint8 v) =>
+          let x ← mintVar ld.binderName false
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          return .letDecl x .shared none (.litNat v.toNat) (← go ctx' k)
+        | .lit (.usize v) =>
+          let x ← mintVar ld.binderName false
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          return .letDecl x .shared none (.litNat v.toNat) (← go ctx' k)
+        | .lit (.nat v) =>
+          if ld.type.isPossibleRef then
+            let x ← mintVar ld.binderName true
+            markStructVar x
+            modify fun s => { s with globalConsts := s.globalConsts.push (x, x) }
+            let ctx' := { ctx with
+              varMap := ctx.varMap.insert ld.fvarId x
+              persistentFVars := ctx.persistentFVars.insert ld.fvarId
+            }
+            return .letDecl x .shared (some x) (.globalConst x) (← go ctx' k)
+          else
+            let x ← mintVar ld.binderName false
+            let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+            return .letDecl x .shared none (.litNat v) (← go ctx' k)
+        | .lit _ | .erased =>
+          if ld.type.isPossibleRef then
+            let x ← mintVar ld.binderName true
+            markStructVar x
+            modify fun s => { s with globalConsts := s.globalConsts.push (x, x) }
+            let ctx' := { ctx with
+              varMap := ctx.varMap.insert ld.fvarId x
+              persistentFVars := ctx.persistentFVars.insert ld.fvarId
+            }
+            return .letDecl x .shared (some x) (.globalConst x) (← go ctx' k)
+          else
+            let x ← mintVar ld.binderName false
+            let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+            return .letDecl x .shared none (.litNat 0) (← go ctx' k)
+        | .sproj slot off y =>
+          let yid := ctx.varMap.getD y 0
+          let byteIdx := slot * 8 + off
+          let x ← mintVar ld.binderName false
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          if (← get).objVars.contains yid then
+            noteScalarBytes yid (byteIdx + 8)
+            return .letDecl x .shared none (.sproj byteIdx yid) (← go ctx' k)
+          else
+            return .letDecl x .shared none (.litNat 0) (← go ctx' k)
+        | .uproj slot y =>
+          let yid := ctx.varMap.getD y 0
+          let byteIdx := slot * 8
+          let x ← mintVar ld.binderName false
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          if (← get).objVars.contains yid then
+            noteScalarBytes yid (byteIdx + 8)
+            return .letDecl x .shared none (.sproj byteIdx yid) (← go ctx' k)
+          else
+            return .letDecl x .shared none (.litNat 0) (← go ctx' k)
+        | .unbox y =>
+          let yid := ctx.varMap.getD y 0
+          let x ← mintVar ld.binderName false
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          if (← get).objVars.contains yid then
+            noteScalarBytes yid 8
+            return .letDecl x .shared none (.sproj 0 yid) (← go ctx' k)
+          else
+            return .letDecl x .shared none (.copy yid) (← go ctx' k)
+        | .box _ y =>
+          let yid := ctx.varMap.getD y 0
+          let own : Verification.ParamOwn := if ld.isUnique || seedClaim then .unique else .shared
+          let x ← mintVar ld.binderName true isND
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          if (← get).objVars.contains yid then
+            unifyVars x yid
+            return .letDecl x .shared (some x) (.copy yid) (← go ctx' k)
+          else
+            markStructVar x
+            return .letDecl x own (some x) (.ctor x 0 []) (← go ctx' k)
+        | .isShared y =>
+          let (ctx, preWrap) ← maybeDismantle ctx #[.fvar y] k
+          let yid := ctx.varMap.getD y 0
+          let x ← mintVar ld.binderName false
+          modify fun s => { s with isSharedVars := s.isSharedVars.insert ld.fvarId }
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          if (← get).objVars.contains yid then
+            return preWrap (.letDecl x .shared none (.isShared yid) (← go ctx' k))
+          else
+            return preWrap (.letDecl x .shared none (.litNat 1) (← go ctx' k))
+        | .oproj slot y =>
+          let yid := ctx.varMap.getD y 0
+          if ld.type.isPossibleRef && (← get).objVars.contains yid then
+            let explicitUniq := ld.isUnique || isND
+            let wantUniq := explicitUniq || seedClaim ||
+              (ctx.uniqueHintFVars.contains y && !ctx.borrowedFVars.contains y && ctx.uniqUsed.contains ld.fvarId)
+            let sNode ← ensureSlotVar yid slot wantUniq
+            let x ← mintVar ld.binderName true isND
+            unifyVars x sNode
+            let bFVars := if ctx.borrowedFVars.contains y then ctx.borrowedFVars.insert ld.fvarId else ctx.borrowedFVars
+            let nextProjsSameParent : Bool := match k with
+              | .let nextLd _ => match nextLd.value with | .oproj _ p' => p' == y | _ => false
+              | _ => false
+            -- Shared (non-`@*`) field whose slot ownership (`1` RC) is transferred directly from an
+            -- `ExpandResetReuse` `expandUnique` parent `y` (all paths `oset`/`del` `y` with no `dec y`
+            -- and no unread-slot drop on `(y, slot)`): bind immediately as a detached `.dummySharedObj`
+            -- (`owners = 1`) so any subsequent `inc` adds a second reference (`owners = 1 + n`).
+            let parentTransfersSharedSlot :=
+              !wantUniq && ctx.uniqueHintFVars.contains y && !ctx.borrowedFVars.contains y &&
+              !ctx.persistentFVars.contains y && !hasUniqUsedOprojOnSlot ctx.uniqUsed y slot k &&
+              !hasDecIn y k && everyPathOsetsOrDels y k &&
+              ((collectOsetSlotsOn y k).contains slot || hasDelIn y k) &&
+              !hasUnusedDropOnSlot y slot k
+            if parentTransfersSharedSlot then
+              markStructVar x
+              let readTmp ← mintVar `_projRead false
+              let ctx1 := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+              let (ctx2, dWrap) ←
+                if !nextProjsSameParent && !ctx1.dismantledFVars.contains y then
+                  dismantleContainer ctx1 y k
+                else
+                  pure (ctx1, id)
+              return .letDecl readTmp .shared none (.isShared yid)
+                (.letDecl x .shared (some x) (.dummySharedObj x) (dWrap (← go ctx2 k)))
+            -- Shared (non-`@*`) field copied out via `inc` from a `@*` container on a slot that never
+            -- has `@*` projections: bind as borrowed (`owners = 0`) until `inc` materializes a detached
+            -- `.dummySharedObj` (`borrowed = false`), so `inc` on the shared field never downgrades `@*` siblings.
+            let sharedFieldCopyFromUniqueParent :=
+              !wantUniq && ctx.uniqueHintFVars.contains y && !ctx.borrowedFVars.contains y &&
+              !isFollowedByResetJpOn y k &&
+              hasIncIn ld.fvarId k && !hasUniqUsedOprojOnSlot ctx.uniqUsed y slot k &&
+              (hasDecIn y k || hasOsetOrDelIn y k)
+            if sharedFieldCopyFromUniqueParent then
+              markStructVar x
+              modify fun s => { s with globalConsts := s.globalConsts.push (x, sNode) }
+              let readTmp ← mintVar `_projRead false
+              let ctx' := { ctx with
+                varMap := ctx.varMap.insert ld.fvarId x
+                borrowedFVars := bFVars.insert ld.fvarId
+                sharedProjCopyFVars := ctx.sharedProjCopyFVars.insert ld.fvarId
+                unownedProjFVars := ctx.unownedProjFVars.insert ld.fvarId
+              }
+              return .letDecl readTmp .shared none (.isShared yid)
+                (.letDecl x .shared (some x) (.globalConst x) (← go ctx' k))
+            else
+              let own : Verification.ParamOwn := if wantUniq then .unique else .shared
+              modify fun s => { s with oprojInScope := s.oprojInScope.push (ld.fvarId, x, y, slot, wantUniq, wantUniq) }
+              let uHints := if wantUniq then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+              let ctx1 := { ctx with
+                varMap := ctx.varMap.insert ld.fvarId x
+                borrowedFVars := bFVars
+                uniqueHintFVars := uHints
+                unownedProjFVars := ctx.unownedProjFVars.insert ld.fvarId
+              }
+              let nextImmediateSelfInc : Bool := match k with
+                | .inc z _ _ _ _ => z == ld.fvarId
+                | _ => false
+              let (ctx2, dWrap) ←
+                if !nextProjsSameParent && !nextImmediateSelfInc && !ctx1.dismantledFVars.contains y &&
+                    !ctx1.borrowedFVars.contains y && !ctx1.persistentFVars.contains y then
+                  if ctx1.uniqueHintFVars.contains y then
+                    if let some rJpId := matchResetJpBlockOn? y k then
+                      dismantleContainer ctx1 y k (forResetJp? := some rJpId)
+                    else if !hasDecIn y k && everyPathOsetsOrDels y k then
+                      dismantleContainer ctx1 y k
+                    else
+                      pure (ctx1, id)
+                  else if !hasDecIn y k && everyPathOsetsOrDels y k then
+                    dismantleContainer ctx1 y k
+                  else
+                    pure (ctx1, id)
+                else
+                  pure (ctx1, id)
+              return .letDecl x own (some x) (.oproj slot yid) (dWrap (← go ctx2 k))
+          else
+            let x ← mintVar ld.binderName false
+            let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+            if (← get).objVars.contains yid then
+              noteScalarBytes yid 8
+              return .letDecl x .shared none (.sproj 0 yid) (← go ctx' k)
+            else
+              return .letDecl x .shared none (.litNat 0) (← go ctx' k)
+        | .ctor info args =>
+          if !info.isRef then
+            if ld.type.isPossibleRef then
+              let x ← mintVar ld.binderName true
+              markStructVar x
+              let own : Verification.ParamOwn := if ld.isUnique || isND || seedClaim then .unique else .shared
+              let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+              let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
+              return .letDecl x own (some x) (.ctor x info.cidx []) (← go ctx' k)
+            else
+              let x ← mintVar ld.binderName false
+              let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+              return .letDecl x .shared none (.litNat info.cidx) (← go ctx' k)
+          let (ctx, preWrap) ← maybeDismantle ctx args k
+          let x ← mintVar ld.binderName true isND
+          markStructVar x
+          if info.ssize + info.usize * 8 > 0 then
+            noteScalarBytes x (info.ssize + info.usize * 8)
+          let mut preBinds : PreCode → PreCode := preWrap
+          let mut cargs : List Verification.Arg := []
+          for h : i in *...args.size do
+            let sNode ← ensureSlotVar x i
+            let (ca, w) ← lowerCtorSlotArg ctx args[i] sNode
+            preBinds := preBinds ∘ w
+            cargs := cargs ++ [ca]
+          let own : Verification.ParamOwn := if ld.isUnique || isND || seedClaim then .unique else .shared
+          let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
+          return preBinds (.letDecl x own (some x) (.ctor x info.cidx cargs) (← go ctx' k))
+        | .reset n y =>
+          let yid := ctx.varMap.getD y 0
+          let x ← mintVar ld.binderName true isND
+          unifyVars x yid
+          markStructVar x
+          let own : Verification.ParamOwn := if ld.isUnique || isND then .unique else .shared
+          let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
+          return .letDecl x own (some x) (.reset n yid) (← go ctx' k)
+        | .reuse tok info _ args =>
+          let (ctx, preWrap) ← maybeDismantle ctx args k
+          let tid := ctx.varMap.getD tok 0
+          let x ← mintVar ld.binderName true isND
+          unifyVars x tid
+          markStructVar x
+          let mut preBinds : PreCode → PreCode := preWrap
+          let mut cargs : List Verification.Arg := []
+          for h : i in *...args.size do
+            let sNode ← ensureSlotVar x i
+            let (ca, w) ← lowerCtorSlotArg ctx args[i] sNode
+            preBinds := preBinds ∘ w
+            cargs := cargs ++ [ca]
+          let own : Verification.ParamOwn := if ld.isUnique || isND || seedClaim then .unique else .shared
+          let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
+          return preBinds (.letDecl x own (some x) (.reuse tid x info.cidx cargs) (← go ctx' k))
+        | .pap fn args =>
+          let (ctx, preWrap) ← maybeDismantle ctx args k
+          let x ← mintVar ld.binderName true false true
+          let stubName := s!"{fn}@pap{x}"
+          let mut preBinds : PreCode → PreCode := preWrap
+          let mut papArgs : List Verification.Arg := []
+          let mut stubParams : List (Nat × Option Nat × Verification.ParamOwn × Bool) := []
+          for h : i in *...args.size do
+            match args[i] with
+            | .erased =>
+              let pid ← mintVar `_p false
+              stubParams := stubParams ++ [(pid, none, .shared, true)]
+              papArgs := papArgs ++ [.lit 0]
+            | .fvar v =>
+              let vid := ctx.varMap.getD v 0
+              let isObjArg := (← get).objVars.contains vid
+              let pid ← mintVar `_p isObjArg
+              if isObjArg then unifyVars pid vid
+              stubParams := stubParams ++ [(pid, if isObjArg then some pid else none, .shared, true)]
+              papArgs := papArgs ++ [.var vid]
+          -- Ensure `stubParams` has > `papArgs.length` params so it represents a partial application target:
+          let extraPid ← mintVar `_extra false
+          stubParams := stubParams ++ [(extraPid, none, .shared, true)]
+          let cs ← liftM (m := IO) calleesBox.get
+          liftM (m := IO) <| calleesBox.set (cs.push {
+            name := stubName, params := stubParams, resultOwn := .shared, resultTyNode? := none })
+          let own : Verification.ParamOwn := if ld.isUnique then .unique else .shared
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          return preBinds (.letDecl x own (some x) (.pap stubName papArgs) (← go ctx' k))
+        | .fvar g args =>
+          let (ctx, preWrap) ← maybeDismantle ctx (#[.fvar g] ++ args) k
+          let gid := ctx.varMap.getD g 0
+          let retObj := ld.type.isPossibleRef
+          let x ← mintVar ld.binderName retObj isND
+          let stubName := s!"__apply@{x}"
+          let mut preBinds : PreCode → PreCode := preWrap
+          -- Non-downgradeable args may not cross indirect closure calls (`E0005` via `pap` check):
+          for a in args do
+            if let .fvar v := a then
+              if ctx.nonDownVars.contains v then
+                let vid := ctx.varMap.getD v 0
+                if (← get).objVars.contains vid then
+                  let papChk ← mintVar `_ndClosChk true false true
+                  let p1 ← mintVar `_p true
+                  unifyVars p1 vid
+                  let p2 ← mintVar `_p2 false
+                  let cs ← liftM (m := IO) calleesBox.get
+                  liftM (m := IO) <| calleesBox.set (cs.push {
+                    name := s!"__nd_clos@{papChk}",
+                    params := [(p1, some p1, .shared, true), (p2, none, .shared, true)],
+                    resultOwn := .shared, resultTyNode? := none })
+                  preBinds := preBinds ∘ (fun inner =>
+                    .letDecl papChk .shared (some papChk) (.pap s!"__nd_clos@{papChk}" [.var vid])
+                      (.dec papChk 1 false inner))
+          let mut callArgs : List Verification.Arg := []
+          let mut stubParams : List (Nat × Option Nat × Verification.ParamOwn × Bool) := []
+          if (← get).objVars.contains gid then
+            let gpid ← mintVar `_fn true
+            unifyVars gpid gid
+            stubParams := stubParams ++ [(gpid, some gpid, .shared, true)]
+            callArgs := callArgs ++ [.var gid]
+          for a in args do
+            match a with
+            | .erased =>
+              let pid ← mintVar `_p false
+              stubParams := stubParams ++ [(pid, none, .shared, true)]
+              callArgs := callArgs ++ [.lit 0]
+            | .fvar v =>
+              let vid := ctx.varMap.getD v 0
+              let isObjArg := (← get).objVars.contains vid
+              let pid ← mintVar `_p isObjArg
+              if isObjArg then unifyVars pid vid
+              stubParams := stubParams ++ [(pid, if isObjArg then some pid else none, .shared, true)]
+              callArgs := callArgs ++ [.var vid]
+          let resOwn : Verification.ParamOwn := if retObj && (ld.isUnique || isND || seedClaim) then .unique else .shared
+          let cs ← liftM (m := IO) calleesBox.get
+          liftM (m := IO) <| calleesBox.set (cs.push {
+            name := stubName, params := stubParams, resultOwn := resOwn,
+            resultTyNode? := if retObj then some x else none })
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+          return preBinds (.letDecl x resOwn (if retObj then some x else none) (.call stubName callArgs) (← go ctx' k))
+        | .fap f args =>
+          if args.isEmpty then
+            if ld.type.isPossibleRef then
+              let x ← mintVar ld.binderName true isND
+              markStructVar x
+              modify fun s => { s with globalConsts := s.globalConsts.push (x, x) }
+              let ctx' := { ctx with
+                varMap := ctx.varMap.insert ld.fvarId x
+                persistentFVars := ctx.persistentFVars.insert ld.fvarId
+              }
+              return .letDecl x .shared (some x) (.globalConst x) (← go ctx' k)
+            else
+              let x ← mintVar ld.binderName false
+              let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+              return .letDecl x .shared none (.litNat 0) (← go ctx' k)
+          if isArrayBorrowFn f then
+            -- Derived borrow from `args[arrIdx]` (`Array`), after checking readability of all args:
+            let mut preChk : PreCode → PreCode := id
+            for a in args do
+              if let .fvar v := a then
+                let vid := ctx.varMap.getD v 0
+                if (← get).objVars.contains vid then
+                  let tmp ← mintVar `_arrRead false
+                  preChk := preChk ∘ (fun inner => .letDecl tmp .shared none (.isShared vid) inner)
+            let arrIdx := if f == ``Array.get!InternalBorrowed then 2 else 1
+            if let some (LCNF.Arg.fvar parent) := args[arrIdx]? then
+              let pid := ctx.varMap.getD parent 0
+              if ld.type.isPossibleRef && (← get).objVars.contains pid then
+                let sNode ← ensureSlotVar pid 0 false
+                let x ← mintVar ld.binderName true isND
+                unifyVars x sNode
+                let ctx' := { ctx with
+                  varMap := ctx.varMap.insert ld.fvarId x
+                  borrowedFVars := ctx.borrowedFVars.insert ld.fvarId
+                  unownedProjFVars := ctx.unownedProjFVars.insert ld.fvarId
+                }
+                if hasIncIn ld.fvarId k then
+                  markStructVar x
+                  modify fun s => { s with globalConsts := s.globalConsts.push (x, sNode) }
+                  return preChk (.letDecl x .shared (some x) (.globalConst x) (← go ctx' k))
+                else
+                  return preChk (.letDecl x .shared (some x) (.oproj 0 pid) (← go ctx' k))
+            let x ← mintVar ld.binderName false
+            let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+            return preChk (.letDecl x .shared none (.litNat 0) (← go ctx' k))
+          if f == ``dbgTraceIfShared then
+            let tagKind ← match args[1]? with
+              | some ta => dbgTraceTagKind ctx.closedStrs ta
+              | none => pure .other
+            let mut tagChk : PreCode → PreCode := id
+            if let some (LCNF.Arg.fvar tv) := args[1]? then
+              let tvid := ctx.varMap.getD tv 0
+              if (← get).objVars.contains tvid then
+                let tmp ← mintVar `_tagRead false
+                tagChk := fun inner => .letDecl tmp .shared none (.isShared tvid) inner
+            let some (LCNF.Arg.fvar y) := args[2]? | return ← go ctx k
+            let (ctx, preWrap) ← maybeDismantle ctx #[.fvar y] k
+            let yid := ctx.varMap.getD y 0
+            if !(← get).objVars.contains yid then
+              let x ← mintVar ld.binderName false
+              let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+              return preWrap (tagChk (.letDecl x .shared none (.copy yid) (← go ctx' k)))
+            let isClaim := tagKind == .claim
+            if isClaim || (tagKind == .uniqMarker && ld.isUnique) then
+              -- `claim%` / verified `uniq:` marker: requires unique ownership of `y` and transfers
+              -- it to `x` via a `.unique`-requiring identity callee.
+              let x ← mintVar ld.binderName true (isND || ctx.nonDownVars.contains y)
+              unifyVars x yid
+              markStructVar x
+              let pid ← mintVar `_claimArg true
+              unifyVars pid yid
+              let stubName := s!"__claim@{x}"
+              let cs ← liftM (m := IO) calleesBox.get
+              liftM (m := IO) <| calleesBox.set (cs.push {
+                name := stubName,
+                params := [(pid, some pid, .unique, true)],
+                resultOwn := .unique,
+                resultTyNode? := some x
+              })
+              let ctx' := { ctx with
+                varMap := ctx.varMap.insert ld.fvarId x
+                uniqueHintFVars := ctx.uniqueHintFVars.insert ld.fvarId
+              }
+              return preWrap (tagChk (.letDecl x .unique (some x) (.call stubName [.var yid]) (← go ctx' k)))
+            else
+              -- Plain `dbgTraceIfShared`: consumes 1 owned reference (rejecting un-`inc`'d borrowed
+              -- handles with `E0004`), returning an alias when owned.
+              if ctx.borrowedFVars.contains y then
+                let x ← mintVar ld.binderName true isND
+                unifyVars x yid
+                let pid ← mintVar `_trArg true
+                unifyVars pid yid
+                let stubName := s!"__trace@{x}"
+                let cs ← liftM (m := IO) calleesBox.get
+                liftM (m := IO) <| calleesBox.set (cs.push {
+                  name := stubName,
+                  params := [(pid, some pid, .shared, true)],
+                  resultOwn := .shared,
+                  resultTyNode? := some x
+                })
+                let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+                return preWrap (tagChk (.letDecl x .shared (some x) (.call stubName [.var yid]) (← go ctx' k)))
+              else
+                let x ← mintVar ld.binderName true isND
+                unifyVars x yid
+                let uHints := if ctx.uniqueHintFVars.contains y then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+                let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
+                return preWrap (tagChk (.letDecl x .shared (some x) (.copy yid) (← go ctx' k)))
+          -- General direct call `.fap f args`:
+          let sig? ← getImpureSignature? f
+          let ps := (sig?.map (·.params)).getD #[]
+          let mut consumingArgs : Array (LCNF.Arg .impure) := #[]
+          for h : i in *...args.size do
+            if !((ps[i]?.map (·.borrow)).getD false) then
+              consumingArgs := consumingArgs.push args[i]
+          let (ctx, preWrap) ← maybeDismantle ctx consumingArgs k
+          let retObj := ld.type.isPossibleRef
+          let arraySwapUniq : Bool :=
+            if f == ``Array.uget || f == ``Array.getInternal then
+              match args[1]?, args[2]? with
+              | some (LCNF.Arg.fvar arr), some (LCNF.Arg.fvar idx) =>
+                ctx.uniqueHintFVars.contains arr && hasArrayStoreBeforeElemUse arr idx ld.fvarId k
+              | _, _ => false
+            else false
+          let retUniq ← do
+            if arraySwapUniq then pure true
+            else calleeResultIsUnique f sig? args.size
+          let x ← mintVar ld.binderName retObj isND
+          let stubName := s!"{f}@{x}"
+          let mut preBinds : PreCode → PreCode := preWrap
+          let mut callArgs : List Verification.Arg := []
+          let mut stubParams : List (Nat × Option Nat × Verification.ParamOwn × Bool) := []
+          for h : i in *...args.size do
+            let isBorrow := (ps[i]?.map (·.borrow)).getD false
+            let reqU ← calleeParamRequiresUnique f ps i
+            let curObjVars := (← get).objVars
+            let argIsObj : Bool := match args[i] with
+              | .fvar v => curObjVars.contains (ctx.varMap.getD v 0)
+              | .erased => false
+            let pid ← mintVar `_p argIsObj
+            let pidOpt : Option Nat := match argIsObj with
+              | true => some pid
+              | false => none
+            let (ca, w) ← lowerArgFor ctx args[i] pidOpt isBorrow
+            preBinds := preBinds ∘ w
+            let pOwn : Verification.ParamOwn :=
+              if !argIsObj then .shared
+              else if isBorrow then .borrowed
+              else if reqU then .unique
+              else .shared
+            stubParams := stubParams ++ [(pid, pidOpt, pOwn, true)]
+            callArgs := callArgs ++ [ca]
+          let stubResOwn : Verification.ParamOwn :=
+            if retObj && (ld.isUnique || retUniq || isND) then .unique else .shared
+          let letOwn : Verification.ParamOwn :=
+            if retObj && (ld.isUnique || retUniq || isND || seedClaim) then .unique else .shared
+          let cs ← liftM (m := IO) calleesBox.get
+          liftM (m := IO) <| calleesBox.set (cs.push {
+            name := stubName,
+            params := stubParams,
+            resultOwn := if seedClaim then .unique else stubResOwn,
+            resultTyNode? := if retObj then some x else none
+          })
+          let uHints := if letOwn == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+          let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
+          return preBinds (.letDecl x letOwn (if retObj then some x else none) (.call stubName callArgs) (← go ctx' k))
+
+      | .jp jd k =>
+        let jid ← mintVar jd.binderName false
+        let varMapWithJp := ctx.varMap.insert jd.fvarId jid
+        let mut jpPs : List (Nat × Option Nat × Verification.ParamOwn) := []
+        let mut jpArr : Array (FVarId × Nat × Bool × Bool) := #[]
+        let mut bodyVarMap := varMapWithJp
+        let mut bodyBorrowed := ctx.borrowedFVars
+        let mut bodyUniqHints := ctx.uniqueHintFVars
+        for p in jd.params do
+          let isObj := p.type.isPossibleRef
+          let isND := isObj && ctx.nonDownVars.contains p.fvarId
+          let seedClaim := isObj && !p.borrow && ctx.claimTracked.contains p.fvarId
+          let pid ← mintVar p.binderName isObj isND
+          let pOwn : Verification.ParamOwn :=
+            if !isObj then .shared
+            else if p.borrow then .borrowed
+            else if p.isUnique || isND || seedClaim then .unique
+            else .shared
+          if p.borrow then bodyBorrowed := bodyBorrowed.insert p.fvarId
+          if pOwn == .unique then bodyUniqHints := bodyUniqHints.insert p.fvarId
+          bodyVarMap := bodyVarMap.insert p.fvarId pid
+          jpPs := jpPs ++ [(pid, if isObj then some pid else none, pOwn)]
+          jpArr := jpArr.push (p.fvarId, pid, isObj, p.borrow)
+        let swapResetJp := jpErasedParamIdx.contains jd.fvarId && jpPs.length == 2
+        if let some (erasedIdx, shIdx) := jpErasedParamIdx[jd.fvarId]? then
+          if h1 : erasedIdx < jpArr.size then
+            if h2 : shIdx < jpArr.size then
+              let preExt? := (← get).preDismantledResetJps[jd.fvarId]?
+              modify fun s => { s with
+                resetJpSharedToObj := s.resetJpSharedToObj.insert jpArr[shIdx].1 jpArr[erasedIdx].2.1
+                resetJpSharedToExtracted := match preExt? with
+                  | some (_, extPairs) =>
+                    s.resetJpSharedToExtracted.insert jpArr[shIdx].1 (jpArr[erasedIdx].1, jpArr[erasedIdx].2.1, extPairs)
+                  | none => s.resetJpSharedToExtracted
+              }
+        let jpMap' := ctx.jpParamMap.insert jd.fvarId jpArr
+        let savedProjs := (← get).oprojInScope
+        let k' ← go { ctx with varMap := varMapWithJp, jpParamMap := jpMap' } k
+        modify fun s => { s with oprojInScope := savedProjs }
+        let mut bodyUnowned := ctx.unownedProjFVars
+        if let some (_, shIdx) := jpErasedParamIdx[jd.fvarId]? then
+          if h2 : shIdx < jpArr.size then
+            if let some (_, _, extPairs) := (← get).resetJpSharedToExtracted[jpArr[shIdx].1]? then
+              for (_, cfv) in extPairs do
+                bodyUnowned := bodyUnowned.erase cfv
+        let body' ← go { ctx with
+          varMap := bodyVarMap, borrowedFVars := bodyBorrowed,
+          uniqueHintFVars := bodyUniqHints, unownedProjFVars := bodyUnowned,
+          jpParamMap := jpMap' } jd.value
+        modify fun s => { s with oprojInScope := savedProjs }
+        let finalJpPs := if swapResetJp then [jpPs[1]!, jpPs[0]!] else jpPs
+        return .jpDecl jid finalJpPs body' k'
+
+      | .jmp j args =>
+        let some jpArr := ctx.jpParamMap[j]? | return .unreach
+        let jid := ctx.varMap.getD j 0
+        let mut preBinds : PreCode → PreCode := id
+        let mut jargs : List Verification.Arg := []
+        for h : i in *...jpArr.size do
+          let (_, pid, isObj, isBorrow) := jpArr[i]
+          let rawArg := args.getD i .erased
+          let pidOpt : Option Nat := match isObj with | true => some pid | false => none
+          let (ja, w) ← lowerArgFor ctx rawArg pidOpt isBorrow
+          preBinds := preBinds ∘ w
+          jargs := jargs ++ [ja]
+        let swapResetJp := jpErasedParamIdx.contains j && jargs.length == 2
+        let finalJArgs := if swapResetJp then [jargs[1]!, jargs[0]!] else jargs
+        return preBinds (.jmp jid finalJArgs)
+
+      | .cases cs =>
+        -- Detect `ExpandResetReuse.expand` `resetjp` `cases isSharedCheck` diamond WITH projected pointer fields:
+        if (← get).isSharedVars.contains cs.discr && cs.alts.size == 2 then
+          match cs.alts.toList with
+          | [.ctorAlt i0 b0, .ctorAlt i1 b1] =>
+            do
+              let (falseArm?, trueArm?) :=
+                if i0.name == ``Bool.false && i1.name == ``Bool.true then (some b0, some b1)
+                else if i1.name == ``Bool.false && i0.name == ``Bool.true then (some b1, some b0)
+                else (none, none)
+              if let (some bFalse, some bTrue) := (falseArm?, trueArm?) then
+                let orig? : Option FVarId := Id.run do
+                  let rec findOrig : Code .impure → Option FVarId
+                    | .inc _ 1 _ _ rest => findOrig rest
+                    | .dec d 1 _ _ _ (.jmp _ #[.erased, _]) => some d
+                    | _ => none
+                  return findOrig bTrue
+                if let some orig := orig? then
+                  if let some (incFVars, resetJpId, shFVar) := matchResetSlowArm? orig bTrue then
+                    if matchResetFastArm? orig resetJpId shFVar bFalse then
+                      -- Case A: `orig` was ALREADY pre-dismantled right before `jp resetJpId`:
+                      if let some (preOrig, _) := (← get).preDismantledResetJps[resetJpId]? then
+                        if preOrig == orig then
+                          let savedProjs := (← get).oprojInScope
+                          let cleanFalse := stripFastArmUnusedDrops orig bFalse
+                          let cleanTrue := stripSlowArmFieldIncs bTrue
+                          let preFalse ← go ctx cleanFalse
+                          modify fun s => { s with oprojInScope := savedProjs }
+                          let preTrue ← go ctx cleanTrue
+                          modify fun s => { s with oprojInScope := savedProjs }
+                          let did := ctx.varMap.getD cs.discr 0
+                          return .cases did [.ctorAlt 0 preFalse, .ctorAlt 1 preTrue, .defaultAlt .unreach]
+                      -- Case B: `!incFVars.isEmpty` and `orig` was not pre-dismantled:
+                      if !incFVars.isEmpty then
+                        if let some origVid := ctx.varMap[orig]? then
+                          if let some jpArr := ctx.jpParamMap[resetJpId]? then
+                            let savedProjs := (← get).oprojInScope
+                            let preTrue ← go ctx bTrue
+                            modify fun s => { s with oprojInScope := savedProjs }
+                            let shellVid ← mintVar `_resetShell true (ctx.nonDownVars.contains orig)
+                            unifyVars shellVid origVid
+                            if h0 : 0 < jpArr.size then unifyVars shellVid jpArr[0].2.1
+                            markStructVar shellVid
+                            let mut projSlots : Array (FVarId × Nat × Nat) := #[]
+                            for fv in incFVars do
+                              for (cfv, cvid, p, slot, _, _) in savedProjs do
+                                if cfv == fv && p == orig then
+                                  projSlots := projSlots.push (cfv, cvid, slot)
+                            let overwritten := collectOsetSlotsOn (if h0 : 0 < jpArr.size then jpArr[0].1 else orig) body
+                            let maxSlot := projSlots.foldl
+                              (init := overwritten.foldl (init := 0) (fun m s => Nat.max m (s + 1)))
+                              fun m (_, _, s) => Nat.max m (s + 1)
+                            let mut selfBySlot : Std.HashMap Nat Nat := {}
+                            let mut movedCvid : Array Nat := #[]
+                            let mut movedPairs : Array (Nat × FVarId) := #[]
+                            for (cfv, cvid, slot) in projSlots do
+                              if overwritten.contains slot then
+                                movedCvid := movedCvid.push cvid
+                                movedPairs := movedPairs.push (slot, cfv)
+                              else
+                                selfBySlot := selfBySlot.insert slot cvid
+                            if h0 : 0 < jpArr.size then
+                              if h1 : 1 < jpArr.size then
+                                if !movedPairs.isEmpty then
+                                  modify fun s => { s with
+                                    resetJpSharedToExtracted :=
+                                      s.resetJpSharedToExtracted.insert jpArr[1].1 (jpArr[0].1, jpArr[0].2.1, movedPairs)
+                                  }
+                            let mut dummyWraps : PreCode → PreCode := id
+                            let mut ctorArgs : List Verification.Arg := []
+                            for s in 0...maxSlot do
+                              let sNode ← ensureSlotVar shellVid s
+                              if let some svid := selfBySlot[s]? then
+                                unifyVars svid sNode
+                                ctorArgs := ctorArgs ++ [.var svid]
+                              else
+                                let (d, dw) ← allocDummyObjFor sNode false
+                                dummyWraps := dummyWraps ∘ dw
+                                ctorArgs := ctorArgs ++ [.var d]
+                            let rJpVid := ctx.varMap.getD resetJpId 0
+                            let shFalseVid ← mintVar `_shFalse false
+                            let swapResetJp := jpErasedParamIdx.contains resetJpId && jpArr.size == 2
+                            let jmpArgs : List Verification.Arg :=
+                              if swapResetJp then [.var shFalseVid, .var shellVid] else [.var shellVid, .var shFalseVid]
+                            let mut preFalse : PreCode :=
+                              dummyWraps (.letDecl shellVid .unique (some shellVid) (.ctor shellVid 0 ctorArgs)
+                                (.letDecl shFalseVid .shared none (.isShared shellVid)
+                                  (.cases shFalseVid [
+                                    .ctorAlt 0 (.jmp rJpVid jmpArgs),
+                                    .ctorAlt 1 .unreach,
+                                    .defaultAlt .unreach
+                                  ])))
+                            preFalse := .dec origVid 1 false preFalse
+                            for (_, svid) in selfBySlot do
+                              preFalse := .inc svid 1 false preFalse
+                            for cvid in movedCvid do
+                              preFalse := .inc cvid 1 false preFalse
+                            preFalse := .setTag origVid 0 preFalse
+                            let did := ctx.varMap.getD cs.discr 0
+                            return .cases did [.ctorAlt 0 preFalse, .ctorAlt 1 preTrue, .defaultAlt .unreach]
+          | _ => pure ()
+
+        let did := ctx.varMap.getD cs.discr 0
+        let discrIsObj := (← get).objVars.contains did
+        let defaultIsScalar ← do
+          if discrIsObj && cs.alts.any (· matches .default _) then
+            let env ← getEnv
+            match env.find? cs.typeName with
+            | some (.inductInfo iv) =>
+              let matched := cs.alts.foldl (init := ({} : NameSet)) fun acc a =>
+                match a with | .ctorAlt ci _ => acc.insert ci.name | .default _ => acc
+              let mut allRemScalar := true
+              for c in iv.ctors do
+                unless matched.contains c do
+                  let layout? ← (try some <$> getCtorLayout c catch _ => pure none)
+                  if !(layout?.any (·.ctorInfo.isScalar)) then
+                    allRemScalar := false; break
+              pure allRemScalar
+            | _ => pure false
+          else pure false
+
+        let canAutoDropDiscr :=
+          discrIsObj && !ctx.borrowedFVars.contains cs.discr &&
+          !ctx.persistentFVars.contains cs.discr && !ctx.unownedProjFVars.contains cs.discr
+        let resetDummyObj? := (← get).resetJpSharedToObj[cs.discr]?
+        let resetExtracted? := (← get).resetJpSharedToExtracted[cs.discr]?
+        let trueArmUses : FVarIdSet := cs.alts.foldl (init := {}) fun acc a =>
+          match a with
+          | .ctorAlt ci b => if ci.cidx == 1 then acc.union (codeFreeUses {} b) else acc
+          | .default _ => acc
+        let mut preAlts : List PreAlt := []
+        let mut hasDefault := false
+        let savedProjs := (← get).oprojInScope
+        for alt in cs.alts do
+          modify fun s => { s with oprojInScope := savedProjs }
+          match alt with
+          | .ctorAlt info armBody =>
+            let dropResetDummy : Bool :=
+              match resetDummyObj? with
+              | some objVid => info.cidx == 1 && !ctx.droppedResetTokens.contains objVid
+              | none => false
+            let armCtx := match resetDummyObj? with
+              | some objVid =>
+                if info.cidx == 1 then { ctx with droppedResetTokens := ctx.droppedResetTokens.insert objVid }
+                else ctx
+              | none => ctx
+            let mut armPre ← go armCtx armBody
+            if info.cidx == 0 then
+              if let some (objFVar, objVid, extPairs) := resetExtracted? then
+                let armOsets := collectOsetSlotsOn objFVar armBody
+                for (s, cfv) in extPairs do
+                  if trueArmUses.contains cfv && !armOsets.contains s then
+                    let sNode ← ensureSlotVar objVid s
+                    let (ya, yw) ← lowerCtorSlotArg armCtx (.fvar cfv) sNode
+                    armPre := yw (.oset objVid s ya armPre)
+            armPre := match resetDummyObj? with
+              | some objVid => if dropResetDummy then .dec objVid 1 false armPre else armPre
+              | none => armPre
+            armPre :=
+              if info.isScalar && canAutoDropDiscr && !(codeFreeUses {} armBody).contains cs.discr then
+                .dec did 1 false armPre
+              else armPre
+            preAlts := preAlts ++ [.ctorAlt info.cidx armPre]
+          | .default armBody =>
+            hasDefault := true
+            let armPre ← go ctx armBody
+            let armPre :=
+              if defaultIsScalar && canAutoDropDiscr && !(codeFreeUses {} armBody).contains cs.discr then
+                .dec did 1 false armPre
+              else armPre
+            preAlts := preAlts ++ [.defaultAlt armPre]
+        modify fun s => { s with oprojInScope := savedProjs }
+        if !hasDefault then
+          preAlts := preAlts ++ [.defaultAlt .unreach]
+        return .cases did preAlts
+
+      | .return x =>
+        let (ra, w) ← lowerArgFor ctx (.fvar x) ctx.retTyNode?
+        match ra with
+        | .var vid => return w (.ret vid)
+        | _ =>
+          let z ← mintVar `_retLit false
+          return w (.letDecl z .shared none (.litNat 0) (.ret z))
+
+      | .unreach _ => return .unreach
+
+      | .oset x slot y k =>
+        let (ctx, preWrap) ← maybeDismantle ctx #[y] k
+        let xid := ctx.varMap.getD x 0
+        let sNode ← ensureSlotVar xid slot
+        let (ya, w) ← lowerArgFor ctx y (some sNode)
+        return preWrap (w (.oset xid slot ya (← go ctx k)))
+
+      | .sset x slot off y _ k =>
+        let xid := ctx.varMap.getD x 0
+        let byteIdx := slot * 8 + off
+        noteScalarBytes xid (byteIdx + 8)
+        let (ya, w) ← lowerArgFor ctx (.fvar y) none
+        match ya with
+        | .var yid => return w (.sset xid byteIdx yid (← go ctx k))
+        | _ =>
+          let z ← mintVar `_s false
+          return w (.letDecl z .shared none (.litNat 0) (.sset xid byteIdx z (← go ctx k)))
+
+      | .uset x slot y k =>
+        let xid := ctx.varMap.getD x 0
+        let byteIdx := slot * 8
+        noteScalarBytes xid (byteIdx + 8)
+        let (ya, w) ← lowerArgFor ctx (.fvar y) none
+        match ya with
+        | .var yid => return w (.sset xid byteIdx yid (← go ctx k))
+        | _ =>
+          let z ← mintVar `_u false
+          return w (.letDecl z .shared none (.litNat 0) (.sset xid byteIdx z (← go ctx k)))
+
+      | .setTag x cidx k =>
+        return .setTag (ctx.varMap.getD x 0) cidx (← go ctx k)
+
+      | .inc x n _ p k =>
+        let xid := ctx.varMap.getD x 0
+        if ctx.sharedProjCopyFVars.contains x && (← get).objVars.contains xid && n > 0 then
+          let xOwned ← mintVar `_shProj true
+          unifyVars xOwned xid
+          markStructVar xOwned
+          let ctx' := { ctx with
+            varMap := ctx.varMap.insert x xOwned
+            borrowedFVars := ctx.borrowedFVars.erase x
+            sharedProjCopyFVars := ctx.sharedProjCopyFVars.erase x
+            unownedProjFVars := ctx.unownedProjFVars.erase x
+            incdProjFVars := ctx.incdProjFVars.insert x
+            incdFVars := if n > 1 then ctx.incdFVars.insert x else ctx.incdFVars
+          }
+          let k' ← go ctx' k
+          let body := if n > 1 then .inc xOwned (n - 1) false k' else k'
+          return .letDecl xOwned .shared (some xOwned) (.dummySharedObj xOwned) body
+        if p && ctx.persistentFVars.contains x && !ctx.claimTracked.contains x &&
+            (← get).objVars.contains xid && n > 0 then
+          let xOwned ← mintVar `_pconst true
+          unifyVars xOwned xid
+          markStructVar xOwned
+          let ctx' := { ctx with
+            varMap := ctx.varMap.insert x xOwned
+            persistentFVars := ctx.persistentFVars.erase x
+            unownedProjFVars := ctx.unownedProjFVars.erase x
+            incdFVars := if n > 1 then ctx.incdFVars.insert x else ctx.incdFVars
+          }
+          let k' ← go ctx' k
+          let body := if n > 1 then .inc xOwned (n - 1) false k' else k'
+          return .letDecl xOwned .unique (some xOwned) (.dummyObj xOwned) body
+        let wasOwned := !ctx.unownedProjFVars.contains x
+        let ctx' := { ctx with
+          unownedProjFVars := ctx.unownedProjFVars.erase x
+          incdProjFVars := ctx.incdProjFVars.insert x
+          incdFVars := if wasOwned && n > 0 then ctx.incdFVars.insert x else ctx.incdFVars
+        }
+        if (← get).objVars.contains xid then
+          return .inc xid n p (← go ctx' k)
+        else
+          go ctx' k
+
+      | .dec x n _ p _ k =>
+        let xid := ctx.varMap.getD x 0
+        if (← get).objVars.contains xid then
+          let liveInK := codeFreeUses {} k
+          let mut unpromWraps : PreCode → PreCode := id
+          let mut nextVarMap := ctx.varMap
+          let mut hadUnprom := false
+          for (cfv, cvid, pfv, _, wU, _) in (← get).oprojInScope do
+            if pfv == x && wU && ctx.incdProjFVars.contains cfv &&
+                !ctx.incdFVars.contains cfv && liveInK.contains cfv then
+              let (cleanVid, uw) ← mkUnpromoteCall cvid (ctx.nonDownVars.contains cfv)
+              unpromWraps := unpromWraps ∘ uw
+              nextVarMap := nextVarMap.insert cfv cleanVid
+              hadUnprom := true
+          if hadUnprom then
+            modify fun st => { st with
+              oprojInScope := st.oprojInScope.filter fun (_, _, pfv, _, _, _) => pfv != x }
+          let ctx' := { ctx with varMap := nextVarMap }
+          return .dec xid n p (unpromWraps (← go ctx' k))
+        else
+          go ctx k
+
+      | .del x k =>
+        let xid := ctx.varMap.getD x 0
+        if (← get).objVars.contains xid then
+          let liveInK := codeFreeUses {} k
+          let mut promoteCvids : Array Nat := #[]
+          for (cfv, cvid, p, _, _, _) in (← get).oprojInScope do
+            if p == x && liveInK.contains cfv && !hasIncIn cfv k &&
+                !ctx.incdProjFVars.contains cfv && !promoteCvids.contains cvid then
+              promoteCvids := promoteCvids.push cvid
+          let ctx' := { ctx with droppedResetTokens := ctx.droppedResetTokens.insert xid }
+          let k' ← go ctx' k
+          if !promoteCvids.isEmpty then
+            let mut out : PreCode := .dec xid 1 false k'
+            for cvid in promoteCvids do
+              out := .inc cvid 1 false out
+            return out
+          else
+            return .del xid k'
+        else
+          go ctx k
+
+    -- Fix `jp` `varMap` registration inside `go` by wrapping `jp` binding:
+    let initCtx : ScopeCtx := {
+      closedStrs
+      nonDownVars
+      claimTracked
+      uniqUsed
+      retTyNode? := retNode?
+      borrowedFVars
+      persistentFVars := {}
+      uniqueHintFVars
+      varMap
+    }
+    let preBody ← go initCtx body
+    let preCallees ← liftM (m := IO) calleesBox.get
+    return (preParams, retNode?, preBody, preCallees, trackedCount)
+
+  let ((preParams, retNode?, preBody, preCallees, trackedCount), st) ← action.run {}
+  let mut uf := st.uf
+
+  -- Congruence-closure fixpoint on `uf.slotMap` so unified parent nodes recursively unify child slot nodes:
+  let mut slotCongChanged := true
+  while slotCongChanged do
+    slotCongChanged := false
+    let mut seenSlots : Std.HashMap (Nat × Nat) Nat := {}
+    for ((n, slot), (child, _)) in uf.slotMap do
+      let r := ufFind uf n
+      let cr := ufFind uf child
+      match seenSlots[(r, slot)]? with
+      | some prevCr =>
+        let rPrev := ufFind uf prevCr
+        if rPrev != cr then
+          uf := ufUnion uf rPrev cr
+          slotCongChanged := true
+      | none =>
+        seenSlots := seenSlots.insert (r, slot) cr
+
+  -- Propagate `nonDownNodes`, `closureNodes`, `structNodes`, `maxBytes`, and `slotMap` to canonical UF roots:
+  let canonRoot (n : Nat) : Nat := ufFind uf n
+  let mut finalNonDown : Std.HashSet Nat := {}
+  for n in uf.nonDownNodes do
+    finalNonDown := finalNonDown.insert (canonRoot n)
+  let mut finalStruct : Std.HashSet Nat := {}
+  for n in uf.structNodes do
+    finalStruct := finalStruct.insert (canonRoot n)
+  let mut rootSlots : Std.HashMap (Nat × Nat) (Nat × Bool) := {}
+  let mut rootMaxSlot : Std.HashMap Nat Nat := {}
+  for ((n, slot), (child, reqU)) in uf.slotMap do
+    let r := canonRoot n
+    let cr := canonRoot child
+    finalStruct := finalStruct.insert r
+    rootMaxSlot := rootMaxSlot.insert r (Nat.max (rootMaxSlot.getD r 0) (slot + 1))
+    let prevU := (rootSlots[(r, slot)]?.map (·.2)).getD false
+    rootSlots := rootSlots.insert (r, slot) (cr, prevU || reqU)
+  let mut rootClos : Std.HashSet Nat := {}
+  for n in uf.closureNodes do
+    let r := canonRoot n
+    if !finalStruct.contains r then
+      rootClos := rootClos.insert r
+  let mut rootBytes : Std.HashMap Nat Nat := {}
+  for (n, b) in uf.maxBytes do
+    let r := canonRoot n
+    rootBytes := rootBytes.insert r (Nat.max (rootBytes.getD r 8) b)
+  -- Also ensure every non-closure object root has a layout entry:
+  for v in st.objVars do
+    let r := canonRoot v
+    if !rootClos.contains r then
+      finalStruct := finalStruct.insert r
+  if let some rn := retNode? then
+    let r := canonRoot rn
+    if !rootClos.contains r then
+      finalStruct := finalStruct.insert r
+
+  let typeNameOfRoot (r : Nat) : String :=
+    if finalNonDown.contains r then s!"nd_ty_{r}"
+    else if !finalStruct.contains r then s!"clos_ty_{r}"
+    else s!"ty_{r}"
+
+  let tagOfNode? : Option Nat → Verification.TypeTag
+    | none => .scalar
+    | some n => .obj (typeNameOfRoot (canonRoot n))
+
+  -- Build `LayoutEnv` for all `finalStruct` roots:
+  let mut layoutsMap : Std.HashMap Nat Verification.CtorLayout := {}
+  for r in finalStruct do
+    let numFields := rootMaxSlot.getD r 0
+    let numBytes := rootBytes.getD r 8
+    let mut fields : List (Verification.TypeTag × Verification.ParamOwn) := []
+    for s in 0...numFields do
+      let (childRoot, reqU) := match rootSlots[(r, s)]? with
+        | some (c, u) => (canonRoot c, u)
+        | none => (r, false)
+      fields := fields ++ [(.obj (typeNameOfRoot childRoot), if reqU then .unique else .shared)]
+    layoutsMap := layoutsMap.insert r { fields, numBytes }
+
+  let layouts : Verification.LayoutEnv :=
+    layoutsMap.fold (init := []) fun acc r l => (typeNameOfRoot r, l) :: acc
+
+  -- Lift all persistent zero-arity object constants (`globalConsts`) to synthetic borrowed entry
+  -- params (`own := .borrowed, lends := false`): un-`inc`'d reads have `owners = 0` (no leak),
+  -- `inc[persistent]` adds owned shared references that join cleanly with non-persistent variables,
+  -- and `claim%` or direct mutation still triggers `E0004` via `o.borrowed == true`.
+  let mut extraBorrowedParams : List Verification.Param := []
+  let mut liftedGlobalSeen : Std.HashSet Nat := {}
+  for (gvid, gnode) in st.globalConsts do
+    unless liftedGlobalSeen.contains gvid do
+      liftedGlobalSeen := liftedGlobalSeen.insert gvid
+      let r := canonRoot gnode
+      extraBorrowedParams := extraBorrowedParams ++ [{
+        id := gvid + 500000
+        ty := .obj (typeNameOfRoot r)
+        own := .borrowed
+        lends := false
+      }]
+
+  -- Provide per-struct-root zero-arg dummy constructors (`resultOwn := .unique`) for `.erased` /
+  -- tagged-scalar padding slots, plus `.shared` extractors for dismantled non-`@*` fields:
+  let mut dummyCallees : List Verification.FnDecl := []
+  for r in finalStruct do
+    dummyCallees := dummyCallees ++ [
+      { name := s!"__mk_dummy_{r}"
+        params := []
+        resultOwn := .unique
+        resultTy := .obj (typeNameOfRoot r)
+        body := .unreach },
+      { name := s!"__mk_shared_{r}"
+        params := []
+        resultOwn := .shared
+        resultTy := .obj (typeNameOfRoot r)
+        body := .unreach }
+    ]
+  for r in rootClos do
+    dummyCallees := dummyCallees ++ [{
+      name := s!"__mk_shared_{r}"
+      params := []
+      resultOwn := .shared
+      resultTy := .obj (typeNameOfRoot r)
+      body := .unreach
+    }]
+
+  -- Materialize `PreCode → RawLCNFCode`, padding `ctor`/`reuse` up to `layout.fields.length`:
+  let nextPadRef ← IO.mkRef (st.nextVarId + 600000)
+  let padCtorArgs (r : Nat) (args : List Verification.Arg) :
+      IO (List Verification.Arg × (RawLCNFCode → RawLCNFCode)) := do
+    let some layout := layoutsMap[r]? | return (args, id)
+    if args.length >= layout.fields.length then
+      return (args.take layout.fields.length, id)
+    let mut outArgs := args
+    let mut wrap : RawLCNFCode → RawLCNFCode := id
+    for s in args.length...layout.fields.length do
+      let (fty, _) := layout.fields[s]!
+      let .obj ftname := fty | continue
+      let childRoot := match rootSlots[(r, s)]? with | some (c, _) => canonRoot c | none => r
+      let padId ← nextPadRef.modifyGet fun n => (n, n + 1)
+      let stubN := s!"__mk_dummy_{childRoot}"
+      wrap := wrap ∘ (fun k => .letDecl padId .unique (.obj ftname) (.fap stubN []) k)
+      outArgs := outArgs ++ [.var padId]
+    return (outArgs, wrap)
+
+  let rec materializeCode (pc : PreCode) : IO RawLCNFCode := do
+    match pc with
+    | .letDecl x own tyN? val k =>
+      let k' ← materializeCode k
+      let ty := tagOfNode? tyN?
+      match val with
+      | .litNat n => return .letDecl x own .scalar (.litNat n) k'
+      | .copy src => return .letDecl x own ty (.fvarCopy src) k'
+      | .binOp op l r => return .letDecl x own .scalar (.scalarBinOp op l r) k'
+      | .globalConst node =>
+        let r := canonRoot node
+        return .letDecl x .shared (.obj (typeNameOfRoot r)) (.fvarCopy (x + 500000)) k'
+      | .dummyObj node =>
+        let r := canonRoot node
+        let tname := typeNameOfRoot r
+        return .letDecl x .unique (.obj tname) (.fap s!"__mk_dummy_{r}" []) k'
+      | .dummySharedObj node =>
+        let r := canonRoot node
+        let tname := typeNameOfRoot r
+        return .letDecl x .shared (.obj tname) (.fap s!"__mk_shared_{r}" []) k'
+      | .ctor node cidx args =>
+        let r := canonRoot node
+        let tname := typeNameOfRoot r
+        let nb := match layoutsMap[r]? with | some l => l.numBytes | none => 8
+        let noUniqFields := match layoutsMap[r]? with
+          | some l => l.fields.all (fun (_, fown) => fown != .unique)
+          | none => true
+        let effOwn : Verification.ParamOwn := if own == .unique || noUniqFields then .unique else .shared
+        let (pargs, wrap) ← padCtorArgs r args
+        return wrap (.letDecl x effOwn (.obj tname) (.ctor tname cidx pargs (List.replicate nb 0)) k')
+      | .oproj slot src => return .letDecl x own ty (.oproj slot src) k'
+      | .sproj off src => return .letDecl x own .scalar (.sproj off src) k'
+      | .isShared src => return .letDecl x own .scalar (.isShared src) k'
+      | .reset n src => return .letDecl x own ty (.reset n src) k'
+      | .reuse tok node cidx args =>
+        let r := canonRoot node
+        let tname := typeNameOfRoot r
+        let nb := match layoutsMap[r]? with | some l => l.numBytes | none => 8
+        let (pargs, wrap) ← padCtorArgs r args
+        return wrap (.letDecl x own (.obj tname) (.reuse tok tname cidx pargs (List.replicate nb 0)) k')
+      | .pap fn args => return .letDecl x own ty (.pap fn args) k'
+      | .call fn args => return .letDecl x own ty (.fap fn args) k'
+    | .jpDecl j ps body k =>
+      let mps : List Verification.Param := ps.map fun (pid, tn?, pown) =>
+        { id := pid, ty := tagOfNode? tn?, own := pown, lends := false }
+      return .jpDecl j mps (← materializeCode body) (← materializeCode k)
+    | .jmp j args => return .jmp j args
+    | .cases discr alts =>
+      let rec matAlts : List PreAlt → IO RawLCNFAlts
+        | [] => return .nil
+        | .ctorAlt cidx c :: rest => return .cons (.ctorAlt cidx (← materializeCode c)) (← matAlts rest)
+        | .defaultAlt c :: rest => return .cons (.defaultAlt (← materializeCode c)) (← matAlts rest)
+      return .cases discr (← matAlts alts)
+    | .ret x => return .returnVar x
+    | .unreach => return .unreach
+    | .oset x s y k => return .oset x s y (← materializeCode k)
+    | .sset x b y k => return .sset x b y (← materializeCode k)
+    | .setTag x c k => return .setTag x c (← materializeCode k)
+    | .inc x n p k => return .inc x n p (← materializeCode k)
+    | .dec x n p k => return .dec x n p (← materializeCode k)
+    | .del x k => return .del x (← materializeCode k)
+
+  let rawBody ← liftM (m := IO) (materializeCode preBody)
+
+  let formalParams : List Verification.Param :=
+    (preParams.map fun (pid, tn?, pown) =>
+      { id := pid, ty := tagOfNode? tn?, own := pown, lends := false }) ++ extraBorrowedParams
+
+  let rawDecl : RawLCNFDecl := {
+    name := d.name.toString
+    params := formalParams
+    resultOwn := if retNode?.isSome && d.resultOwn == .unique then .unique else .shared
+    resultTy := tagOfNode? retNode?
+    body := rawBody
+  }
+  let fn := translateRawLCNFDecl rawDecl
+
+  let calleeDecls : List Verification.FnDecl :=
+    (preCallees.toList.map fun pc => {
+      name := pc.name
+      params := pc.params.map fun (pid, tn?, pown, plends) =>
+        { id := pid, ty := tagOfNode? tn?, own := pown, lends := plends }
+      resultOwn := pc.resultOwn
+      resultTy := tagOfNode? pc.resultTyNode?
+      body := .unreach
+    }) ++ dummyCallees
+
+  let nonDownPred : Verification.TypeTag → Bool
+    | .scalar => false
+    | .obj s => s.startsWith "nd_ty_"
+
+  return {
+    isNonDowngradeable := nonDownPred
+    layouts
+    prog := calleeDecls ++ [fn]
+    fn
+    varNames := st.varNames
+    trackedCount
+  }
+
+/-! ## Diagnostic Formatting from `Verification.OwnershipError` -/
+
+private def errCodeStr : Verification.ErrCode → String
+  | .E0001 => "E0001"
+  | .E0002 => "E0002"
+  | .E0003 => "E0003"
+  | .E0004 => "E0004"
+  | .E0005 => "E0005"
+  | .E0006 => "E0006"
+  | .E0007 => "E0007"
+  | .E0008 => "E0008"
+  | .ELayout => "ELayout"
+
+private def formatOwnershipError (root : Name) (varNames : Std.HashMap Nat Name)
+    (e : Verification.OwnershipError) : String :=
+  let vname := (varNames[e.site]?).getD `_
+  let code := errCodeStr e.code
+  let detail := match e.code with
+    | .E0001 => s!"`{vname}` is used after it was moved"
+    | .E0002 => s!"`{vname}` is used or freed after it was freed, or dropped without an owned reference"
+    | .E0003 => s!"`{vname}` violates uniqueness or aliasing exclusivity (`@*`)"
+    | .E0004 => s!"cannot mutate, claim, or consume borrowed or persistent handle `{vname}`"
+    | .E0005 => s!"borrowed, reset-token, or non-downgradeable handle `{vname}` escapes illegally"
+    | .E0006 => s!"cannot mutate, consume, or free handle while `{vname}` is still borrowed"
+    | .E0007 => s!"`{vname}` is neither returned, passed on nor freed on some path"
+    | .E0008 => s!"`{vname}` has conflicting ownership or lifecycle state across a control-flow merge"
+    | .ELayout => s!"internal ownership layout mismatch at `{vname}`"
+  s!"ownership [{code}]: in `{root}`, {detail}"
+
+/--
+Check one declaration by translating it to `Verification.FnDecl` and executing the kernel-proved
+pure `Verification.checkFnDecl` directly.
+-/
 def checkDecl (d : Decl .impure) (forceTrack : Bool := false)
     (closedStrs : Std.HashMap Name String := {}) :
     CompilerM (Array String × Nat × Nat) := do
   if isBoxedName d.name then return (#[], 0, 0)
   let .code body := d.value | return (#[], 0, 0)
-  let nonDowngradeableVars ← collectNonDowngradeableVars d body
+  let nonDownVars ← collectNonDowngradeableVars d body
   let claimTracked := collectClaimTracked body
   let hasTracked :=
-    forceTrack || !nonDowngradeableVars.isEmpty || !claimTracked.isEmpty ||
+    forceTrack || !nonDownVars.isEmpty || !claimTracked.isEmpty ||
     d.resultOwn == .unique || d.params.any (·.isUnique) || codeHasUniqueOrReset body
   unless hasTracked do return (#[], 0, 0)
-  let mut st : St := {}
-  let mut trackedCount := nonDowngradeableVars.size
-  for p in d.params do
-    let nd := nonDowngradeableVars.contains p.fvarId
-    if p.isUnique || nd then
-      trackedCount := trackedCount + 1
-      st := st.newObj p.fvarId {
-        name := p.binderName
-        nonDowngradeable := nd
-        isUnique := !p.borrow
-        borrowed := p.borrow
-        owners := if p.borrow then .exact 0 else .exact 1
-        life := .live
-      }
-    else if p.borrow && p.type.isPossibleRef then
-      trackedCount := trackedCount + 1
-      st := st.newObj p.fvarId {
-        name := p.binderName
-        nonDowngradeable := false
-        isUnique := false
-        borrowed := true
-        owners := .exact 0
-        life := .live
-      }
-    else if claimTracked.contains p.fvarId && p.type.isPossibleRef then
-      trackedCount := trackedCount + 1
-      st := st.newObj p.fvarId {
-        name := p.binderName
-        nonDowngradeable := false
-        isUnique := false
-        fromClaimSeed := true
-        owners := .exact 1
-        life := .live
-      }
-  let (lbody, _) := computeLiveness {} body
-  let ctx : Ctx := {
-    root := d.name
-    resultUnique := d.resultOwn == .unique
-    nonDowngradeableVars
-    claimTracked
-    closedStrs
-    trackBorrows := true
-  }
-  let (_, out) ← (evalCode st lbody).run ctx |>.run {}
-  return (out.errors, trackedCount, out.steps)
+  let tr ← translateToCore d closedStrs
+  let coreErrs := Verification.checkFnDecl tr.isNonDowngradeable tr.layouts tr.prog tr.fn false
+  let mut msgs : Array String := #[]
+  for e in coreErrs do
+    let m := formatOwnershipError d.name tr.varNames e
+    unless msgs.contains m do
+      msgs := msgs.push m
+  return (msgs, tr.trackedCount, coreErrs.length)
 
 /-! ## Test Fault Injection (`compiler.ownership.testFault`) -/
 
@@ -1849,7 +2489,7 @@ where
       if !(← get) then
         set true
         let papDecl ← mkLetDecl (← mkFreshBinderName `_papFault) ImpureType.object (.pap fnName #[.fvar target])
-        return .let papDecl (.return papDecl.fvarId)
+        return .let papDecl (.dec papDecl.fvarId 1 true false none (.unreach d.type))
       return c
     | .let _ k | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k
     | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k =>
@@ -1890,7 +2530,7 @@ where
       if kind == "dropdec" then
         if ← hit x then return k
       if kind == "dupdec" then
-        if ← hit x then return .del x c
+        if ← hit x then return .dec x 1 false false none c
       return c.updateCont! (← go k)
     | .let ld k =>
       if kind == "useaftermove" then

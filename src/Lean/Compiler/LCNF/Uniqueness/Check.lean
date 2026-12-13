@@ -847,11 +847,32 @@ def resetFailedDecls : CoreM Unit :=
 def markFailedDecl (declName : Name) : CoreM Unit :=
   modifyEnv (failedDeclsExt.modifyState · (·.insert declName))
 
-def isFailedDecl (env : Environment) (declName : Name) : Bool :=
+private def extractAtSpecCaller? (declName : Name) : Option Name :=
+  let comps := declName.components
+  let rec afterAt : List Name → Option (List Name)
+    | [] => none
+    | .str .anonymous "_at_" :: rest => some rest
+    | _ :: rest => afterAt rest
+  match afterAt comps with
+  | none => none
+  | some rest =>
+    let callerComps := rest.takeWhile fun
+      | .str .anonymous seg => !seg.startsWith "spec_"
+      | _ => true
+    if callerComps.isEmpty || callerComps.length == rest.length then none
+    else some (callerComps.foldl (init := Name.anonymous) fun p c => p ++ c)
+
+partial def isFailedDecl (env : Environment) (declName : Name) : Bool :=
   let s := failedDeclsExt.getState env
   if s.contains declName then true
+  else if (extractAtSpecCaller? declName).any s.contains then true
   else match declName with
-    | .str p "_redArg" | .str p "_boxed" => s.contains p
+    | .str p seg =>
+      if seg == "_redArg" || seg == "_boxed" || seg == "_impl" ||
+         seg.startsWith "_lam_" || seg.startsWith "_jp_" || seg.startsWith "_closed_" then
+        isFailedDecl env p
+      else false
+    | .num p _ => isFailedDecl env p
     | _ => false
 
 /-- Ownership facts gathered by `checkBatch` for stamping onto the batch's LCNF declarations. -/

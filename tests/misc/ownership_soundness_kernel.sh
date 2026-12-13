@@ -8,5 +8,9 @@ LEAN_PATH="$TMPD:$LIB" run lean --root="$SRC_DIR" -DwarningAsError=true \
   -o "$TMPD/Lean/Compiler/LCNF/Verification/ImpureSemantics.olean"
 
 LEAN_PATH="$TMPD:$LIB" run lean --root="$SRC_DIR" -DwarningAsError=true \
+  "$SRC_DIR/Lean/Compiler/LCNF/Verification/OwnershipCore.lean" \
+  -o "$TMPD/Lean/Compiler/LCNF/Verification/OwnershipCore.olean"
+
+LEAN_PATH="$TMPD:$LIB" run lean --root="$SRC_DIR" -DwarningAsError=true \
   "$SRC_DIR/Lean/Compiler/LCNF/Verification/OwnershipSoundness.lean" \
   -o "$TMPD/Lean/Compiler/LCNF/Verification/OwnershipSoundness.olean"

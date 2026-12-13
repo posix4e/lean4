@@ -6,15 +6,20 @@ import Lean.Compiler.LCNF.Verification.OwnershipSoundness
 import Lean.Elab.Command
 
 /-!
-# Layer 1 Mechanized Soundness & Direct Correspondence Tests (`OwnershipSoundness`)
+# Layer 1 Mechanized Soundness & Direct Single-Checker Correspondence Tests (`OwnershipSoundness`)
 
 1. Verifies `#print axioms` (`0` `sorry`, strictly `[propext, Classical.choice, Quot.sound]`) across
    `ownership_check_sound`, `ownership_check_memory_safe`, `ownership_check_total_safety`, positive
    execution proofs, and negative-control theorems `neg_control_E0001`–`neg_control_E0008`.
-2. Translates real compiled `Lean.Compiler.LCNF.Decl .impure` declarations (both clean and
-   fault-mutated via `Ownership.mutate`) through `RawLCNFDecl → translateRawLCNFDecl` and verifies
-   direct diagnostic correspondence between `Lean.Compiler.LCNF.Ownership.checkDecl` and
-   `Lean.Compiler.LCNF.Verification.checkFnDecl`, plus execution on `ImpureSemantics.stepsN`.
+2. Exercises real compiled `Lean.Compiler.LCNF.Decl .impure` declarations (clean, `reset`/`reuse`/
+   `isShared`/`oset`/`del`, indirect `.fvar` closure calls, and all `Ownership.mutate` fault
+   injections including `papcapture` and `osetborrow`) through the production single-checker bridge
+   `Ownership.translateToCore` + `Verification.checkFnDecl` and `Ownership.checkDecl`, plus
+   concrete execution on `ImpureSemantics.stepsN`.
+3. Regression-tests all 4 adversarial soundness bugs (`OwnerCount.conflict` at `jp`, promoted child
+   after parent move, non-single-owner `inc 2` on projected child, and borrowed call argument live
+   across consuming `fap`), verifying rejection by both `Ownership.checkDecl` and
+   `Verification.checkFnDecl` and witnessing concrete `.stuck` execution on `ImpureSemantics.stepsN`.
 -/
 
 section AxiomAudit
@@ -123,6 +128,9 @@ open Lean Elab Command in
 #eval show CommandElabM Unit from do
   modifyEnv (Lean.Compiler.LCNF.registerNonDowngradeableType · ``CorrespLocked)
 
+@[noinline] def correspIdBox (x : UInt64) : @* CorrespBox :=
+  { a := x, b := x }
+
 @[noinline] def correspAlloc (x : UInt64) : @* CorrespBox :=
   { a := x, b := x + 1 }
 
@@ -149,227 +157,48 @@ open Lean Elab Command in
 @[noinline] def correspLockedRead (k : @* CorrespLocked) : UInt64 :=
   k.v
 
+@[noinline] def correspLockedId (k : @* CorrespLocked) : @* CorrespLocked :=
+  k
+
+@[noinline] def correspUpdatePair (flag : Bool) (p : @* CorrespPair) (x : UInt64) : @* CorrespPair :=
+  if flag then
+    { p with fst := correspAlloc x }
+  else
+    { p with snd := correspAlloc x }
+
+@[noinline] def correspIndirectApply (f : @* CorrespBox → UInt64) (b : @* CorrespBox) : UInt64 :=
+  f b
+
+@[noinline] def correspSinkPair (p : CorrespPair) : UInt64 :=
+  p.fst.a
+
+@[noinline] def correspBorrowAndConsumePair (x : @& CorrespBox) (p : @* CorrespPair) : UInt64 :=
+  x.a + p.snd.a
+
 open Lean
 open Lean.Compiler
 open Lean.Compiler.LCNF
 open Lean.Compiler.LCNF.Verification
 
-private def mapOwn : LCNF.Ownership → Verification.ParamOwn
-  | .shared => .shared
-  | .borrowed => .borrowed
-  | .unique => .unique
-
-private def correspLayouts : Verification.LayoutEnv :=
-  [ ("CorrespTest.CorrespBox",    { fields := [], numBytes := 16 })
-  , ("CorrespondenceTest.CorrespBox",    { fields := [], numBytes := 16 })
-  , ("CorrespondenceTest.CorrespPair",   { fields := [(.obj "CorrespondenceTest.CorrespBox", .unique), (.obj "CorrespondenceTest.CorrespBox", .unique)], numBytes := 0 })
-  , ("CorrespondenceTest.CorrespLocked", { fields := [], numBytes := 16 }) ]
-
-private def monoExprToTypeTag (e : Expr) : Verification.TypeTag :=
-  match e.consumeMData.getAppFn.consumeMData with
-  | .const n _ =>
-    if n == ``CorrespBox || n == ``CorrespPair || n == ``CorrespLocked then
-      .obj n.toString
-    else
-      .scalar
-  | _ => .scalar
-
-private structure BridgeSt where
-  nextId : Nat := 1
-  ids : Std.HashMap FVarId Nat := {}
-  varTys : Std.HashMap FVarId Verification.TypeTag := {}
-  isSharedVars : FVarIdSet := {}
-
-private abbrev BridgeM := StateRefT BridgeSt CompilerM
-
-private def idOf (x : FVarId) : BridgeM Nat := do
-  if let some n := (← get).ids[x]? then return n
-  let st ← get
-  let n := st.nextId
-  set { st with nextId := n + 1, ids := st.ids.insert x n }
-  return n
-
-private def translateArg (a : LCNF.Arg .impure) : BridgeM Verification.Arg := do
-  match a with
-  | .fvar x => return .var (← idOf x)
-  | .erased => return .erased
-
-private def inferCallRetTag (env : Environment) (fn : Name) : CompilerM Verification.TypeTag := do
-  let baseFn := if isBoxedName fn then fn.getPrefix else fn
-  if let some md ← getMonoDecl? baseFn then
-    return monoExprToTypeTag md.type.getForallBody
-  if let some info := env.find? baseFn then
-    return monoExprToTypeTag info.type.getForallBody
-  return .scalar
-
-private def isRefImpureTy (ty : Expr) : Bool :=
-  ty == ImpureType.object || ty == ImpureType.tobject
-
-private partial def translateCode (code : LCNF.Code .impure) : BridgeM RawLCNFCode := do
-  let env ← getEnv
-  match code with
-  | .let ld k =>
-    let xid ← idOf ld.fvarId
-    let own := mapOwn ld.own
-    let (ty, rhs) ← match ld.value with
-      | .lit (.uint64 v) => pure (.scalar, RawLCNFLetValue.litNat v.toNat)
-      | .lit (.uint32 v) => pure (.scalar, RawLCNFLetValue.litNat v.toNat)
-      | .lit (.uint16 v) => pure (.scalar, RawLCNFLetValue.litNat v.toNat)
-      | .lit (.uint8 v)  => pure (.scalar, RawLCNFLetValue.litNat v.toNat)
-      | .lit (.usize v)  => pure (.scalar, RawLCNFLetValue.litNat v.toNat)
-      | .lit (.nat v)    => pure (.scalar, RawLCNFLetValue.litNat v)
-      | .lit _           => pure (.scalar, RawLCNFLetValue.litNat 0)
-      | .erased          => pure (.scalar, RawLCNFLetValue.litNat 0)
-      | .sproj slot off y =>
-        pure (.scalar, RawLCNFLetValue.sproj (slot * 8 + off) (← idOf y))
-      | .uproj slot y =>
-        pure (.scalar, RawLCNFLetValue.sproj (slot * 8) (← idOf y))
-      | .oproj slot y =>
-        let pty := ((← get).varTys[y]?).getD (.obj "CorrespondenceTest.CorrespPair")
-        let cty := match pty with
-          | .obj pname =>
-            match lookupLayout correspLayouts pname >>= (·.fields[slot]?) with
-            | some (ft, _) => ft
-            | none => .obj "CorrespondenceTest.CorrespBox"
-          | .scalar => .obj "CorrespondenceTest.CorrespBox"
-        pure (cty, RawLCNFLetValue.oproj slot (← idOf y))
-      | .isShared y =>
-        modify fun s => { s with isSharedVars := s.isSharedVars.insert ld.fvarId }
-        pure (.scalar, RawLCNFLetValue.isShared (← idOf y))
-      | .ctor info args =>
-        let tname := info.name.getPrefix.toString
-        let nargs ← args.toList.mapM translateArg
-        let nbytes := match lookupLayout correspLayouts tname with
-          | some l => l.numBytes
-          | none => info.ssize
-        pure (.obj tname, RawLCNFLetValue.ctor tname info.cidx nargs (List.replicate nbytes 0))
-      | .reset n y =>
-        let yty := ((← get).varTys[y]?).getD (.obj "CorrespondenceTest.CorrespBox")
-        pure (yty, RawLCNFLetValue.reset n (← idOf y))
-      | .reuse tok info _ args =>
-        let tname := info.name.getPrefix.toString
-        let nargs ← args.toList.mapM translateArg
-        let nbytes := match lookupLayout correspLayouts tname with
-          | some l => l.numBytes
-          | none => info.ssize
-        pure (.obj tname, RawLCNFLetValue.reuse (← idOf tok) tname info.cidx nargs (List.replicate nbytes 0))
-      | .pap fn args =>
-        let nargs ← args.toList.mapM translateArg
-        pure (.obj "closure", RawLCNFLetValue.pap fn.toString nargs)
-      | .fap fn args =>
-        let nargs ← args.toList.mapM translateArg
-        if fn == ``UInt64.add && nargs.length == 2 then
-          pure (.scalar, RawLCNFLetValue.scalarBinOp .add nargs[0]! nargs[1]!)
-        else if fn == ``UInt64.sub && nargs.length == 2 then
-          pure (.scalar, RawLCNFLetValue.scalarBinOp .sub nargs[0]! nargs[1]!)
-        else if fn == ``UInt64.xor && nargs.length == 2 then
-          pure (.scalar, RawLCNFLetValue.scalarBinOp .xor nargs[0]! nargs[1]!)
-        else
-          let rty ← inferCallRetTag env fn
-          pure (rty, RawLCNFLetValue.fap fn.toString nargs)
-      | .box _ y | .unbox y =>
-        let yty := ((← get).varTys[y]?).getD .scalar
-        pure (yty, RawLCNFLetValue.fvarCopy (← idOf y))
-      | .fvar g _ =>
-        let gty := ((← get).varTys[g]?).getD .scalar
-        pure (gty, RawLCNFLetValue.fvarCopy (← idOf g))
-    modify fun s => { s with varTys := s.varTys.insert ld.fvarId ty }
-    return .letDecl xid own ty rhs (← translateCode k)
-  | .jp jd k =>
-    let jid ← idOf jd.fvarId
-    let mut ps : List Verification.Param := []
-    for p in jd.params do
-      let pid ← idOf p.fvarId
-      let pty := if isRefImpureTy p.type then Verification.TypeTag.obj "CorrespondenceTest.CorrespBox" else .scalar
-      modify fun s => { s with varTys := s.varTys.insert p.fvarId pty }
-      let vp : Verification.Param := { id := pid, ty := pty, own := mapOwn p.own }
-      ps := ps ++ [vp]
-    let val' ← translateCode jd.value
-    let k' ← translateCode k
-    return .jpDecl jid ps val' k'
-  | .jmp j args =>
-    return .jmp (← idOf j) (← args.toList.mapM translateArg)
-  | .cases cs =>
-    let did ← idOf cs.discr
-    let isSharedDiscr := (← get).isSharedVars.contains cs.discr
-    let rec buildAlts (idx : Nat) (alts : List (LCNF.Alt .impure)) : BridgeM RawLCNFAlts := do
-      match alts with
-      | [] => return .nil
-      | [last] =>
-        match last with
-        | .default body => return .cons (.defaultAlt (← translateCode body)) .nil
-        | .ctorAlt info body =>
-          if isSharedDiscr then
-            return .cons (.ctorAlt info.cidx (← translateCode body)) .nil
-          else
-            return .cons (.defaultAlt (← translateCode body)) .nil
-      | a :: rest =>
-        let head ← match a with
-          | .ctorAlt info body => pure (RawLCNFAlt.ctorAlt info.cidx (← translateCode body))
-          | .default body => pure (RawLCNFAlt.defaultAlt (← translateCode body))
-        return .cons head (← buildAlts (idx + 1) rest)
-    return .cases did (← buildAlts 0 cs.alts.toList)
-  | .return x => return .returnVar (← idOf x)
-  | .unreach _ => return .unreach
-  | .oset x i y k => return .oset (← idOf x) i (← translateArg y) (← translateCode k)
-  | .sset x slot off y _ k => return .sset (← idOf x) (slot * 8 + off) (← idOf y) (← translateCode k)
-  | .uset x slot y k => return .sset (← idOf x) (slot * 8) (← idOf y) (← translateCode k)
-  | .setTag x cidx k => return .setTag (← idOf x) cidx (← translateCode k)
-  | .inc x n _ p k => return .inc (← idOf x) n p (← translateCode k)
-  | .dec x n _ p _ k => return .dec (← idOf x) n p (← translateCode k)
-  | .del x k => return .del (← idOf x) (← translateCode k)
-
-private def translateImpureDecl (d : LCNF.Decl .impure) (retTypeOverride? : Option Verification.TypeTag := none) :
-    CompilerM FnDecl := do
-  let mono? ← getMonoDecl? d.name
-  let action : BridgeM RawLCNFDecl := do
-    let mut ps : List Verification.Param := []
-    for h : i in *...d.params.size do
-      let p := d.params[i]
-      let pid ← idOf p.fvarId
-      let pty := match mono? >>= (·.params[i]?) with
-        | some mp => if isRefImpureTy p.type then monoExprToTypeTag mp.type else .scalar
-        | none => if isRefImpureTy p.type then Verification.TypeTag.obj "CorrespondenceTest.CorrespBox" else .scalar
-      modify fun s => { s with varTys := s.varTys.insert p.fvarId pty }
-      let vp : Verification.Param := { id := pid, ty := pty, own := mapOwn p.own }
-      ps := ps ++ [vp]
-    let resTy := match retTypeOverride? with
-      | some t => t
-      | none =>
-        match mono? with
-        | some md => if isRefImpureTy d.type then monoExprToTypeTag md.type.getForallBody else .scalar
-        | none => if isRefImpureTy d.type then Verification.TypeTag.obj "CorrespondenceTest.CorrespBox" else .scalar
-    let .code body := d.value | throwError "expected code"
-    let rawBody ← translateCode body
-    return {
-      name := d.name.toString
-      params := ps
-      resultOwn := mapOwn d.resultOwn
-      resultTy := resTy
-      body := rawBody
-    }
-  let (raw, _) ← action.run {}
-  return translateRawLCNFDecl raw
-
 private def hasErrCode (errs : Array String) (code : String) : Bool :=
   errs.any fun s => (s.splitOn s!"[{code}]").length > 1
 
-private def bridgeNonDowngrade (env : Environment) : Verification.TypeTag → Bool
-  | .scalar => false
-  | .obj s =>
-    if s == "CorrespondenceTest.CorrespLocked" then
-      LCNF.isNonDowngradeable env ``CorrespLocked
-    else
-      false
+private def boolFalseCtor : CtorInfo :=
+  { name := ``Bool.false, cidx := 0, size := 0, usize := 0, ssize := 0 }
+
+private def boolTrueCtor : CtorInfo :=
+  { name := ``Bool.true, cidx := 1, size := 0, usize := 0, ssize := 0 }
+
+private def boxCtorInfo : CtorInfo :=
+  { name := ``CorrespBox.mk, cidx := 0, size := 0, usize := 0, ssize := 16 }
 
 #eval show CoreM Unit from do
-  let env ← getEnv
-  let nonDown := bridgeNonDowngrade env
   let loadDecl (n : Name) : CoreM (LCNF.Decl .impure) := do
     let some d ← getLocalImpureDecl? n
       | throwError m!"missing compiled impure decl {n}"
     return d
 
+  let dIdBox ← loadDecl ``correspIdBox
   let dAlloc ← loadDecl ``correspAlloc
   let dConsume ← loadDecl ``correspConsume
   let dBump ← loadDecl ``correspBump
@@ -378,39 +207,123 @@ private def bridgeNonDowngrade (env : Environment) : Verification.TypeTag → Bo
   let dBranch ← loadDecl ``correspBranchUse
   let dMerge ← loadDecl ``correspMergeAfterIf
   let dLocked ← loadDecl ``correspLockedRead
+  let dLockedId ← loadDecl ``correspLockedId
+  let dUpdatePair ← loadDecl ``correspUpdatePair
+  let dIndirect ← loadDecl ``correspIndirectApply
+  let dSinkPair ← loadDecl ``correspSinkPair
+  let dBorrowConsume ← loadDecl ``correspBorrowAndConsumePair
 
   CompilerM.run (phase := .impure) do
-    let checkBothClean (d : LCNF.Decl .impure) (prog : Prog) : CompilerM FnDecl := do
+    let checkBothClean (d : LCNF.Decl .impure) : CompilerM Ownership.TranslatedDecl := do
       let d ← d.internalize
       let (realErrs, _, _) ← Ownership.checkDecl d (forceTrack := true)
       unless realErrs.isEmpty do
         throwError m!"Ownership.checkDecl unexpectedly rejected {d.name}: {realErrs}"
-      let fn ← translateImpureDecl d
-      let verifErrs := Verification.checkFnDecl nonDown correspLayouts (prog ++ [fn]) fn
+      let tr ← Ownership.translateToCore d
+      let verifErrs := Verification.checkFnDecl tr.isNonDowngradeable tr.layouts tr.prog tr.fn false
       unless verifErrs.isEmpty do
         throwError m!"Verification.checkFnDecl unexpectedly rejected {d.name}: {repr verifErrs}"
-      return fn
+      return tr
 
-    -- 1. Clean correspondence across all 7 compiled functions:
-    let fnAlloc ← checkBothClean dAlloc []
-    let fnConsume ← checkBothClean dConsume []
-    let fnBump ← checkBothClean dBump [fnAlloc]
-    let _ ← checkBothClean dBorrow []
-    let _ ← checkBothClean dTakeFst [fnConsume]
-    let _ ← checkBothClean dBranch []
-    let _ ← checkBothClean dMerge []
-    let _ ← checkBothClean dLocked []
+    let checkSyntheticReject (d : LCNF.Decl .impure) (expectedStr : String)
+        (expectedCode : Verification.ErrCode) : CompilerM Ownership.TranslatedDecl := do
+      let (realErrs, _, _) ← Ownership.checkDecl d (forceTrack := true)
+      unless hasErrCode realErrs expectedStr do
+        throwError m!"expected Ownership.checkDecl [{expectedStr}] on {d.name}, got {realErrs}"
+      let tr ← Ownership.translateToCore d
+      let verifErrs := Verification.checkFnDecl tr.isNonDowngradeable tr.layouts tr.prog tr.fn false
+      unless verifErrs.any (·.code == expectedCode) do
+        throwError m!"expected Verification.checkFnDecl {repr expectedCode} on {d.name}, got {repr verifErrs}"
+      return tr
 
-    -- Concrete execution of translated `correspBump 10` on `ImpureSemantics.stepsN`:
-    let res := stepsN [fnAlloc, fnBump] 30 (mkEntryState fnBump [] [(1, .scalar 10)])
-    match res with
+    -- 1. Clean correspondence across all 13 compiled declarations (including `ExpandResetReuse`
+    --    `isShared`/`resetjp`/`reusejp`/`oset`/`del` in `correspUpdatePair` and `.fvar` indirect
+    --    application in `correspIndirectApply`):
+    let trIdBox ← checkBothClean dIdBox
+    let _ ← checkBothClean dAlloc
+    let _ ← checkBothClean dConsume
+    let _ ← checkBothClean dBump
+    let _ ← checkBothClean dBorrow
+    let _ ← checkBothClean dTakeFst
+    let _ ← checkBothClean dBranch
+    let _ ← checkBothClean dMerge
+    let _ ← checkBothClean dLocked
+    let _ ← checkBothClean dLockedId
+    let _ ← checkBothClean dUpdatePair
+    let _ ← checkBothClean dIndirect
+    let _ ← checkBothClean dSinkPair
+    let _ ← checkBothClean dBorrowConsume
+
+    -- Concrete execution of production `Ownership.translateToCore` output for `correspIdBox 10`:
+    let idParamId := trIdBox.fn.params[0]!.id
+    match stepsN trIdBox.prog 30 (mkEntryState trIdBox.fn [] [(idParamId, .scalar 10)]) with
     | .halted (.ptr (.heap _)) _ => pure ()
-    | other => throwError m!"unexpected execution result for correspBump: {repr other}"
+    | other => throwError m!"unexpected execution result for translated correspIdBox: {repr other}"
 
-    -- 2. Fault-injection correspondence (`E0001`–`E0008` + non-downgradeable hook):
+    -- 2. Direct pre-expand `LetValue.isShared` + `LetValue.reset` + `LetValue.reuse` + `Code.del`
+    --    synthetic `Decl .impure` correspondence AND concrete `ImpureSemantics.stepsN` execution:
+    do
+      let pBox : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `b, type := ImpureType.object, own := .shared }
+      let pVal : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `v, type := ImpureType.uint64, own := .shared }
+      let shDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `sh, type := ImpureType.uint8,
+          value := .isShared pBox.fvarId }
+      let tokDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `tok, type := ImpureType.object,
+          value := .reset 0 pBox.fvarId }
+      let reusedDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `reused, type := ImpureType.object,
+          value := .reuse tokDecl.fvarId boxCtorInfo false #[], own := .unique }
+      let freshDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `fresh, type := ImpureType.object,
+          value := .ctor boxCtorInfo #[], own := .unique }
+      let fastArm : LCNF.Code .impure :=
+        .let tokDecl (.let reusedDecl
+          (.sset reusedDecl.fvarId 0 0 pVal.fvarId ImpureType.uint64 (.return reusedDecl.fvarId)))
+      let slowArm : LCNF.Code .impure :=
+        .dec pBox.fvarId 1 false false none
+          (.let freshDecl
+            (.sset freshDecl.fvarId 0 0 pVal.fvarId ImpureType.uint64 (.return freshDecl.fvarId)))
+      let rawBody : LCNF.Code .impure :=
+        .let shDecl (.cases ⟨``Bool, ImpureType.object, shDecl.fvarId,
+          #[.ctorAlt boolFalseCtor fastArm, .ctorAlt boolTrueCtor slowArm]⟩)
+      let dRawReset : LCNF.Decl .impure := {
+        name := `_test_raw_reset_reuse
+        levelParams := []
+        type := ImpureType.object
+        params := #[pBox, pVal]
+        resultOwn := .unique
+        value := .code rawBody
+        inlineAttr? := none
+      }
+      let (rErrs, _, _) ← Ownership.checkDecl dRawReset (forceTrack := true)
+      unless rErrs.isEmpty do
+        throwError m!"Ownership.checkDecl unexpectedly rejected _test_raw_reset_reuse: {rErrs}"
+      let trReset ← Ownership.translateToCore dRawReset
+      let vErrs := Verification.checkFnDecl trReset.isNonDowngradeable trReset.layouts trReset.prog trReset.fn false
+      unless vErrs.isEmpty do
+        throwError m!"Verification.checkFnDecl unexpectedly rejected _test_raw_reset_reuse: {repr vErrs}"
+      let bId := trReset.fn.params[0]!.id
+      let vId := trReset.fn.params[1]!.id
+      let cellUnique : ObjCell :=
+        { alive := true, header := .heapRC 1, tag := 0, fields := [], bytes := List.replicate 16 0 }
+      let cellShared : ObjCell :=
+        { alive := true, header := .heapRC 2, tag := 0, fields := [], bytes := List.replicate 16 0 }
+      -- Exclusive (`rc = 1`) takes in-place `reset`/`reuse` fast path (reusing heap addr `0`):
+      match stepsN trReset.prog 30 (mkEntryState trReset.fn [cellUnique] [(bId, .ptr (.heap 0)), (vId, .scalar 77)]) with
+      | .halted (.ptr (.heap 0)) _ => pure ()
+      | other => throwError m!"expected fast-path in-place reuse at addr 0, got {repr other}"
+      -- Shared (`rc = 2`) takes slow path (`dec` + fresh `ctor` at heap addr `1`):
+      match stepsN trReset.prog 30 (mkEntryState trReset.fn [cellShared] [(bId, .ptr (.heap 0)), (vId, .scalar 77)]) with
+      | .halted (.ptr (.heap 1)) _ => pure ()
+      | other => throwError m!"expected slow-path fresh allocation at addr 1, got {repr other}"
+
+    -- 3. Fault-injection correspondence across all `Ownership.mutate` fault kinds (`E0001`–`E0008`
+    --    including `papcapture` and `osetborrow`):
     let checkBothReject (base : LCNF.Decl .impure) (fault : String)
-        (expectedStr : String) (expectedCode : Verification.ErrCode)
-        (prog : Prog := []) (retOverride? : Option Verification.TypeTag := none) : CompilerM Unit := do
+        (expectedStr : String) (expectedCode : Verification.ErrCode) : CompilerM Unit := do
       let d ← base.internalize
       let .code body := d.value | throwError "expected code"
       let nonDownVars ← Ownership.collectNonDowngradeableVars d body
@@ -422,19 +335,229 @@ private def bridgeNonDowngrade (env : Environment) : Verification.TypeTag → Bo
       let (realErrs, _, _) ← Ownership.checkDecl dMut (forceTrack := true)
       unless hasErrCode realErrs expectedStr do
         throwError m!"expected Ownership.checkDecl [{expectedStr}] on {d.name}/{fault}, got {realErrs}"
-      let fnMut ← translateImpureDecl dMut retOverride?
-      let verifErrs := Verification.checkFnDecl nonDown correspLayouts (prog ++ [fnMut]) fnMut
+      let trMut ← Ownership.translateToCore dMut
+      let verifErrs := Verification.checkFnDecl trMut.isNonDowngradeable trMut.layouts trMut.prog trMut.fn false
       unless verifErrs.any (·.code == expectedCode) do
         throwError m!"expected Verification.checkFnDecl {repr expectedCode} on {d.name}/{fault}, got {repr verifErrs}"
 
-    checkBothReject dTakeFst "useaftermove" "E0001" .E0001 [fnConsume]
+    checkBothReject dTakeFst "useaftermove" "E0001" .E0001
     checkBothReject dBranch "dupdec" "E0002" .E0002
     checkBothReject dConsume "rootinc" "E0003" .E0003
     checkBothReject dLocked "rootinc" "E0003" .E0003
     checkBothReject dBorrow "writeborrow" "E0004" .E0004
-    checkBothReject dBorrow "retborrow" "E0005" .E0005 [] (some (.obj "CorrespondenceTest.CorrespBox"))
-    checkBothReject dTakeFst "dropinc" "E0006" .E0006 [fnConsume]
+    checkBothReject dBorrow "retborrow" "E0005" .E0005
+    checkBothReject dLockedId "papcapture" "E0005" .E0005
+    checkBothReject dTakeFst "osetborrow" "E0006" .E0006
+    checkBothReject dTakeFst "dropinc" "E0006" .E0006
     checkBothReject dBranch "dropdec" "E0007" .E0007
     checkBothReject dMerge "branchdec" "E0008" .E0008
+
+    -- 4. Regression Suite for All 4 Adversarial Soundness Repros (#101):
+    let advLayouts : LayoutEnv :=
+      [ ("Box",  { fields := [], numBytes := 16 })
+      , ("Pair", { fields := [(.obj "Box", .unique), (.obj "Box", .unique)], numBytes := 0 }) ]
+    let mkPairHeap : Heap :=
+      [ { alive := true, header := .heapRC 1, tag := 0, fields := [], bytes := List.replicate 16 7 }
+      , { alive := true, header := .heapRC 1, tag := 0, fields := [], bytes := List.replicate 16 9 }
+      , { alive := true, header := .heapRC 1, tag := 0, fields := [.ptr (.heap 0), .ptr (.heap 1)], bytes := [] } ]
+
+    -- Repro 1 (`OwnerCount.conflict` at `jp` merge: borrowed param `b` `inc 1` on `Bool.false`,
+    -- untouched on `Bool.true`, merged at `jp`, then `dec b 1` / `return b`):
+    do
+      let pFlag : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `flag, type := ImpureType.uint8, own := .shared }
+      let pBorrow : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `b, type := ImpureType.object, own := .borrowed }
+      let zDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `z, type := ImpureType.uint64, value := .lit (.uint64 0) }
+      let jpDec : LCNF.FunDecl .impure :=
+        ⟨← mkFreshFVarId, `jDec, #[], ImpureType.uint64,
+          .dec pBorrow.fvarId 1 false false none (.let zDecl (.return zDecl.fvarId))⟩
+      let bodyDec : LCNF.Code .impure :=
+        .jp jpDec (.cases ⟨``Bool, ImpureType.uint64, pFlag.fvarId, #[
+          .ctorAlt boolFalseCtor (.inc pBorrow.fvarId 1 false false (.jmp jpDec.fvarId #[])),
+          .ctorAlt boolTrueCtor (.jmp jpDec.fvarId #[])
+        ]⟩)
+      let dRepro1Dec : LCNF.Decl .impure := {
+        name := `_repro1_conflict_dec, levelParams := [], type := ImpureType.uint64,
+        params := #[pFlag, pBorrow], resultOwn := .shared, value := .code bodyDec, inlineAttr? := none
+      }
+      let _ ← checkSyntheticReject dRepro1Dec "E0008" .E0008
+
+      let jpRet : LCNF.FunDecl .impure :=
+        ⟨← mkFreshFVarId, `jRet, #[], ImpureType.object, .return pBorrow.fvarId⟩
+      let bodyRet : LCNF.Code .impure :=
+        .jp jpRet (.cases ⟨``Bool, ImpureType.object, pFlag.fvarId, #[
+          .ctorAlt boolFalseCtor (.inc pBorrow.fvarId 1 false false (.jmp jpRet.fvarId #[])),
+          .ctorAlt boolTrueCtor (.jmp jpRet.fvarId #[])
+        ]⟩)
+      let dRepro1Ret : LCNF.Decl .impure := {
+        name := `_repro1_conflict_ret, levelParams := [], type := ImpureType.object,
+        params := #[pFlag, pBorrow], resultOwn := .shared, value := .code bodyRet, inlineAttr? := none
+      }
+      let _ ← checkSyntheticReject dRepro1Ret "E0008" .E0008
+
+      -- Concrete `ImpureSemantics` witness: caller lends `b` (`rc = 1`) on `flag = 1` (`Bool.true`),
+      -- `repro1` drops `b` without having `inc`'d it, and caller's read hits `.stuck .useAfterFree`:
+      let fnRepro1Callee := translateRawLCNFDecl {
+        name := "repro1Callee"
+        params := [{ id := 1, ty := .scalar, own := .shared }, { id := 2, ty := .obj "Box", own := .borrowed }]
+        resultOwn := .shared
+        resultTy := .scalar
+        body := .jpDecl 10 []
+          (.dec 2 1 false (.letDecl 3 .shared .scalar (.litNat 0) (.returnVar 3)))
+          (.cases 1 (.cons (.ctorAlt 0 (.inc 2 1 false (.jmp 10 [])))
+                    (.cons (.defaultAlt (.jmp 10 [])) .nil)))
+      }
+      let fnRepro1Caller := translateRawLCNFDecl {
+        name := "repro1Caller"
+        params := [{ id := 1, ty := .obj "Box", own := .unique }]
+        resultOwn := .shared
+        resultTy := .scalar
+        body :=
+          .letDecl 2 .shared .scalar (.litNat 1)
+          (.letDecl 3 .shared .scalar (.fap "repro1Callee" [.var 2, .var 1])
+          (.letDecl 4 .shared .scalar (.sproj 0 1)
+          (.dec 1 1 false (.returnVar 4))))
+      }
+      let boxHeap : Heap :=
+        [{ alive := true, header := .heapRC 1, tag := 0, fields := [], bytes := List.replicate 16 5 }]
+      match stepsN [fnRepro1Callee, fnRepro1Caller] 30 (mkEntryState fnRepro1Caller boxHeap [(1, .ptr (.heap 0))]) with
+      | .stuck .useAfterFree => pure ()
+      | other => throwError m!"expected Repro 1 ImpureSemantics .stuck .useAfterFree, got {repr other}"
+
+    -- Repro 2 (Promoted child stays `@*` after parent is moved:
+    -- `a := oproj 0 p; inc a 1; _ := correspSinkPair p; return a` with `resultOwn := .unique`):
+    do
+      let pPair : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `p, type := ImpureType.object, own := .unique }
+      let aDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `a, type := ImpureType.object,
+          value := .oproj 0 pPair.fvarId, own := .unique }
+      let sinkCall : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `_u, type := ImpureType.uint64,
+          value := .fap ``correspSinkPair #[.fvar pPair.fvarId], own := .shared }
+      let body2 : LCNF.Code .impure :=
+        .let aDecl (.inc aDecl.fvarId 1 false false (.let sinkCall (.return aDecl.fvarId)))
+      let dRepro2 : LCNF.Decl .impure := {
+        name := `_repro2_promoted_parent_moved, levelParams := [], type := ImpureType.object,
+        params := #[pPair], resultOwn := .unique, value := .code body2, inlineAttr? := none
+      }
+      let _ ← checkSyntheticReject dRepro2 "E0006" .E0006
+
+      -- Concrete `ImpureSemantics` witness: `retainSink` moves `p` into a live container (so `p`
+      -- remains alive holding 1 ref to `a`, giving `rc(a) = 2`), and mutating the supposedly-`@*`
+      -- returned `a` via `sset` hits `.stuck .aliasedMutation`:
+      let fnRetainPair := translateRawLCNFDecl {
+        name := "retainPair"
+        params := [{ id := 1, ty := .obj "Pair", own := .shared }]
+        resultOwn := .shared
+        resultTy := .obj "Pair"
+        body := .returnVar 1
+      }
+      let fnRepro2 := translateRawLCNFDecl {
+        name := "repro2MutateAfterMove"
+        params := [{ id := 1, ty := .obj "Pair", own := .unique }]
+        resultOwn := .unique
+        resultTy := .obj "Box"
+        body :=
+          .letDecl 2 .unique (.obj "Box") (.oproj 0 1)
+          (.inc 2 1 false
+          (.letDecl 3 .shared (.obj "Pair") (.fap "retainPair" [.var 1])
+          (.letDecl 4 .shared .scalar (.litNat 99)
+          (.sset 2 0 4
+          (.dec 3 1 false (.returnVar 2))))))
+      }
+      let r2Errs := Verification.checkFnDecl (fun _ => false) advLayouts [fnRetainPair, fnRepro2] fnRepro2 false
+      unless r2Errs.any (·.code == .E0006) do
+        throwError m!"expected Verification.checkFnDecl .E0006 on fnRepro2, got {repr r2Errs}"
+      match stepsN [fnRetainPair, fnRepro2] 30 (mkEntryState fnRepro2 mkPairHeap [(1, .ptr (.heap 2))]) with
+      | .stuck .aliasedMutation => pure ()
+      | other => throwError m!"expected Repro 2 ImpureSemantics .stuck .aliasedMutation, got {repr other}"
+
+    -- Repro 3 (Non-single-owner `inc a 2` on projected child failing to downgrade parent:
+    -- `a := oproj 0 p; inc a 2; b := oproj 0 p; inc b 1; dec p 1; sset b[0,0] := 42; dec a 2; return b`):
+    do
+      let pPair : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `p, type := ImpureType.object, own := .unique }
+      let aDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `a, type := ImpureType.object,
+          value := .oproj 0 pPair.fvarId, own := .shared }
+      let bDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `b, type := ImpureType.object,
+          value := .oproj 0 pPair.fvarId, own := .unique }
+      let vDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `v, type := ImpureType.uint64,
+          value := .lit (.uint64 42), own := .shared }
+      let body3 : LCNF.Code .impure :=
+        .let aDecl
+          (.inc aDecl.fvarId 2 false false
+            (.let bDecl
+              (.inc bDecl.fvarId 1 false false
+                (.dec pPair.fvarId 1 false false none
+                  (.let vDecl
+                    (.sset bDecl.fvarId 0 0 vDecl.fvarId ImpureType.uint64
+                      (.dec aDecl.fvarId 2 false false none
+                        (.return bDecl.fvarId))))))))
+      let dRepro3 : LCNF.Decl .impure := {
+        name := `_repro3_child_inc2_alias, levelParams := [], type := ImpureType.object,
+        params := #[pPair], resultOwn := .shared, value := .code body3, inlineAttr? := none
+      }
+      let tr3 ← checkSyntheticReject dRepro3 "E0003" .E0003
+
+      -- Direct execution of `tr3.fn` (translated from `dRepro3` by `Ownership.translateToCore`!) on
+      -- `ImpureSemantics.stepsN` hits `.stuck .aliasedMutation` (`rc(slot 0) = 3 != 1` at `sset b`):
+      let p3Id := tr3.fn.params[0]!.id
+      match stepsN tr3.prog 30 (mkEntryState tr3.fn mkPairHeap [(p3Id, .ptr (.heap 2))]) with
+      | .stuck .aliasedMutation => pure ()
+      | other => throwError m!"expected Repro 3 ImpureSemantics .stuck .aliasedMutation, got {repr other}"
+
+    -- Repro 4 (Borrowed call args omitted from `liveAfter` during `fap`:
+    -- `a := oproj 0 p; r := correspBorrowAndConsumePair a p; return r`):
+    do
+      let pPair : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `p, type := ImpureType.object, own := .unique }
+      let aDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `a, type := ImpureType.object,
+          value := .oproj 0 pPair.fvarId, own := .shared }
+      let rDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `r, type := ImpureType.uint64,
+          value := .fap ``correspBorrowAndConsumePair #[.fvar aDecl.fvarId, .fvar pPair.fvarId], own := .shared }
+      let body4 : LCNF.Code .impure :=
+        .let aDecl (.let rDecl (.return rDecl.fvarId))
+      let dRepro4 : LCNF.Decl .impure := {
+        name := `_repro4_borrow_live_across_fap, levelParams := [], type := ImpureType.uint64,
+        params := #[pPair], resultOwn := .shared, value := .code body4, inlineAttr? := none
+      }
+      let _ ← checkSyntheticReject dRepro4 "E0006" .E0006
+
+      -- Concrete `ImpureSemantics` witness: `fBorrowConsume (x : @& Box) (p : @* Pair)` frees `p`
+      -- (`dec p 1`, dropping `a`'s sole reference `1 -> 0`) and then reads `sproj 0 x` -> `.stuck .useAfterFree`:
+      let fnBorrowConsume := translateRawLCNFDecl {
+        name := "fBorrowConsume"
+        params := [{ id := 1, ty := .obj "Box", own := .borrowed }, { id := 2, ty := .obj "Pair", own := .unique }]
+        resultOwn := .shared
+        resultTy := .scalar
+        body :=
+          .dec 2 1 false
+          (.letDecl 3 .shared .scalar (.sproj 0 1)
+          (.returnVar 3))
+      }
+      let fnRepro4 := translateRawLCNFDecl {
+        name := "repro4Caller"
+        params := [{ id := 1, ty := .obj "Pair", own := .unique }]
+        resultOwn := .shared
+        resultTy := .scalar
+        body :=
+          .letDecl 2 .shared (.obj "Box") (.oproj 0 1)
+          (.letDecl 3 .shared .scalar (.fap "fBorrowConsume" [.var 2, .var 1])
+          (.returnVar 3))
+      }
+      let r4Errs := Verification.checkFnDecl (fun _ => false) advLayouts [fnBorrowConsume, fnRepro4] fnRepro4 false
+      unless r4Errs.any (·.code == .E0006) do
+        throwError m!"expected Verification.checkFnDecl .E0006 on fnRepro4, got {repr r4Errs}"
+      match stepsN [fnBorrowConsume, fnRepro4] 30 (mkEntryState fnRepro4 mkPairHeap [(1, .ptr (.heap 2))]) with
+      | .stuck .useAfterFree => pure ()
+      | other => throwError m!"expected Repro 4 ImpureSemantics .stuck .useAfterFree, got {repr other}"
 
 end CorrespondenceTest

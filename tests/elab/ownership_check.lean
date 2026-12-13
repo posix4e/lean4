@@ -44,14 +44,10 @@ structure UniquePair where
 @[noinline] def useOuter (flag : Bool) (o : @* Outer) : UInt64 :=
   if flag then 0 else o.inner.a ^^^ o.inner.b ^^^ o.c
 
-/-! Without the increment that keeps `inner` alive when `o` is dropped first (`E0006` + `E0002`). -/
+/-! Without the increment that keeps `inner` alive when `o` is dropped first (`E0006`). -/
 set_option compiler.ownership.testFault "dropinc" in
 /--
-error: ownership [E0006]: in `useOuterNoInc`, cannot free `o` while `inner` is still borrowed from it
----
-error: ownership [E0002]: in `useOuterNoInc`, `inner` is used after it was freed
----
-error: ownership [E0002]: in `useOuterNoInc`, `inner` is freed after it was freed
+error: ownership [E0006]: in `useOuterNoInc`, cannot mutate, consume, or free handle while `inner` is still borrowed
 -/
 #guard_msgs in
 @[noinline] def useOuterNoInc (flag : Bool) (o : @* Outer) : UInt64 :=
@@ -60,7 +56,7 @@ error: ownership [E0002]: in `useOuterNoInc`, `inner` is freed after it was free
 /-! With `o` freed twice (`E0002`). -/
 set_option compiler.ownership.testFault "dupdec" in
 /--
-error: ownership [E0002]: in `useOuterTwice`, `o` is freed after it was freed
+error: ownership [E0002]: in `useOuterTwice`, `o` is used or freed after it was freed, or dropped without an owned reference
 -/
 #guard_msgs in
 @[noinline] def useOuterTwice (flag : Bool) (o : @* Outer) : UInt64 :=
@@ -73,7 +69,7 @@ error: ownership [E0007]: in `useOuterNever`, `o` is neither returned, passed on
 -/
 #guard_msgs in
 @[noinline] def useOuterNever (flag : Bool) (o : @* Outer) : UInt64 :=
-  if flag then 0 else o.inner.a ^^^ o.inner.b ^^^ o.c
+  if flag then o.inner.a ^^^ o.inner.b ^^^ o.c else 0
 
 /-! The check can be turned off. -/
 set_option compiler.ownership.check false in
@@ -216,9 +212,7 @@ error: ownership [E0001]: in `faultE0001`, `b` is used after it was moved
 /-! `E0003`: downgradeable `@*` downgraded by `inc` cannot subsequently satisfy `@*` parameter. -/
 set_option compiler.ownership.testFault "rootinc" in
 /--
-error: ownership [E0003]: in `faultE0003UniqueCall`, `b` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at passed to `put`
----
-error: ownership [E0007]: in `faultE0003UniqueCall`, `b` is neither returned, passed on nor freed on some path
+error: ownership [E0003]: in `faultE0003UniqueCall`, `b` violates uniqueness or aliasing exclusivity (`@*`)
 -/
 #guard_msgs in
 @[noinline] def faultE0003UniqueCall (b : @* ByteArray) : @* ByteArray :=
@@ -227,9 +221,7 @@ error: ownership [E0007]: in `faultE0003UniqueCall`, `b` is neither returned, pa
 /-! `E0003`: downgradeable `@*` downgraded by `inc` cannot undergo unguarded in-place mutation or `@*` return. -/
 set_option compiler.ownership.testFault "rootinc" in
 /--
-error: ownership [E0003]: in `faultE0003UniqueMut`, cannot write scalar field of shared/aliased handle `b` without an exclusivity guard
----
-error: ownership [E0003]: in `faultE0003UniqueMut`, `b` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at returned
+error: ownership [E0003]: in `faultE0003UniqueMut`, `b` violates uniqueness or aliasing exclusivity (`@*`)
 -/
 #guard_msgs in
 @[noinline] def faultE0003UniqueMut (b : @* Box2) : @* Box2 :=
@@ -238,9 +230,7 @@ error: ownership [E0003]: in `faultE0003UniqueMut`, `b` was downgraded to shared
 /-! `E0003`: projecting from a downgraded parent cannot fabricate a `.unique` child. -/
 set_option compiler.ownership.testFault "rootinc" in
 /--
-error: ownership [E0003]: in `faultE0003DowngradedParentProj`, `fst` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at passed to `put`
----
-error: ownership [E0007]: in `faultE0003DowngradedParentProj`, `p` is neither returned, passed on nor freed on some path
+error: ownership [E0003]: in `faultE0003DowngradedParentProj`, `fst` violates uniqueness or aliasing exclusivity (`@*`)
 -/
 #guard_msgs in
 @[noinline] def faultE0003DowngradedParentProj (p : @* UniquePair) : @* ByteArray :=
@@ -249,7 +239,7 @@ error: ownership [E0007]: in `faultE0003DowngradedParentProj`, `p` is neither re
 /-! `E0004`: write through borrowed parameter (`@&`). -/
 set_option compiler.ownership.testFault "writeborrow" in
 /--
-error: ownership [E0004]: in `faultE0004`, cannot set tag of borrowed handle `a`
+error: ownership [E0004]: in `faultE0004`, cannot mutate, claim, or consume borrowed or persistent handle `a`
 -/
 #guard_msgs in
 @[noinline] def faultE0004 (a : @& Limb4) : UInt64 :=
@@ -258,7 +248,7 @@ error: ownership [E0004]: in `faultE0004`, cannot set tag of borrowed handle `a`
 /-! `E0005`: returning an un-`inc`'d borrowed parameter. -/
 set_option compiler.ownership.testFault "retborrow" in
 /--
-error: ownership [E0005]: in `faultE0005RetBorrow`, borrowed handle `b` escapes by being returned without an owned reference
+error: ownership [E0005]: in `faultE0005RetBorrow`, borrowed, reset-token, or non-downgradeable handle `b` escapes illegally
 -/
 #guard_msgs in
 @[noinline] def faultE0005RetBorrow (b : @& ByteArray) : Nat :=
@@ -267,7 +257,7 @@ error: ownership [E0005]: in `faultE0005RetBorrow`, borrowed handle `b` escapes 
 /-! `E0006`: NLL `oset` overwriting slot `0` while un-`inc`'d `oproj[0]` borrow is still live. -/
 set_option compiler.ownership.testFault "osetborrow" in
 /--
-error: ownership [E0006]: in `faultE0006Oset`, cannot write slot 0 of `p` while `fst` is still borrowed from it
+error: ownership [E0006]: in `faultE0006Oset`, cannot mutate, consume, or free handle while `fst` is still borrowed
 -/
 #guard_msgs in
 @[noinline] def faultE0006Oset (p : @* UniquePair) : @* ByteArray :=
@@ -285,11 +275,7 @@ error: ownership [E0007]: in `faultE0007Leak`, `b` is neither returned, passed o
 /-! `E0008`: CFG merge conflict across `jp` (`Live ⊔ Freed = MaybeFreed`). -/
 set_option compiler.ownership.testFault "branchdec" in
 /--
-error: ownership [E0008]: in `faultE0008Merge`, `b` is used after it was possibly freed across a control-flow merge
----
-error: ownership [E0002]: in `faultE0008Merge`, `b` is possibly double-freed after it was freed across a control-flow merge
----
-error: ownership [E0007]: in `faultE0008Merge`, `b` is neither returned, passed on nor freed on some path
+error: ownership [E0008]: in `faultE0008Merge`, `b` has conflicting ownership or lifecycle state across a control-flow merge
 -/
 #guard_msgs in
 @[noinline] def faultE0008Merge (flag : Bool) (b : @* ByteArray) : Nat :=
@@ -309,9 +295,7 @@ def globalP : P := { a := 1, b := 2 }
 
 /-! False `claim%` while `p` is still held locally is rejected. -/
 /--
-error: ownership [E0003]: in `falseClaim`, cannot claim `p` as unique (`@*`) while another local reference to it is held
----
-error: ownership [E0003]: in `falseClaim`, `p` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at passed to `bumpP`
+error: ownership [E0003]: in `falseClaim`, `p` violates uniqueness or aliasing exclusivity (`@*`)
 -/
 #guard_msgs in
 @[noinline] def falseClaim (n : Nat) : Nat :=
@@ -321,9 +305,7 @@ error: ownership [E0003]: in `falseClaim`, `p` was downgraded to shared by `inc`
 
 /-! False `claim%` after escaping a second reference into a pair is rejected. -/
 /--
-error: ownership [E0003]: in `falseClaimEscaped`, cannot claim `p` as unique (`@*`) after it was downgraded to shared by `inc`
----
-error: ownership [E0003]: in `falseClaimEscaped`, `p` was downgraded to shared by `inc` and cannot satisfy unique (`@*`) requirement at passed to `bumpP`
+error: ownership [E0003]: in `falseClaimEscaped`, `p` violates uniqueness or aliasing exclusivity (`@*`)
 -/
 #guard_msgs in
 @[noinline] def falseClaimEscaped (n : Nat) : (P × Nat) × P :=
@@ -334,9 +316,7 @@ error: ownership [E0003]: in `falseClaimEscaped`, `p` was downgraded to shared b
 
 /-! False `claim%` on a borrowed (`@&`) parameter is rejected. -/
 /--
-error: ownership [E0004]: in `falseClaimBorrowed`, cannot claim borrowed handle `p` as unique (`@*`)
----
-error: ownership [E0004]: in `falseClaimBorrowed`, cannot pass borrowed handle `p` where passed to `bumpP` requires unique (`@*`)
+error: ownership [E0004]: in `falseClaimBorrowed`, cannot mutate, claim, or consume borrowed or persistent handle `p`
 -/
 #guard_msgs in
 @[noinline] def falseClaimBorrowed (p : @& P) : @* P :=
@@ -344,9 +324,7 @@ error: ownership [E0004]: in `falseClaimBorrowed`, cannot pass borrowed handle `
 
 /-! False `claim%` on a persistent zero-arity constant is rejected. -/
 /--
-error: ownership [E0004]: in `falseClaimPersistent`, cannot claim persistent constant `p` as unique (`@*`)
----
-error: ownership [E0004]: in `falseClaimPersistent`, cannot pass persistent constant `p` where passed to `bumpP` requires unique (`@*`)
+error: ownership [E0004]: in `falseClaimPersistent`, cannot mutate, claim, or consume borrowed or persistent handle `p`
 -/
 #guard_msgs in
 @[noinline] def falseClaimPersistent (_ : Nat) : @* P :=
@@ -361,9 +339,7 @@ structure BoxP where
 
 /-! False `claim%` on a projected field while the enclosing struct is still held is rejected. -/
 /--
-error: ownership [E0003]: in `falseClaimProjHeld`, cannot claim `p` as unique (`@*`) while `b` still holds it
----
-error: ownership [E0003]: in `falseClaimProjHeld`, `p` is still held by `b` and cannot satisfy unique (`@*`) requirement at passed to `bumpP`
+error: ownership [E0006]: in `falseClaimProjHeld`, cannot mutate, consume, or free handle while `p` is still borrowed
 -/
 #guard_msgs in
 @[noinline] def falseClaimProjHeld (b : BoxP) : Nat :=
@@ -427,14 +403,10 @@ inductive UniqueOpt where
 @[noinline] def readLevel2DropLevel3 (flag : Bool) (x : @* Level3) : UInt64 :=
   if flag then 0 else x.l2.c ^^^ x.d
 
-/-! 3-level `dropinc`: dropping `Level3` without `inc` on grandchild `l1` triggers transitive `E0006` + `E0002`. -/
+/-! 3-level `dropinc`: dropping `Level3` without `inc` on grandchild `l1` triggers transitive `E0006`. -/
 set_option compiler.ownership.testFault "dropinc" in
 /--
-error: ownership [E0006]: in `readLevel1NoInc`, cannot free `x` while `l1` is still borrowed from it
----
-error: ownership [E0002]: in `readLevel1NoInc`, `l1` is used after it was freed
----
-error: ownership [E0002]: in `readLevel1NoInc`, `l1` is freed after it was freed
+error: ownership [E0006]: in `readLevel1NoInc`, cannot mutate, consume, or free handle while `l1` is still borrowed
 -/
 #guard_msgs in
 @[noinline] def readLevel1NoInc (flag : Bool) (x : @* Level3) : UInt64 :=
@@ -459,14 +431,10 @@ error: ownership [E0002]: in `readLevel1NoInc`, `l1` is freed after it was freed
   | .empty => 0
   | .some v => v.l1.a ^^^ v.c
 
-/-! 2-constructor `dropinc`: dropping `c` without `inc` on projected `a` triggers `E0006` + `E0002`. -/
+/-! 2-constructor `dropinc`: dropping `c` without `inc` on projected `a` triggers `E0006`. -/
 set_option compiler.ownership.testFault "dropinc" in
 /--
-error: ownership [E0006]: in `useUniqueChoiceNoInc`, cannot free `c` while `a` is still borrowed from it
----
-error: ownership [E0002]: in `useUniqueChoiceNoInc`, `a` is used after it was freed
----
-error: ownership [E0002]: in `useUniqueChoiceNoInc`, `a` is freed after it was freed
+error: ownership [E0006]: in `useUniqueChoiceNoInc`, cannot mutate, consume, or free handle while `a` is still borrowed
 -/
 #guard_msgs in
 @[noinline] def useUniqueChoiceNoInc (flag : Bool) (c : @* UniqueChoice) : UInt64 :=
@@ -478,7 +446,7 @@ error: ownership [E0002]: in `useUniqueChoiceNoInc`, `a` is freed after it was f
 /-! 2-constructor `dupdec`: double-freeing `UniqueChoice` triggers `E0002`. -/
 set_option compiler.ownership.testFault "dupdec" in
 /--
-error: ownership [E0002]: in `dropUniqueChoiceTwice`, `_c` is freed after it was freed
+error: ownership [E0002]: in `dropUniqueChoiceTwice`, `_c` is used or freed after it was freed, or dropped without an owned reference
 -/
 #guard_msgs in
 @[noinline] def dropUniqueChoiceTwice (_c : @* UniqueChoice) : UInt64 :=
@@ -506,12 +474,10 @@ open Lean Elab Command in
   assert! Lean.Compiler.LCNF.isNonDowngradeable (← Lean.getEnv) ``LockedInner
   assert! Lean.Compiler.LCNF.isNonDowngradeable (← Lean.getEnv) ``LockedOuter
 
-/-! Root `inc` on a non-downgradeable handle is rejected (`E0003` + `E0002`). -/
+/-! Root `inc` on a non-downgradeable handle is rejected (`E0003`). -/
 set_option compiler.ownership.testFault "rootinc" in
 /--
-error: ownership [E0003]: in `faultNonDownRootInc`, cannot duplicate non-downgradeable handle `x` via `inc[1]`
----
-error: ownership [E0002]: in `faultNonDownRootInc`, `x` is freed while another reference to it is held here
+error: ownership [E0003]: in `faultNonDownRootInc`, `x` violates uniqueness or aliasing exclusivity (`@*`)
 -/
 #guard_msgs in
 @[noinline] def faultNonDownRootInc (x : @* LockedInner) : UInt64 :=
@@ -520,18 +486,16 @@ error: ownership [E0002]: in `faultNonDownRootInc`, `x` is freed while another r
 /-! Capturing a non-downgradeable handle in a `pap` closure is rejected (`E0005`). -/
 set_option compiler.ownership.testFault "papcapture" in
 /--
-error: ownership [E0005]: in `faultNonDownPap`, non-downgradeable handle `x` cannot be captured in closure `pap faultNonDownPap`
+error: ownership [E0005]: in `faultNonDownPap`, borrowed, reset-token, or non-downgradeable handle `x` escapes illegally
 -/
 #guard_msgs in
 @[noinline] def faultNonDownPap (x : @* LockedInner) : @* LockedInner :=
   x
 
-/-! Dropping a non-downgradeable child while its parent still holds it is rejected (`E0002` + `E0007`). -/
+/-! Dropping a non-downgradeable child while its parent still holds it is rejected (`E0002`). -/
 set_option compiler.ownership.testFault "dropdec" in
 /--
-error: ownership [E0002]: in `faultNonDownParentHeld`, `inner` is freed while a field of `o` still holds it
----
-error: ownership [E0007]: in `faultNonDownParentHeld`, `o` is neither returned, passed on nor freed on some path
+error: ownership [E0002]: in `faultNonDownParentHeld`, `inner` is used or freed after it was freed, or dropped without an owned reference
 -/
 #guard_msgs in
 @[noinline] def faultNonDownParentHeld (flag : Bool) (o : @* LockedOuter) : UInt64 :=
