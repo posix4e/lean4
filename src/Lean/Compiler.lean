@@ -23,4 +23,5 @@ public import Lean.Compiler.LCNF.Verification.ImpureSemantics
 public import Lean.Compiler.LCNF.Verification.OwnershipCore
 public import Lean.Compiler.LCNF.Verification.OwnershipSoundness
 public import Lean.Compiler.LCNF.Verification.StackAllocSoundness
+public import Lean.Compiler.LCNF.Verification.SecretZeroizeSoundness
 public import Lean.Compiler.Old -- TODO: delete after we port code generator to Lean
