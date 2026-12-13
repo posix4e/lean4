@@ -646,7 +646,7 @@ private def propagateExpectedType (arg : Arg) : M Unit := do
           modify fun s => { s with propagateExpected := false }
           trace[Elab.app.propagateExpectedType] "expected type is Prop, propagation disabled"
         else if let some fTypeBody ← getResultingType? then
-          -- The expected type must not take a `@*` mark from the function's declared result.
+          -- The expected type must not take a `@*` or `@pub` mark from the function's declared result.
           let fTypeBody := if fTypeBody.isMData then fTypeBody.dropInferredUniqueMarks else fTypeBody
           trySynthesizeAppInstMVars
           discard <| withTraceNodeBefore `Elab.app.propagateExpectedType (fun _ => return m!"{expectedType} =?= {fTypeBody}") do

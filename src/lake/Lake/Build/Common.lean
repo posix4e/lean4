@@ -1140,3 +1140,197 @@ public def buildLeanExe
   (Job.collectArray linkLibs "linkLibs").mapM fun libs => do
     addPureTrace traceArgs "traceArgs"
     buildLeanExeSync exeFile objs libs (weakArgs ++ traceArgs) sharedLean macosxDeploymentTarget?
+
+/-! ## `@[secret]` Manifest Merging & Post-Link Sail Verification -/
+
+/-- Classify an architecture/triple token as x86-64 (`some true`), another known non-x86-64
+architecture (`some false`), or unrecognized (`none`). -/
+public def classifyX86_64Arch? (s : String) : Option Bool :=
+  let t := s.toLower
+  if t.contains "x86_64" || t.contains "x86-64" || t.contains "amd64" then
+    some true
+  else if t.contains "aarch64" || t.contains "arm64" || t.contains "armv" ||
+      t.contains "riscv" || t.contains "wasm" || t.contains "loongarch" ||
+      t.contains "s390x" || t.contains "powerpc" || t.contains "ppc64" ||
+      t.contains "mips" || t.contains "i386" || t.contains "i686" then
+    some false
+  else
+    none
+
+/-- Determine whether a C compiler invocation (`cc` with `args`) targets x86-64.
+Checks explicit target flags (`--target=`, `-target`, `-arch`, `-march=`) in order (last flag wins),
+then the compiler executable filename (e.g., `x86_64-linux-gnu-gcc`, `x86_64_elf_cc.py`), and
+finally falls back to `System.Platform.target`. -/
+public def isX86_64CcTarget (cc : FilePath) (args : Array String) : Bool := Id.run do
+  let mut explicit? : Option Bool := none
+  let mut i : Nat := 0
+  while h : i < args.size do
+    let a := args[i]
+    if a.startsWith "--target=" then
+      if let some b := classifyX86_64Arch? (a.drop 9 |>.copy) then
+        explicit? := some b
+    else if a.startsWith "-target=" then
+      if let some b := classifyX86_64Arch? (a.drop 8 |>.copy) then
+        explicit? := some b
+    else if (a == "-target" || a == "--target" || a == "-arch") && i + 1 < args.size then
+      if let some b := classifyX86_64Arch? args[i + 1]! then
+        explicit? := some b
+      i := i + 1
+    else if a.startsWith "-march=" then
+      if let some b := classifyX86_64Arch? (a.drop 7 |>.copy) then
+        explicit? := some b
+    i := i + 1
+  if let some b := explicit? then
+    return b
+  let ccName := cc.fileName.getD cc.toString
+  if let some b := classifyX86_64Arch? ccName then
+    return b
+  return (classifyX86_64Arch? System.Platform.target).getD false
+
+/-- Hardened C compiler flags automatically applied when compiling modules with non-empty
+`.secret.json` manifests. `-mno-implicit-float` is x86-64-specific and gated on `isX86_64`. -/
+public def secretHardenedLeancArgs
+  (isX86_64 : Bool := (classifyX86_64Arch? System.Platform.target).getD false)
+: Array String :=
+  if isX86_64 then
+    #["-DNDEBUG", "-mno-implicit-float", "-fno-vectorize", "-fno-slp-vectorize"]
+  else
+    #["-DNDEBUG", "-fno-vectorize", "-fno-slp-vectorize"]
+
+/-- Parse the `"symbols"` array of a `.secret.json` manifest file, failing closed on malformed JSON. -/
+public def readSecretManifestSymbols (path : FilePath) : LogIO (Array Json) := do
+  let raw ←
+    match (← IO.FS.readFile path |>.toBaseIO) with
+    | .ok s => pure s
+    | .error e => error s!"failed to read secret manifest '{path}': {e}"
+  let json ←
+    match Json.parse raw with
+    | .ok j => pure j
+    | .error e => error s!"malformed secret manifest '{path}': {e}"
+  match json.getObjValAs? (Array Json) "symbols" with
+  | .ok syms => return syms
+  | .error e => error s!"malformed 'symbols' in secret manifest '{path}': {e}"
+
+/-- True iff `path?` points to an existing `.secret.json` manifest with at least one `@[secret]` symbol. -/
+public def hasNonEmptySecretManifest (path? : Option FilePath) : LogIO Bool := do
+  let some path := path? | return false
+  unless (← path.pathExists) do return false
+  let syms ← readSecretManifestSymbols path
+  return !syms.isEmpty
+
+/-- Merge per-module `.secret.json` manifests into `outFile`, deduplicating symbols by `"symbol"` name.
+Returns `some outFile` when at least one `@[secret]` symbol is present, or `none` otherwise. -/
+public def mergeSecretManifests (outFile : FilePath) (manifestFiles : Array FilePath) : LogIO (Option FilePath) := do
+  let mut seen : Std.HashSet String := ∅
+  let mut merged : Array Json := #[]
+  for mf in manifestFiles do
+    if (← mf.pathExists) then
+      let syms ← readSecretManifestSymbols mf
+      for symJson in syms do
+        match symJson.getObjValAs? String "symbol" with
+        | .ok nm =>
+          unless seen.contains nm do
+            seen := seen.insert nm
+            merged := merged.push symJson
+        | .error e =>
+          error s!"secret manifest '{mf}' contains symbol entry without string 'symbol': {e}"
+  if merged.isEmpty then
+    removeFileIfExists outFile
+    return none
+  else
+    createParentDirs outFile
+    let doc := Json.mkObj [
+      ("isa", Json.str "auto"),
+      ("symbols", Json.arr merged)
+    ]
+    IO.FS.writeFile outFile (doc.pretty ++ "\n")
+    return some outFile
+
+/-- Check whether `binFile` is a linked 64-bit little-endian x86-64 ELF (`ET_EXEC` or `ET_DYN`) binary. -/
+public def isElf64X86Binary (binFile : FilePath) : IO Bool := do
+  unless (← binFile.pathExists) do return false
+  let bs ← IO.FS.withFile binFile .read fun h => h.read 20
+  if bs.size < 20 then return false
+  let magicOk :=
+    bs[0]! == 0x7f && bs[1]! == 0x45 && bs[2]! == 0x4c && bs[3]! == 0x46 &&
+    bs[4]! == 2 && bs[5]! == 1
+  if !magicOk then return false
+  let eType := bs[16]!.toNat + bs[17]!.toNat * 256
+  let eMachine := bs[18]!.toNat + bs[19]!.toNat * 256
+  return (eType == 2 || eType == 3) && eMachine == 62
+
+/-- Run post-link constant-time binary verification for `binFile` against `manifestFile`.
+- On x86-64 ELF64 outputs: runs built-in `lean-bincheck sail-audit --strict` via the toolchain
+  sysroot path (`PATH=/nonexistent` safe, zero `objdump`), removing `binFile` and clearing its
+  file hash on failure.
+- On non-x86-64 outputs (e.g., macOS arm64 Mach-O, Linux arm64 ELF):
+  * `SecretAudit.default`: emits a visible `logWarning` noting that `@[secret]` post-link
+    `sail-audit` was skipped because `binFile` is not x86-64 ELF64 (ARM64/Mach-O TODO) and
+    pointing to `LAKE_SECRET_AUDIT=strict` for CI;
+  * `SecretAudit.strict`: fails closed, removes `binFile`, clears its file hash, and errors out. -/
+public def auditSecretBinary
+  (binFile : FilePath) (manifestFile : FilePath) (cfgPolicy : SecretAudit := .default)
+: JobM Unit := do
+  let policy ←
+    match (← IO.getEnv "LAKE_SECRET_AUDIT") with
+    | none => pure cfgPolicy
+    | some raw =>
+      let trimmed := raw.trimAscii.copy
+      if trimmed.isEmpty then
+        pure cfgPolicy
+      else if let some envPolicy := SecretAudit.ofString? trimmed then
+        pure envPolicy
+      else
+        removeFileIfExists binFile
+        clearFileHash binFile
+        error s!"invalid LAKE_SECRET_AUDIT='{raw}': expected 'default' ('auto'/'warn') or 'strict'"
+  addPureTrace policy.toString "LAKE_SECRET_AUDIT"
+  if (← isElf64X86Binary binFile) then
+    let bincheck := (← getLeanInstall).leanBinCheck
+    unless (← bincheck.pathExists) do
+      removeFileIfExists binFile
+      clearFileHash binFile
+      error s!"built-in binary verifier not found at '{bincheck}'"
+    let spawnArgs : IO.Process.SpawnArgs := {
+      cmd := bincheck.toString
+      args := #[
+        "sail-audit",
+        "--manifest", manifestFile.toString,
+        "--binary", binFile.toString,
+        "--strict"
+      ]
+    }
+    logVerbose (mkCmdLog spawnArgs)
+    match (← IO.Process.output spawnArgs |>.toBaseIO) with
+    | .ok out =>
+      if out.exitCode = 0 then
+        logOutput out logVerbose
+      else
+        logOutput out logInfo
+        removeFileIfExists binFile
+        clearFileHash binFile
+        error s!"post-link constant-time binary verification failed ('{bincheck}' exited with code {out.exitCode})"
+    | .error err =>
+      removeFileIfExists binFile
+      clearFileHash binFile
+      error s!"failed to execute '{bincheck}': {err}"
+  else
+    match policy with
+    | .default =>
+      logWarning s!"@[secret] post-link sail-audit was skipped because '{binFile}' is not x86-64 ELF64 (ARM64/Mach-O TODO); set LAKE_SECRET_AUDIT=strict (or secretAudit = \"strict\" in lakefile.toml) in CI to fail closed"
+    | .strict =>
+      removeFileIfExists binFile
+      clearFileHash binFile
+      error s!"@[secret] post-link sail-audit failed closed (LAKE_SECRET_AUDIT=strict / secretAudit = \"strict\"): '{binFile}' is not an x86-64 ELF64 binary"
+
+@[inline] public def auditSecretBinaryIfElfX86 (binFile : FilePath) (manifestFile : FilePath) : JobM Unit :=
+  auditSecretBinary binFile manifestFile .default
+
+/-- Merge transitive `.secret.json` manifests alongside `targetFile` (`<targetFile>.secret.json`)
+and run post-link `sail-audit` according to `cfgPolicy` / `LAKE_SECRET_AUDIT`. -/
+public def finalizeLinkedSecretTarget
+  (targetFile : FilePath) (manifestFiles : Array FilePath) (cfgPolicy : SecretAudit := .default)
+: JobM Unit := do
+  let outManifest := targetFile.addExtension "secret.json"
+  if let some mergedPath ← mergeSecretManifests outManifest manifestFiles then
+    auditSecretBinary targetFile mergedPath cfgPolicy

@@ -58,6 +58,11 @@ public instance : ToToml Backend := ⟨(toToml ·.toString)⟩
 public instance : SmartInsert Backend where
   smartInsert k v t := match v with | .default => t | v => t.insert k (toToml v)
 
+public instance : ToToml SecretAudit := ⟨(toToml ·.toString)⟩
+
+public instance : SmartInsert SecretAudit where
+  smartInsert k v t := match v with | .default => t | v => t.insert k (toToml v)
+
 public def Toml.encodeLeanOptionValue (v : LeanOptionValue) : Value :=
   match v with
   | .ofString s => toToml s

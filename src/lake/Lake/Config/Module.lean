@@ -138,6 +138,9 @@ public abbrev pkg (self : Module) : Package :=
 @[inline] public def cFile (self : Module) : FilePath :=
   self.irPath "c"
 
+@[inline] public def cSecretManifestFile (self : Module) : FilePath :=
+  self.irPath "c.secret.json"
+
 @[inline] public def coExportFile (self : Module) : FilePath :=
   self.irPath "c.o.export"
 

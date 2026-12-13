@@ -10,6 +10,7 @@ public import Lean.Compiler.LCNF.CompilerM
 import Lean.Compiler.BorrowedAnnotation
 import Lean.Compiler.ExternAttr
 import Lean.Compiler.LCNF.MonoTypes
+import Lean.Compiler.LCNF.Secret.Basic
 import Lean.Meta.Basic
 import Lean.Meta.WHNF
 import Lean.Meta.InferType
@@ -116,7 +117,7 @@ def Contract.hasMark (c : Contract) : Bool :=
 def Contract.hasHardParam (c : Contract) : Bool :=
   c.params.any (·.hasHard)
 
-/-- Strip `@*`, `@*?` and `@&` from the head of a type. -/
+/-- Strip `@*`, `@*?`, `@&` and `@pub` from the head of a type. -/
 partial def peelMarks (type : Expr) (m : Mark := .none) : Expr × Mark :=
   match annotation? `unique type with
   | some t => peelMarks t .hard
@@ -126,7 +127,10 @@ partial def peelMarks (type : Expr) (m : Mark := .none) : Expr × Mark :=
     | none =>
       match annotation? `borrowed type with
       | some t => peelMarks t m
-      | none => (type, m)
+      | none =>
+        match annotation? `pub type with
+        | some t => peelMarks t m
+        | none => (type, m)
 
 def mentionsMark (type : Expr) : Bool :=
   (type.find? fun e => (annotation? `unique e).isSome || (annotation? `uniqueIf e).isSome).isSome
@@ -536,6 +540,10 @@ def batchDemands : CoreM Bool := do
   let asking ← getAsking
   let mut b := false
   for n in cache.batch do
+    let base := (Compiler.isUnsafeRecName? n).getD n
+    if Secret.isSecretFn env base || (secretSigExt.find? env base).isSome then
+      b := true
+      break
     let some info := env.find? (Compiler.mkUnsafeRecName n) <|> env.find? n | continue
     if (← mentionsMarkDeep (markedType env info)) then
       b := true

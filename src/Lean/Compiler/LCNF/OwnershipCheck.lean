@@ -1422,6 +1422,45 @@ partial def translateToCore (d : Decl .impure)
               }
               return .letDecl x .shared (some x) (.oproj slot yid) (← go ctx' k)
             else
+              -- Multi-level unique non-downgradeable projection chain (`rootP -> ... -> y -> x`)
+              -- where the intermediate projection `y` is un-`inc`'d, un-borrowed, and dead in `k`
+              -- with no sibling live/promoted projections: probe `y` for readability and attach `x`
+              -- directly to `(rootP, rootSlot)` so `inc x 1; ... dec rootP 1` promotes & unpromotes `x`.
+              let collapsedRoot? : Option (FVarId × Nat × Nat) ← do
+                if isND && wantUniq && !ctx.incdProjFVars.contains y &&
+                    !ctx.borrowedFVars.contains y && !ctx.persistentFVars.contains y then
+                  let usesK := codeFreeUses {} k
+                  if !usesK.contains y then
+                    let scopeProjs := (← get).oprojInScope
+                    match scopeProjs.findRev? (fun (cfv, _, _, _, wU, _) => cfv == y && wU) with
+                    | some (_, _, rootP, rootSlot, _, _) =>
+                      let hasConflict := scopeProjs.any fun (cfv, _, p, s, _, _) =>
+                        cfv != y && (p == y || (p == rootP && s == rootSlot)) &&
+                        (ctx.incdProjFVars.contains cfv || usesK.contains cfv)
+                      if !hasConflict then
+                        if let some rootVid := ctx.varMap[rootP]? then
+                          if (← get).objVars.contains rootVid then
+                            pure (some (rootP, rootVid, rootSlot))
+                          else pure none
+                        else pure none
+                      else pure none
+                    | none => pure none
+                  else pure none
+                else pure none
+              if let some (rootP, rootVid, rootSlot) := collapsedRoot? then
+                let rootSlotNode ← ensureSlotVar rootVid rootSlot true
+                unifyVars x rootSlotNode
+                let readMid ← mintVar `_midProjRead false
+                modify fun s => { s with oprojInScope := s.oprojInScope.push (ld.fvarId, x, rootP, rootSlot, true, true) }
+                let ctx1 := { ctx with
+                  varMap := ctx.varMap.insert ld.fvarId x
+                  borrowedFVars := bFVars
+                  borrowedRootFVars := bRoots
+                  uniqueHintFVars := ctx.uniqueHintFVars.insert ld.fvarId
+                  unownedProjFVars := ctx.unownedProjFVars.insert ld.fvarId
+                }
+                return .letDecl readMid .shared none (.isShared yid)
+                  (.letDecl x .unique (some x) (.oproj rootSlot rootVid) (← go ctx1 k))
               let own : Verification.ParamOwn := if wantUniq then .unique else .shared
               modify fun s => { s with oprojInScope := s.oprojInScope.push (ld.fvarId, x, y, slot, wantUniq, wantUniq) }
               let uHints := if wantUniq then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars

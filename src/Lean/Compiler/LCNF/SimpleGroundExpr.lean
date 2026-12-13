@@ -10,6 +10,7 @@ public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.PassManager
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.NonDowngradeable
+import Lean.Compiler.LCNF.Secret.Basic
 import Init.While
 
 /-!
@@ -408,6 +409,12 @@ where
     | _ => failure
 
 
+partial def hasSecretPrefix (env : Environment) : Name → Bool
+  | .anonymous => false
+  | n => Secret.isSecretFn env n || match n with
+    | .str p _ | .num p _ => hasSecretPrefix env p
+    | .anonymous => false
+
 /--
 Detect whether `d` can be compiled to a `SimpleGroundExpr`. If it can record the associated
 `SimpleGroundExpr` into the environment for later processing by code emission.
@@ -415,6 +422,7 @@ Detect whether `d` can be compiled to a `SimpleGroundExpr`. If it can record the
 def Decl.detectSimpleGround (d : Decl .impure) : CompilerM Unit := do
   let env ← getEnv
   if d.resultOwn == .unique then return ()
+  if hasSecretPrefix env d.name then return ()
   if let some monoDecl ← getMonoDecl? d.name then
     if isNonDowngradeableMonoResult env monoDecl.type then return ()
   let .code code := d.value | return ()

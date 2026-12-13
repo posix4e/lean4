@@ -153,6 +153,13 @@ public protected def Backend.decodeToml (v : Value) : EDecodeM Backend := do
 
 public instance : DecodeToml Backend := ⟨Backend.decodeToml⟩
 
+public protected def SecretAudit.decodeToml (v : Value) : EDecodeM SecretAudit := do
+  match SecretAudit.ofString? (← v.decodeString) with
+  | some v => return v
+  | none => throwDecodeErrorAt v.ref "expected one of 'default' ('auto'/'warn') or 'strict'"
+
+public instance : DecodeToml SecretAudit := ⟨SecretAudit.decodeToml⟩
+
 public partial def decodeLeanOptionsAux
   (v : Value) (k : Name) (vs : EDecodeM (Array LeanOption))
 : EDecodeM (Array LeanOption) :=

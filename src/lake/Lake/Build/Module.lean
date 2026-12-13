@@ -867,6 +867,7 @@ public def Module.clearOutputHashesCore (mod : Module) : IO PUnit := do
     clearFileHash mod.irSigFile
     clearFileHash mod.irFile
     clearFileHash mod.cFile
+    clearFileHash mod.cSecretManifestFile
     clearFileHash mod.bcFile
   catch e =>
     error s!"failed to remove output hashes: {e}"
@@ -890,6 +891,7 @@ public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
     removeFileIfExists mod.irSigFile
     removeFileIfExists mod.irFile
     removeFileIfExists mod.cFile
+    removeFileIfExists mod.cSecretManifestFile
     removeFileIfExists mod.bcFile
   catch e =>
     error s!"failed to remove output artifacts: {e}"
@@ -905,6 +907,7 @@ public def Module.clearIROutputHashes (mod : Module) : IO PUnit := do
     clearFileHash mod.irSigFile
     clearFileHash mod.irFile
     clearFileHash mod.cFile
+    clearFileHash mod.cSecretManifestFile
   catch e =>
     error s!"failed to remove IR output hashes: {e}"
 
@@ -915,6 +918,7 @@ public def Module.clearIROutputArtifacts (mod : Module) : IO PUnit := do
     removeFileIfExists mod.irSigFile
     removeFileIfExists mod.irFile
     removeFileIfExists mod.cFile
+    removeFileIfExists mod.cSecretManifestFile
   catch e =>
     error s!"failed to remove IR output artifacts: {e}"
   finally
@@ -932,6 +936,7 @@ public def Module.cacheOutputHashes (mod : Module) : IO PUnit := do
     cacheFileHashIfExists mod.irSigFile
     cacheFileHashIfExists mod.irFile
     cacheFileHashIfExists mod.cFile
+    cacheFileHashIfExists mod.cSecretManifestFile
     cacheFileHashIfExists mod.bcFile
   catch e =>
     error s!"failed to save output hashes: {e}"
@@ -948,6 +953,7 @@ def ModuleOutputDescrs.resolve
     ir? := ← descrs.ir?.mapM resolve
     ilean := ← resolve descrs.ilean
     c? := ← descrs.c?.mapM resolve
+    cSecretJson? := ← descrs.cSecretJson?.mapM resolve
     ltar? := ← descrs.ltar?.mapM resolve
   }
   if Lean.Internal.hasLLVMBackend () then
@@ -1006,6 +1012,7 @@ def Module.cacheOutputArtifacts
     ir? := ← cacheIf? (isModule && !postponesCompile) mod.irFile "ir"
     ilean := ← cache mod.ileanFile "ilean"
     c? := ← cacheIf? (!(isModule && postponesCompile)) mod.cFile "c"
+    cSecretJson? := ← cacheIf? (!(isModule && postponesCompile) && (← mod.cSecretManifestFile.pathExists)) mod.cSecretManifestFile "c.secret.json"
     bc? := ← cacheIf? (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
     ltar? := ← cacheIf? (← mod.ltarFile.pathExists) mod.ltarFile "ltar"
   }
@@ -1035,6 +1042,7 @@ def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) :
     irSig? := ← restoreSome mod.irSigFile cached.irSig?
     ir? := ← restoreSome mod.irFile cached.ir?
     c? := ← restoreSome mod.cFile cached.c?
+    cSecretJson? := ← restoreSome mod.cSecretManifestFile cached.cSecretJson?
     bc? := ← restoreSome mod.bcFile cached.bc?
     ltar? := ← restoreSome mod.ltarFile cached.ltar?
   }
@@ -1083,6 +1091,8 @@ public protected def Module.getMTime
     -- When code generation is postponed, `irArts` produces the IR and `.c` on its own schedule.
     unless skipIR do
       mtime := max mtime (← getMTime self.cFile)
+      if (← self.cSecretManifestFile.pathExists) then
+        mtime := max mtime (← getMTime self.cSecretManifestFile)
       if isModule then
         mtime := mtime
         |> max (← getMTime self.irSigFile)
@@ -1105,6 +1115,7 @@ def ModuleOutputArtifacts.setMTime (self : ModuleOutputArtifacts) (mtime : MTime
     irSig? := self.irSig?.map ({· with mtime})
     ir? := self.ir?.map ({· with mtime})
     c? := self.c?.map ({· with mtime})
+    cSecretJson? := self.cSecretJson?.map ({· with mtime})
     bc? := self.bc?.map ({· with mtime})
   }
 
@@ -1121,11 +1132,17 @@ def Module.mkArtifacts (mod : Module) (srcFile : FilePath) (isModule : Bool) : M
 
 def Module.computeIRArtifacts
   (mod : Module) (elabArts : ModuleOutputArtifacts) (reuse : Bool)
-: FetchM ModuleOutputArtifacts :=
+: FetchM ModuleOutputArtifacts := do
+  let cs? ←
+    if (← mod.cSecretManifestFile.pathExists) then
+      pure <| some (← compute mod.cSecretManifestFile "c.secret.json")
+    else
+      pure none
   return {elabArts with
     irSig? := some <| ← compute mod.irSigFile "ir.sig"
     ir? := some <| ← compute mod.irFile "ir"
     c? := some <| ← compute mod.cFile "c"
+    cSecretJson? := cs?
     ltar? := if reuse then elabArts.ltar? else none
   }
 where
@@ -1145,6 +1162,7 @@ def Module.computeArtifacts
     irSig? := ← computeIf (isModule && !skipIR) mod.irSigFile "ir.sig"
     ir? := ← computeIf (isModule && !skipIR) mod.irFile "ir"
     c? := ← computeIf (!(isModule && skipIR)) mod.cFile "c"
+    cSecretJson? := ← computeIf (!(isModule && skipIR) && (← mod.cSecretManifestFile.pathExists)) mod.cSecretManifestFile "c.secret.json"
     bc? := ← computeIf (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
     ltar? :=  ← computeIf (← mod.ltarFile.pathExists) mod.ltarFile "ltar"
   }
@@ -1188,6 +1206,8 @@ def Module.packLtar
     if let some art := arts.ir? then
       args := addArt args "0" art
     if let some art := arts.c? then
+      args := addArt args "1" art
+    if let some art := arts.cSecretJson? then
       args := addArt args "1" art
     if Lean.Internal.hasLLVMBackend () then
       let some art := arts.bc?
@@ -1559,9 +1579,16 @@ def Module.recBuildLeanCToOExport (self : Module) : FetchM (Job FilePath) := do
   let suffix := if (← getIsVerbose) then " (with exports)" else ""
   withRegisterJob s!"{self.name}:c.o{suffix}" <| withCurrPackage self.pkg do
   -- TODO: add option to pass a target triplet for cross compilation
-  let leancArgs := self.leancArgs ++ #["-DLEAN_EXPORTING"]
   let leanIncludeDir? ← self.pkg.getLeanIncludeDir?
-  Internal.buildLeanO self.coExportFile (← self.c.fetch) self.weakLeancArgs leancArgs leanIncludeDir?
+  let irJob ← self.irArts.fetch
+  let cJob ← self.c.fetch
+  irJob.bindM (sync := true) fun arts => do
+    let hasSecret ← hasNonEmptySecretManifest (arts.cSecretJson?.map (·.path))
+    let lean ← getLeanInstall
+    let isX86_64 := isX86_64CcTarget lean.cc (lean.ccFlags ++ self.weakLeancArgs ++ self.leancArgs)
+    let secretArgs := if hasSecret then secretHardenedLeancArgs isX86_64 else #[]
+    let leancArgs := self.leancArgs ++ #["-DLEAN_EXPORTING"] ++ secretArgs
+    Internal.buildLeanO self.coExportFile cJob self.weakLeancArgs leancArgs leanIncludeDir?
 
 /-- The `ModuleFacetConfig` for the builtin `coExportFacet`. -/
 public def Module.coExportFacetConfig : ModuleFacetConfig coExportFacet :=
@@ -1576,7 +1603,15 @@ def Module.recBuildLeanCToONoExport (self : Module) : FetchM (Job FilePath) := d
   withRegisterJob s!"{self.name}:c.o{suffix}" <| withCurrPackage self.pkg do
   -- TODO: add option to pass a target triplet for cross compilation
   let leanIncludeDir? ← self.pkg.getLeanIncludeDir?
-  Internal.buildLeanO self.coNoExportFile (← self.c.fetch) self.weakLeancArgs self.leancArgs leanIncludeDir?
+  let irJob ← self.irArts.fetch
+  let cJob ← self.c.fetch
+  irJob.bindM (sync := true) fun arts => do
+    let hasSecret ← hasNonEmptySecretManifest (arts.cSecretJson?.map (·.path))
+    let lean ← getLeanInstall
+    let isX86_64 := isX86_64CcTarget lean.cc (lean.ccFlags ++ self.weakLeancArgs ++ self.leancArgs)
+    let secretArgs := if hasSecret then secretHardenedLeancArgs isX86_64 else #[]
+    let leancArgs := self.leancArgs ++ secretArgs
+    Internal.buildLeanO self.coNoExportFile cJob self.weakLeancArgs leancArgs leanIncludeDir?
 
 /-- The `ModuleFacetConfig` for the builtin `coNoExportFacet`. -/
 public def Module.coNoExportFacetConfig : ModuleFacetConfig coNoExportFacet :=
@@ -1628,11 +1663,13 @@ def recComputeModuleLinkInfo
   -/
   let mut objJobs := #[]
   let mut libJobs := #[]
+  let mut irJobs := #[← root.irArts.fetch]
   for facet in root.nativeFacets shouldExport do
     objJobs := objJobs.push <| ← facet.fetch root
   let some imports ← (← root.transImports.fetch).waitUnlessCanceled?
     | error s!"bad imports (see the '{root.name.toString}' job for details)"
   for mod in imports do
+    irJobs := irJobs.push <| ← mod.irArts.fetch
     for facet in mod.nativeFacets shouldExport do
       objJobs := objJobs.push <| ← facet.fetch mod
   for link in root.lib.moreLinkObjs do
@@ -1649,14 +1686,20 @@ def recComputeModuleLinkInfo
   for dep in deps do
     for lib in dep.externLibs do
       objJobs := objJobs.push <| ← lib.static.fetch
+  let irArtsJob := Job.collectArray irJobs "Module.secretManifests"
   let objsJob := Job.collectArray objJobs "Module.moreLinkObjs"
   let libsJob := Job.collectArray libJobs "Module.moreLinkLibs"
+  irArtsJob.bindM (sync := true) fun irArts =>
   objsJob.bindM (sync := true) fun objs =>
   libsJob.mapM (sync := true) fun libs => do
+    let secretManifests := irArts.filterMap fun a => a.cSecretJson?.map (·.path)
+    for a in irArts do
+      if let some cs := a.cSecretJson? then
+        addTrace cs.trace
     addPureTrace root.lib.linkArgs "Module.moreLinkArgs"
     setTraceCaption s!"{root.name.toString}:linkInfo"
     let args := root.lib.weakLinkArgs ++ root.lib.linkArgs
-    return {args, objs, libs}
+    return {args, objs, libs, secretManifests}
 
 /-- The `ModuleFacetConfig` for the builtin `linkInfoExportFacet`. -/
 public def Module.linkInfoExportFacetConfig : ModuleFacetConfig linkInfoExportFacet :=

@@ -8,7 +8,7 @@
 name = "lean4"
 bootstrap = true
 
-defaultTargets = ["Init", "Std", "Lean", "LeanExport", "Lake", "LakeMain", "LeanIR", "Leanc", "LeanChecker"]
+defaultTargets = ["Init", "Std", "Lean", "LeanExport", "Lake", "LakeMain", "LeanIR", "Leanc", "LeanChecker", "LeanBinCheck"]
 
 # Have Lake use CMake's build type (e.g., `Release`, `Debug`) where possible
 buildType = "${CMAKE_BUILD_TYPE_TOML}"
@@ -112,4 +112,9 @@ defaultFacets = ["static"]
 
 [[lean_lib]]
 name = "LeanChecker"
+defaultFacets = ["static"]
+
+[[lean_lib]]
+name = "LeanBinCheck"
+globs = ["LeanBinCheck", "Lean.Compiler.BinCheck", "Lean.Compiler.BinCheck.*"]
 defaultFacets = ["static"]

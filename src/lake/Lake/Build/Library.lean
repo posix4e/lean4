@@ -98,10 +98,16 @@ public def LeanLib.leanArtsFacetConfig : LibraryFacetConfig leanArtsFacet :=
   let mods ← (← self.modules.fetch).await
   let oJobs ← mods.flatMapM fun mod =>
     mod.nativeFacets shouldExport |>.mapM (·.fetch mod)
+  let irJobs ← mods.mapM (·.irArts.fetch)
   let moreOJobs ← self.moreLinkObjs.mapM (·.fetchIn self.pkg)
   let libFile := if shouldExport then self.staticExportLibFile else self.staticLibFile
   let bootstrap := self.pkg.bootstrap
+  (Job.collectArray irJobs "irArts").bindM (sync := true) fun irArts =>
   (Job.collectArray (oJobs ++ moreOJobs) "objs").mapM fun oFiles => do
+    let secretManifests := irArts.filterMap fun a => a.cSecretJson?.map (·.path)
+    for a in irArts do
+      if let some cs := a.cSecretJson? then
+        addTrace cs.trace
     let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
       if bootstrap then
         -- The Lean core build is not built with the bundled `llvm-ar`,
@@ -124,6 +130,8 @@ public def LeanLib.leanArtsFacetConfig : LibraryFacetConfig leanArtsFacet :=
           compileStaticLib libFile oFiles (← getLeanAr)
       else
         compileStaticLib libFile oFiles (← getLeanAr)
+    if !bootstrap && !secretManifests.isEmpty then
+      discard <| mergeSecretManifests (art.path.addExtension "secret.json") secretManifests
     return art.path
 
 /-- The `LibraryFacetConfig` for the builtin `staticFacet`. -/
@@ -141,6 +149,7 @@ def LeanLib.recBuildShared (self : LeanLib) : FetchM (Job Dynlib) := do
   let mods ← (← self.modules.fetch).await
   let objJobs ← mods.flatMapM fun mod =>
     mod.nativeFacets true |>.mapM (·.fetch mod)
+  let irJobs ← mods.mapM (·.irArts.fetch)
   let objJobs ← self.moreLinkObjs.foldlM (init := objJobs)
     (·.push <$> ·.fetchIn self.pkg)
   let libJobs ← id do
@@ -160,8 +169,19 @@ def LeanLib.recBuildShared (self : LeanLib) : FetchM (Job Dynlib) := do
     let jobs ← self.pkg.externLibs.foldlM
       (·.push <$> ·.dynlib.fetch) jobs
     return jobs
-  buildLeanSharedLib self.libName self.sharedLibFile objJobs libJobs
+  let bootstrap := self.pkg.bootstrap
+  let sharedJob ← buildLeanSharedLib self.libName self.sharedLibFile objJobs libJobs
     self.weakLinkArgs self.linkArgs self.isPlugin
+  (Job.collectArray irJobs "irArts").bindM (sync := true) fun irArts =>
+  sharedJob.mapM fun dynlib => do
+    if !bootstrap then
+      let secretManifests := irArts.filterMap fun a => a.cSecretJson?.map (·.path)
+      for a in irArts do
+        if let some cs := a.cSecretJson? then
+          addTrace cs.trace
+      if !secretManifests.isEmpty then
+        finalizeLinkedSecretTarget dynlib.path secretManifests self.secretAudit
+    return dynlib
 
 /-- The `LibraryFacetConfig` for the builtin `sharedFacet`. -/
 public def LeanLib.sharedFacetConfig : LibraryFacetConfig sharedFacet :=
