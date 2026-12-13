@@ -568,6 +568,39 @@ private partial def hasIncIn (x : FVarId) (c : Code .impure) : Bool :=
   | .cases cs => cs.alts.any fun alt => hasIncIn x alt.getCode
   | .jmp .. | .return .. | .unreach .. => false
 
+/-- Check that `child` is `inc`'d in `c`, and on every path in `c` that `inc`s `child`, `Code.inc child`
+    strictly precedes any `dec`, `del`, `oset`/`setTag`, `reset`, or consuming use of `parent`. -/
+private partial def incStrictlyBeforeParentMod (child parent : FVarId) (c : Code .impure) : Bool :=
+  hasIncIn child c && go c
+where
+  argIsParent : LCNF.Arg .impure → Bool
+    | .fvar v => v == parent
+    | .erased => false
+  go (code : Code .impure) : Bool :=
+    if !hasIncIn child code then true
+    else match code with
+      | .inc v n _ _ k =>
+        if v == child && n > 0 then true
+        else if v == parent then false
+        else go k
+      | .dec v _ _ _ _ k | .del v k | .oset v _ _ k | .setTag v _ k =>
+        if v == parent then false else go k
+      | .uset _ _ _ k | .sset _ _ _ _ _ k => go k
+      | .let ld k =>
+        let killsParent := match ld.value with
+          | .reset _ p => p == parent
+          | .ctor _ as | .reuse _ _ _ as | .pap _ as => as.any argIsParent
+          | .fvar g as => g == parent || as.any argIsParent
+          | _ => false
+        if killsParent then false else go k
+      | .cases cs =>
+        if cs.discr == parent then false
+        else cs.alts.all fun alt => go alt.getCode
+      | .jp jd k => go jd.value && go k
+      | .jmp _ as => !as.any argIsParent
+      | .return v => v != parent
+      | .unreach .. => true
+
 /-- Check whether `x` receives any `Code.dec` inside `c`. -/
 private partial def hasDecIn (x : FVarId) (c : Code .impure) : Bool :=
   match c with
@@ -924,8 +957,11 @@ private structure ScopeCtx where
   retTyNode? : Option Nat
   borrowedFVars : FVarIdSet
   persistentFVars : FVarIdSet
-  /-- Non-`@*` projections copied out via `inc` from a `@*` container (rebound to `.dummySharedObj` at `inc`). -/
-  sharedProjCopyFVars : FVarIdSet := {}
+  /-- Non-`@*` projections (`childFVar ↦ rootParentFVar`) copied out via `inc` from a `@*` container before
+      any modification/drop of `rootParentFVar` (retaining real `.oproj` loan up to `inc`, then rebinding to `.dummySharedObj`). -/
+  sharedProjCopyFVars : Std.HashMap FVarId FVarId := {}
+  /-- Transitive root `@*` container `FVarId` for borrowed element/field projections (`childFVar ↦ rootParentFVar`). -/
+  borrowedRootFVars : Std.HashMap FVarId FVarId := {}
   uniqueHintFVars : FVarIdSet := {}
   /-- Un-`inc`'d `oproj` `FVarId`s (`owners == 0`, so never auto-dropped on scalar `ctorAlt`s). -/
   unownedProjFVars : FVarIdSet := {}
@@ -1357,26 +1393,34 @@ partial def translateToCore (d : Decl .impure)
                   pure (ctx1, id)
               return .letDecl readTmp .shared none (.isShared yid)
                 (.letDecl x .shared (some x) (.dummySharedObj x) (dWrap (← go ctx2 k)))
-            -- Shared (non-`@*`) field copied out via `inc` from a `@*` container on a slot that never
-            -- has `@*` projections: bind as borrowed (`owners = 0`) until `inc` materializes a detached
-            -- `.dummySharedObj` (`borrowed = false`), so `inc` on the shared field never downgrades `@*` siblings.
+            -- Shared (non-`@*`) field copied out via `inc` from a `@*` container (or its borrowed element
+            -- projection) on a slot that never has `@*` projections, where `inc` strictly precedes any
+            -- modification/drop of `rootP`: emit real `.oproj slot yid` (preserving the `x → rootP` active
+            -- loan in `OwnershipCore` up to `Code.inc`) and rebind to `.dummySharedObj` at `Code.inc` after
+            -- probing both `rootP` and `x`.
+            let bRoots := match ctx.borrowedRootFVars[y]? with
+              | some r => ctx.borrowedRootFVars.insert ld.fvarId r
+              | none => ctx.borrowedRootFVars
+            let sharedRoot? : Option FVarId :=
+              if ctx.uniqueHintFVars.contains y && !ctx.borrowedFVars.contains y then some y
+              else ctx.borrowedRootFVars[y]?
             let sharedFieldCopyFromUniqueParent :=
-              !wantUniq && ctx.uniqueHintFVars.contains y && !ctx.borrowedFVars.contains y &&
-              !isFollowedByResetJpOn y k &&
-              hasIncIn ld.fvarId k && !hasUniqUsedOprojOnSlot ctx.uniqUsed y slot k &&
-              (hasDecIn y k || hasOsetOrDelIn y k)
-            if sharedFieldCopyFromUniqueParent then
-              markStructVar x
-              modify fun s => { s with globalConsts := s.globalConsts.push (x, sNode) }
-              let readTmp ← mintVar `_projRead false
+              match sharedRoot? with
+              | some rootP =>
+                !wantUniq && !isFollowedByResetJpOn y k &&
+                incStrictlyBeforeParentMod ld.fvarId rootP k &&
+                !hasUniqUsedOprojOnSlot ctx.uniqUsed y slot k &&
+                (rootP != y || hasDecIn y k || hasOsetOrDelIn y k)
+              | none => false
+            if let (true, some rootP) := (sharedFieldCopyFromUniqueParent, sharedRoot?) then
               let ctx' := { ctx with
                 varMap := ctx.varMap.insert ld.fvarId x
                 borrowedFVars := bFVars.insert ld.fvarId
-                sharedProjCopyFVars := ctx.sharedProjCopyFVars.insert ld.fvarId
+                borrowedRootFVars := bRoots
+                sharedProjCopyFVars := ctx.sharedProjCopyFVars.insert ld.fvarId rootP
                 unownedProjFVars := ctx.unownedProjFVars.insert ld.fvarId
               }
-              return .letDecl readTmp .shared none (.isShared yid)
-                (.letDecl x .shared (some x) (.globalConst x) (← go ctx' k))
+              return .letDecl x .shared (some x) (.oproj slot yid) (← go ctx' k)
             else
               let own : Verification.ParamOwn := if wantUniq then .unique else .shared
               modify fun s => { s with oprojInScope := s.oprojInScope.push (ld.fvarId, x, y, slot, wantUniq, wantUniq) }
@@ -1384,6 +1428,7 @@ partial def translateToCore (d : Decl .impure)
               let ctx1 := { ctx with
                 varMap := ctx.varMap.insert ld.fvarId x
                 borrowedFVars := bFVars
+                borrowedRootFVars := bRoots
                 uniqueHintFVars := uHints
                 unownedProjFVars := ctx.unownedProjFVars.insert ld.fvarId
               }
@@ -1582,17 +1627,27 @@ partial def translateToCore (d : Decl .impure)
                 let sNode ← ensureSlotVar pid 0 false
                 let x ← mintVar ld.binderName true isND
                 unifyVars x sNode
+                let rootParent? : Option FVarId :=
+                  if ctx.uniqueHintFVars.contains parent && !ctx.borrowedFVars.contains parent then some parent
+                  else ctx.borrowedRootFVars[parent]?
+                let bRoots := match rootParent? with
+                  | some rootP => ctx.borrowedRootFVars.insert ld.fvarId rootP
+                  | none => ctx.borrowedRootFVars
+                let shCopy := match rootParent? with
+                  | some rootP =>
+                    if !ctx.uniqUsed.contains ld.fvarId && !isND &&
+                        incStrictlyBeforeParentMod ld.fvarId rootP k then
+                      ctx.sharedProjCopyFVars.insert ld.fvarId rootP
+                    else ctx.sharedProjCopyFVars
+                  | none => ctx.sharedProjCopyFVars
                 let ctx' := { ctx with
                   varMap := ctx.varMap.insert ld.fvarId x
                   borrowedFVars := ctx.borrowedFVars.insert ld.fvarId
+                  borrowedRootFVars := bRoots
+                  sharedProjCopyFVars := shCopy
                   unownedProjFVars := ctx.unownedProjFVars.insert ld.fvarId
                 }
-                if hasIncIn ld.fvarId k then
-                  markStructVar x
-                  modify fun s => { s with globalConsts := s.globalConsts.push (x, sNode) }
-                  return preChk (.letDecl x .shared (some x) (.globalConst x) (← go ctx' k))
-                else
-                  return preChk (.letDecl x .shared (some x) (.oproj 0 pid) (← go ctx' k))
+                return preChk (.letDecl x .shared (some x) (.oproj 0 pid) (← go ctx' k))
             let x ← mintVar ld.binderName false
             let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
             return preChk (.letDecl x .shared none (.litNat 0) (← go ctx' k))
@@ -2007,21 +2062,32 @@ partial def translateToCore (d : Decl .impure)
 
       | .inc x n _ p k =>
         let xid := ctx.varMap.getD x 0
-        if ctx.sharedProjCopyFVars.contains x && (← get).objVars.contains xid && n > 0 then
-          let xOwned ← mintVar `_shProj true
-          unifyVars xOwned xid
-          markStructVar xOwned
-          let ctx' := { ctx with
-            varMap := ctx.varMap.insert x xOwned
-            borrowedFVars := ctx.borrowedFVars.erase x
-            sharedProjCopyFVars := ctx.sharedProjCopyFVars.erase x
-            unownedProjFVars := ctx.unownedProjFVars.erase x
-            incdProjFVars := ctx.incdProjFVars.insert x
-            incdFVars := if n > 1 then ctx.incdFVars.insert x else ctx.incdFVars
-          }
-          let k' ← go ctx' k
-          let body := if n > 1 then .inc xOwned (n - 1) false k' else k'
-          return .letDecl xOwned .shared (some xOwned) (.dummySharedObj xOwned) body
+        if let some parentFVar := ctx.sharedProjCopyFVars[x]? then
+          if (← get).objVars.contains xid && n > 0 then
+            let parentVid := ctx.varMap.getD parentFVar 0
+            let readChild ← mintVar `_shChildRead false
+            let xOwned ← mintVar `_shProj true
+            unifyVars xOwned xid
+            markStructVar xOwned
+            let ctx' := { ctx with
+              varMap := ctx.varMap.insert x xOwned
+              borrowedFVars := ctx.borrowedFVars.erase x
+              borrowedRootFVars := ctx.borrowedRootFVars.erase x
+              sharedProjCopyFVars := ctx.sharedProjCopyFVars.erase x
+              unownedProjFVars := ctx.unownedProjFVars.erase x
+              incdProjFVars := ctx.incdProjFVars.insert x
+              incdFVars := if n > 1 then ctx.incdFVars.insert x else ctx.incdFVars
+            }
+            let k' ← go ctx' k
+            let body := if n > 1 then .inc xOwned (n - 1) false k' else k'
+            let inner : PreCode :=
+              .letDecl readChild .shared none (.isShared xid)
+                (.letDecl xOwned .shared (some xOwned) (.dummySharedObj xOwned) body)
+            if (← get).objVars.contains parentVid then
+              let readParent ← mintVar `_shParentRead false
+              return .letDecl readParent .shared none (.isShared parentVid) inner
+            else
+              return inner
         if p && ctx.persistentFVars.contains x && !ctx.claimTracked.contains x &&
             (← get).objVars.contains xid && n > 0 then
           let xOwned ← mintVar `_pconst true

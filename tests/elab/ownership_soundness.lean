@@ -172,6 +172,9 @@ open Lean Elab Command in
 @[noinline] def correspSinkPair (p : CorrespPair) : UInt64 :=
   p.fst.a
 
+@[noinline] def correspConsumePair (p : @* CorrespPair) : @* CorrespPair :=
+  p
+
 @[noinline] def correspBorrowAndConsumePair (x : @& CorrespBox) (p : @* CorrespPair) : UInt64 :=
   x.a + p.snd.a
 
@@ -559,5 +562,95 @@ private def boxCtorInfo : CtorInfo :=
       match stepsN [fnBorrowConsume, fnRepro4] 30 (mkEntryState fnRepro4 mkPairHeap [(1, .ptr (.heap 2))]) with
       | .stuck .useAfterFree => pure ()
       | other => throwError m!"expected Repro 4 ImpureSemantics .stuck .useAfterFree, got {repr other}"
+
+    -- Repro 5 (`sharedFieldCopyFromUniqueParent` UAF #109:
+    -- `let x := oproj[0] p; dec p 1; inc x 1; return x` with `p : @* Obj`, `x : Obj` shared):
+    do
+      let pPair : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `p, type := ImpureType.object, own := .unique }
+      let xDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `x, type := ImpureType.object,
+          value := .oproj 0 pPair.fvarId, own := .shared }
+      let body5 : LCNF.Code .impure :=
+        .let xDecl
+          (.dec pPair.fvarId 1 false false none
+            (.inc xDecl.fvarId 1 false false
+              (.return xDecl.fvarId)))
+      let dRepro5 : LCNF.Decl .impure := {
+        name := `_repro5_shared_oproj_dec_parent_before_inc, levelParams := [], type := ImpureType.object,
+        params := #[pPair], resultOwn := .shared, value := .code body5, inlineAttr? := none
+      }
+      let tr5 ← checkSyntheticReject dRepro5 "E0006" .E0006
+      let p5Id := tr5.fn.params[0]!.id
+      match stepsN tr5.prog 30 (mkEntryState tr5.fn mkPairHeap [(p5Id, .ptr (.heap 2))]) with
+      | .stuck .useAfterFree => pure ()
+      | other => throwError m!"expected Repro 5 ImpureSemantics .stuck .useAfterFree, got {repr other}"
+
+    -- Repro 6 (`isArrayBorrowFn` UAF #109:
+    -- `let x := Array.ugetBorrowed arr idx; dec arr 1; inc x 1; return x` with `arr : @* Obj`, `idx : USize`):
+    do
+      let pArr : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `arr, type := ImpureType.object, own := .unique }
+      let pIdx : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `idx, type := ImpureType.usize, own := .shared }
+      let xDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `x, type := ImpureType.object,
+          value := .fap ``Array.ugetBorrowed #[.erased, .fvar pArr.fvarId, .fvar pIdx.fvarId, .erased],
+          own := .shared }
+      let body6 : LCNF.Code .impure :=
+        .let xDecl
+          (.dec pArr.fvarId 1 false false none
+            (.inc xDecl.fvarId 1 false false
+              (.return xDecl.fvarId)))
+      let dRepro6 : LCNF.Decl .impure := {
+        name := `_repro6_ugetBorrowed_dec_arr_before_inc, levelParams := [], type := ImpureType.object,
+        params := #[pArr, pIdx], resultOwn := .shared, value := .code body6, inlineAttr? := none
+      }
+      let tr6 ← checkSyntheticReject dRepro6 "E0006" .E0006
+      let arr6Id := tr6.fn.params[0]!.id
+      let idx6Id := tr6.fn.params[1]!.id
+      match stepsN tr6.prog 30 (mkEntryState tr6.fn mkPairHeap [(arr6Id, .ptr (.heap 2)), (idx6Id, .scalar 0)]) with
+      | .stuck .useAfterFree => pure ()
+      | other => throwError m!"expected Repro 6 ImpureSemantics .stuck .useAfterFree, got {repr other}"
+
+    -- Repro 7 (Move parent via consuming `.fap` before `inc x 1` on shared child projection:
+    -- `let x := oproj[0] p; _u := correspConsumePair p; dec _u 1; inc x 1; return x` -> `E0006`):
+    do
+      let pPair : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `p, type := ImpureType.object, own := .unique }
+      let xDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `x, type := ImpureType.object,
+          value := .oproj 0 pPair.fvarId, own := .shared }
+      let moveCall : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `_u, type := ImpureType.object,
+          value := .fap ``correspConsumePair #[.fvar pPair.fvarId], own := .unique }
+      let body7 : LCNF.Code .impure :=
+        .let xDecl (.let moveCall (.dec moveCall.fvarId 1 false false none (.inc xDecl.fvarId 1 false false (.return xDecl.fvarId))))
+      let dRepro7 : LCNF.Decl .impure := {
+        name := `_repro7_shared_oproj_move_parent_before_inc, levelParams := [], type := ImpureType.object,
+        params := #[pPair], resultOwn := .shared, value := .code body7, inlineAttr? := none
+      }
+      let _ ← checkSyntheticReject dRepro7 "E0006" .E0006
+
+    -- Repro 8 (2-level nested UAF `Array.ugetBorrowed` -> `oproj` -> `dec arr 1` -> `inc f 1` -> `E0006`):
+    do
+      let pArr : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `arr, type := ImpureType.object, own := .unique }
+      let pIdx : LCNF.Param .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `idx, type := ImpureType.usize, own := .shared }
+      let eDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `e, type := ImpureType.object,
+          value := .fap ``Array.ugetBorrowed #[.erased, .fvar pArr.fvarId, .fvar pIdx.fvarId, .erased],
+          own := .shared }
+      let fDecl : LCNF.LetDecl .impure :=
+        { fvarId := ← mkFreshFVarId, binderName := `f, type := ImpureType.object,
+          value := .oproj 0 eDecl.fvarId, own := .shared }
+      let body8 : LCNF.Code .impure :=
+        .let eDecl (.let fDecl (.dec pArr.fvarId 1 false false none (.inc fDecl.fvarId 1 false false (.return fDecl.fvarId))))
+      let dRepro8 : LCNF.Decl .impure := {
+        name := `_repro8_nested_borrow_dec_arr_before_inc, levelParams := [], type := ImpureType.object,
+        params := #[pArr, pIdx], resultOwn := .shared, value := .code body8, inlineAttr? := none
+      }
+      let _ ← checkSyntheticReject dRepro8 "E0006" .E0006
 
 end CorrespondenceTest
