@@ -66,6 +66,7 @@ inductive Ownership where
   | shared
   | borrowed
   | unique
+  | stackLocal
   deriving Inhabited, BEq, DecidableEq, Repr, Hashable
 
 structure Param (pu : Purity) where
@@ -388,7 +389,11 @@ structure LetDecl (pu : Purity) where
 
 @[inline]
 def LetDecl.isUnique (d : LetDecl pu) : Bool :=
-  d.own == .unique
+  d.own == .unique || d.own == .stackLocal
+
+@[inline]
+def LetDecl.isStackLocal (d : LetDecl pu) : Bool :=
+  d.own == .stackLocal
 
 mutual
 

@@ -868,6 +868,26 @@ static inline lean_object * lean_alloc_ctor(unsigned tag, unsigned num_objs, uns
     return o;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define LEAN_MAY_ALIAS __attribute__((__may_alias__))
+#else
+#define LEAN_MAY_ALIAS
+#endif
+
+typedef uint64_t LEAN_MAY_ALIAS lean_stack_word_t;
+
+#define LEAN_STACK_CTOR_WORDS(num_ptr_words, scalar_sz) \
+    (((sizeof(void*) * (size_t)(num_ptr_words) + (size_t)(scalar_sz)) + 7u) / 8u)
+
+#define LEAN_STACK_CTOR(name, num_ptr_words, scalar_sz) \
+    struct { lean_object m_header; lean_stack_word_t m_data[LEAN_STACK_CTOR_WORDS(num_ptr_words, scalar_sz)]; } name
+
+static inline lean_object * lean_init_stack_ctor(lean_object * o, size_t total_sz, unsigned tag, unsigned num_objs) {
+    assert(tag <= LeanMaxCtorTag && num_objs <= LEAN_MAX_CTOR_NUM_OBJS);
+    lean_set_non_heap_header(o, total_sz, tag, num_objs);
+    return o;
+}
+
 static inline b_lean_obj_res lean_ctor_get(b_lean_obj_arg o, unsigned i) {
     assert(i < lean_ctor_num_objs(o));
     return lean_ctor_obj_cptr(o)[i];

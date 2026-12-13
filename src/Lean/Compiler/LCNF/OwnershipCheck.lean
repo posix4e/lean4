@@ -524,7 +524,7 @@ private def prettyVarName (n : Name) : Name :=
 private def mapOwn : LCNF.Ownership → Verification.ParamOwn
   | .shared => .shared
   | .borrowed => .borrowed
-  | .unique => .unique
+  | .unique | .stackLocal => .unique
 
 /-! ## Raw Impure-LCNF → `OwnershipCore` Translation Bridge -/
 

@@ -97,6 +97,64 @@ end ImpureType
 
 open ImpureType
 
+/--
+Metadata for a `.stackLocal` constructor allocation lowered onto the C function stack frame.
+-/
+public structure StackLocalInfo where
+  fvarId : FVarId
+  binderName : Name
+  ctorInfo : CtorInfo
+  deriving Inhabited
+
+/--
+External drop callback signature:
+`(env, fnName, ctorInfo, cObjPtrExpr, cStackStructName, alreadyReleasedObjs) → Option cStatement`.
+Returning `some stmt` emits `stmt` and suppresses the default object-field decrement sequence.
+-/
+public abbrev StackDropGenerator :=
+  Environment → Name → CtorInfo → String → String → Bool → Option String
+
+/--
+External scope-exit epilogue callback signature:
+`(env, fnName, ctorInfo, cObjPtrExpr, cStackStructName) → Option cStatement`.
+-/
+public abbrev StackScopeExitGenerator :=
+  Environment → Name → CtorInfo → String → String → Option String
+
+builtin_initialize stackScopeExitGeneratorsRef : IO.Ref (Array StackScopeExitGenerator) ←
+  IO.mkRef #[]
+
+/--
+Register an optional C epilogue statement generator invoked before every `return` for each
+`.stackLocal` constructor allocation in the returning function.
+-/
+public def registerStackScopeExitGenerator (gen : StackScopeExitGenerator) : IO Unit :=
+  stackScopeExitGeneratorsRef.modify (·.push gen)
+
+unsafe def getStackScopeExitGeneratorsUnsafe : Array StackScopeExitGenerator :=
+  unsafeBaseIO stackScopeExitGeneratorsRef.get
+
+@[implemented_by getStackScopeExitGeneratorsUnsafe]
+opaque getStackScopeExitGenerators : Array StackScopeExitGenerator
+
+/--
+Optional hooks for `.stackLocal` constructor allocations, allowing downstream passes to customize
+drop or scope-exit epilogue emission without duplicating stack lowering.
+-/
+public structure StackEmitHooks where
+  /--
+  Optional custom C statement generator at `dec` (`alreadyReleasedObjs = false`) or `del`
+  (`alreadyReleasedObjs = true`) of a `.stackLocal` allocation. Returning `some stmt` emits `stmt`
+  and suppresses the default object-field decrement sequence.
+  -/
+  onStackDrop? : Option StackDropGenerator := none
+  /--
+  Optional scope-exit epilogue C statement generator invoked before every `return` for each
+  `.stackLocal` allocation in the current function.
+  -/
+  onStackScopeExit? : Option StackScopeExitGenerator := none
+  deriving Inhabited
+
 structure Context where
   /--
   Declarations from the current module in topologically sorted order.
@@ -118,6 +176,18 @@ structure Context where
   The parameters of the function that is currently being emitted.
   -/
   currParams : Array (Param .impure) := #[]
+  /--
+  `.stackLocal` constructor allocations in `currFn`, keyed by `LetDecl.fvarId`.
+  -/
+  stackLocals : Std.HashMap FVarId StackLocalInfo := {}
+  /--
+  `.stackLocal` constructor allocations in `currFn` in deterministic declaration order.
+  -/
+  stackLocalOrder : Array StackLocalInfo := #[]
+  /--
+  Optional `.stackLocal` drop and scope-exit epilogue hooks.
+  -/
+  stackHooks : StackEmitHooks := {}
 
 structure State where
   buf : String := ""
@@ -159,6 +229,33 @@ instance : EmitToString Name where
 
 instance : EmitToString FVarId where
   toEmitString fvarId := do EmitToString.toEmitString (← getBinderName fvarId)
+
+def stackStorageName (binderName : Name) : EmitM String := do
+  return "_s_" ++ (← EmitToString.toEmitString binderName)
+
+partial def collectStackLocals (code : Code .impure) : Array StackLocalInfo :=
+  go code #[]
+where
+  go (c : Code .impure) (acc : Array StackLocalInfo) : Array StackLocalInfo :=
+    match c with
+    | .let ld k =>
+      let acc := match ld.value with
+        | .ctor info _ =>
+          if ld.isStackLocal && info.isRef then
+            acc.push { fvarId := ld.fvarId, binderName := ld.binderName, ctorInfo := info }
+          else
+            acc
+        | _ => acc
+      go k acc
+    | .jp decl k =>
+      let acc := go k acc
+      go decl.value acc
+    | .cases cs =>
+      cs.alts.foldl (init := acc) fun acc alt => go alt.getCode acc
+    | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. =>
+      go k acc
+    | .return .. | .jmp .. | .unreach .. => acc
 
 def Arg.toCString (a : Arg .impure) : EmitM String := do
   match a with
@@ -583,6 +680,14 @@ where
   emitCtor (info : CtorInfo) (args : Array (Arg .impure)) : EmitM Unit := do
     if info.size == 0 && info.usize == 0 && info.ssize == 0 then do
       withEmitAssignment do emitCApp1 "lean_box" info.cidx
+    else if let some sl := (← read).stackLocals[decl.fvarId]? then do
+      let sname ← stackStorageName sl.binderName
+      let numPtrWords := info.size + info.usize
+      if info.ssize % 8 != 0 then
+        emitLn s!"{sname}.m_data[LEAN_STACK_CTOR_WORDS({numPtrWords}, {info.ssize}) - 1] = 0;"
+      withEmitAssignment do
+        emit s!"lean_init_stack_ctor(&{sname}.m_header, sizeof({sname}), {info.cidx}, {info.size})"
+      emitCtorSetArgs decl.fvarId args
     else do
       withEmitAssignment do emitAllocCtor info
       emitCtorSetArgs decl.fvarId args
@@ -815,6 +920,8 @@ partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
   | .unreach .. => emitUnreach
 where
   emitInc (fvarId : FVarId) (n : Nat) (check : Bool) : EmitM Unit := do
+    if (← read).stackLocals.contains fvarId then
+      return ()
     if n == 1 then
       let incFn := if check then "lean_inc" else "lean_inc_ref"
       emitCApp1 incFn fvarId
@@ -826,17 +933,41 @@ where
   emitDec (fvarId : FVarId) (n : Nat) (check : Bool) (objs? : Option Nat) : EmitM Unit := do
     -- Anything else is unsupported at the moment
     assert! n == 1
-    match objs? with
-    | some objs =>
-      emitCApp2 "lean_dec_ref_known" fvarId objs
-    | none =>
-      let decFn := if check then "lean_dec" else "lean_dec_ref"
-      emitCApp1 decFn fvarId
-    emitLn ";"
+    let ctx ← read
+    if let some sl := ctx.stackLocals[fvarId]? then
+      let handled ← match ctx.stackHooks.onStackDrop? with
+        | some gen =>
+          let env ← getEnv
+          let ptrExpr ← EmitToString.toEmitString sl.binderName
+          let storageExpr ← stackStorageName sl.binderName
+          match gen env ctx.currFn sl.ctorInfo ptrExpr storageExpr false with
+          | some stmt => emitLn stmt; pure true
+          | none => pure false
+        | none => pure false
+      unless handled do
+        for i in 0...sl.ctorInfo.size do
+          emit "lean_dec(lean_ctor_get("; emit fvarId; emit ", "; emit i; emitLn "));"
+    else
+      match objs? with
+      | some objs =>
+        emitCApp2 "lean_dec_ref_known" fvarId objs
+      | none =>
+        let decFn := if check then "lean_dec" else "lean_dec_ref"
+        emitCApp1 decFn fvarId
+      emitLn ";"
 
   emitDel (fvarId : FVarId) : EmitM Unit := do
-    emitCApp1 "lean_del_object" fvarId
-    emitLn ";"
+    let ctx ← read
+    if let some sl := ctx.stackLocals[fvarId]? then
+      if let some gen := ctx.stackHooks.onStackDrop? then
+        let env ← getEnv
+        let ptrExpr ← EmitToString.toEmitString sl.binderName
+        let storageExpr ← stackStorageName sl.binderName
+        if let some stmt := gen env ctx.currFn sl.ctorInfo ptrExpr storageExpr true then
+          emitLn stmt
+    else
+      emitCApp1 "lean_del_object" fvarId
+      emitLn ";"
 
   emitSetTag (fvarId : FVarId) (cidx : Nat) : EmitM Unit := do
     emitCApp2 "lean_ctor_set_tag" fvarId cidx
@@ -891,6 +1022,20 @@ where
             emitCode k
 
   emitReturn (fvarId : FVarId) : EmitM Unit := do
+    let ctx ← read
+    if !ctx.stackLocalOrder.isEmpty then
+      let gens := getStackScopeExitGenerators
+      if ctx.stackHooks.onStackScopeExit?.isSome || !gens.isEmpty then
+        let env ← getEnv
+        for sl in ctx.stackLocalOrder do
+          let storageExpr ← stackStorageName sl.binderName
+          let ptrExpr := s!"((lean_object*)&{storageExpr}.m_header)"
+          if let some hook := ctx.stackHooks.onStackScopeExit? then
+            if let some stmt := hook env ctx.currFn sl.ctorInfo ptrExpr storageExpr then
+              emitLn stmt
+          for gen in gens do
+            if let some stmt := gen env ctx.currFn sl.ctorInfo ptrExpr storageExpr then
+              emitLn stmt
     emit "return "; emit fvarId; emitLn ";"
 
   emitJmp (fvarId : FVarId) (args : Array (Arg .impure)) : EmitM Unit := do
@@ -957,14 +1102,28 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           emit p.type.toCType; emit " "; emit p.binderName
       emit ")"
 
+    let stackLocalOrder := collectStackLocals code
+    let stackLocals := stackLocalOrder.foldl (init := ({} : Std.HashMap FVarId StackLocalInfo))
+      fun acc sl => acc.insert sl.fvarId sl
+
     withEmitBlock do
       if ps.size > closureMaxArgs && isBoxedName decl.name then
         ps.size.forM fun i _ => do
           let p := ps[i]
           emit "lean_object* "; emit p.binderName; emit " = _args["; emit i; emitLn "];"
+      for sl in stackLocalOrder do
+        let sname ← stackStorageName sl.binderName
+        let numPtrWords := sl.ctorInfo.size + sl.ctorInfo.usize
+        emitLn s!"LEAN_STACK_CTOR({sname}, {numPtrWords}, {sl.ctorInfo.ssize});"
       -- goto marker for tail recursion
       emitLn "_start:"
-      withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps }) do
+      withReader (fun ctx => {
+        ctx with
+        currFn := decl.name
+        currParams := ps
+        stackLocals
+        stackLocalOrder
+      }) do
         emitCode code
 
 def emitFns : EmitM Unit := do
@@ -1179,17 +1338,26 @@ def main : EmitM Unit := do
   emitMainFnIfNeeded
   emitFileFooter
 
-public def emitCForDecls (modName : Name) (decls : Array Name) : CoreM String := do
+def emitCForDeclsCore (modName : Name) (decls : Array Name) (stackHooks : StackEmitHooks := {}) :
+    CoreM String := do
   let (localDecls, otherModuleDecls) ← collectUsedDecls decls
   let env ← getEnv
   let indexMap := getImpureDeclIndices env decls
   let localDecls := localDecls.qsort fun l r => indexMap[l.name]! < indexMap[r.name]!
   let (_, { buf, .. }) ←
     main
-      |>.run { localDecls, otherModuleDecls, modName }
+      |>.run { localDecls, otherModuleDecls, modName, stackHooks }
       |>.run {}
       |>.run (phase := .impure)
   return buf
+
+public def emitCForDecls (modName : Name) (decls : Array Name)
+    (stackHooks : StackEmitHooks := {}) : CoreM String :=
+  emitCForDeclsCore modName decls stackHooks
+
+public def emitCForDeclsWithScopeExit (modName : Name) (decls : Array Name)
+    (onScopeExit : StackScopeExitGenerator) : CoreM String :=
+  emitCForDeclsCore modName decls { onStackScopeExit? := some onScopeExit }
 
 public def emitC (modName : Name) : CoreM String := do
   emitCForDecls modName (← getLocalImpureDecls)
