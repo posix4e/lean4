@@ -8,6 +8,8 @@ module
 prelude
 public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.PassManager
+import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.NonDowngradeable
 import Init.While
 
 /-!
@@ -211,6 +213,7 @@ where
       | .str .. => failure
       go k
     | .ctor i objArgs =>
+      guard <| !isNonDowngradeableCtor (← getEnv) i.name
       if i.isScalar then
         record decl.fvarId (.arg (.tagged i.cidx))
         go k
@@ -298,6 +301,7 @@ where
       | .str v => return .string v
       | _ => failure
     | .ctor i args =>
+      guard <| !isNonDowngradeableCtor (← getEnv) i.name
       guard <| i.usize == 0 && i.ssize == 0 && !args.isEmpty
       return .ctor i.cidx (← compileArgs args) #[] #[]
     | .fap ``Name.num._override args =>
@@ -409,6 +413,10 @@ Detect whether `d` can be compiled to a `SimpleGroundExpr`. If it can record the
 `SimpleGroundExpr` into the environment for later processing by code emission.
 -/
 def Decl.detectSimpleGround (d : Decl .impure) : CompilerM Unit := do
+  let env ← getEnv
+  if d.resultOwn == .unique then return ()
+  if let some monoDecl ← getMonoDecl? d.name then
+    if isNonDowngradeableMonoResult env monoDecl.type then return ()
   let .code code := d.value | return ()
   if d.type.isPossibleRef && d.params.isEmpty then
     if let some groundExpr ← compileToSimpleGroundExpr code then

@@ -257,43 +257,51 @@ partial def readType (tvars : Array (FVarId × Nat)) (type : Expr) (inherit : Ma
     | some (_, idx) => return if t.isApp then .plain else .tvar idx
     | none => return .plain
   | .const indName _ =>
-    let some (.inductInfo ind) := (← getEnv).find? indName | return .plain
-    let args := t.getAppArgs
-    if args.size < ind.numParams then return .plain
-    if let some info ← hasTrivialStructure? indName then
-      let some (.ctorInfo ctor) := (← getEnv).find? info.ctorName | return .plain
-      let ctorType ← instantiateForall ctor.type (args.extract 0 info.numParams)
-      return ← forallTelescope ctorType fun xs _ => do
-        let some x := xs[info.fieldIdx]? | return .plain
-        let fieldType := (← x.fvarId!.getDecl).type
-        if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return .plain
-        -- A `@*` field is unique when its structure is. A structure with one field is represented
-        -- by that field, but its type is not thereby marked wherever it is written.
-        let fieldType := if m == .none then (peelMarks fieldType .none).1 else fieldType
-        readType tvars fieldType m stack
-    let some layout ← getLayout? indName | return .plain
-    let mut kids := #[]
-    let mut m := m
-    for i in *...ind.numParams do
-      let arg := args[i]!
-      let kid ← if (← isTypeFormer arg) && !(← isProp arg) then readType tvars arg .none stack else pure .plain
-      -- A mark on a part implies the mark on what holds it.
-      m := m.max kid.mark
-      kids := kids.push kid
-    for (ctorName, fieldIdx) in layout.marked do
-      if m == .none || stack.contains indName then
-        kids := kids.push .plain
-      else
-        let some (.ctorInfo ctor) := (← getEnv).find? ctorName | return .plain
-        let ctorType ← instantiateForall ctor.type (args.extract 0 ind.numParams)
-        let kid ← forallTelescope ctorType fun xs _ => do
-          let some x := xs[fieldIdx]? | return .plain
+    match (← getEnv).find? indName with
+    | some (.opaqueInfo _) | some (.axiomInfo _) =>
+      return if m != .none && indName != ``Float && indName != ``Float32 && !t.isErased then .node m #[] else .plain
+    | some (.inductInfo ind) =>
+      let args := t.getAppArgs
+      if args.size < ind.numParams then return .plain
+      if let some info ← hasTrivialStructure? indName then
+        let some (.ctorInfo ctor) := (← getEnv).find? info.ctorName | return .plain
+        let ctorType ← instantiateForall ctor.type (args.extract 0 info.numParams)
+        return ← forallTelescope ctorType fun xs _ => do
+          let some x := xs[info.fieldIdx]? | return .plain
           let fieldType := (← x.fvarId!.getDecl).type
           if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return .plain
-          readType tvars fieldType m (indName :: stack)
+          -- A `@*` field is unique when its structure is. A structure with one field is represented
+          -- by that field, but its type is not thereby marked wherever it is written.
+          let fieldType := if m == .none then (peelMarks fieldType .none).1 else fieldType
+          readType tvars fieldType m stack
+      let some layout ← getLayout? indName | return .plain
+      let mut kids := #[]
+      let mut m := m
+      for i in *...ind.numParams do
+        let arg := args[i]!
+        let kid ← if (← isTypeFormer arg) && !(← isProp arg) then readType tvars arg .none stack else pure .plain
+        -- A mark on a part implies the mark on what holds it.
+        m := m.max kid.mark
         kids := kids.push kid
-    return .node m kids
-  | _ => return .plain
+      for (ctorName, fieldIdx) in layout.marked do
+        if m == .none || stack.contains indName then
+          kids := kids.push .plain
+        else
+          let some (.ctorInfo ctor) := (← getEnv).find? ctorName | return .plain
+          let ctorType ← instantiateForall ctor.type (args.extract 0 ind.numParams)
+          let kid ← forallTelescope ctorType fun xs _ => do
+            let some x := xs[fieldIdx]? | return .plain
+            let fieldType := (← x.fvarId!.getDecl).type
+            if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return .plain
+            readType tvars fieldType m (indName :: stack)
+          kids := kids.push kid
+      return .node m kids
+    | _ => return .plain
+  | _ =>
+    if m != .none then
+      if let .proj ``Subtype 0 _ := t then
+        return .node m #[]
+    return .plain
 
 /--
 The binders of a declared type. A type that carries a mark is also opened through definitions:
@@ -408,6 +416,10 @@ def trustedContract? (declName : Name) : CoreM (Option Contract) := do
   let some c := primContract? declName | return none
   if statesContract env declName then return none
   return some c
+
+/-- Whether a string is the name of a uniqueness marker: of a contract (`uniq:`) or of a claim. -/
+def isMarkerName (s : String) : Bool :=
+  s.startsWith "uniq:" || s.startsWith "claim:"
 
 /--
 Whether each call of `declName` returns a value of its own, so that two identical calls must stay

@@ -96,21 +96,27 @@ def ppLetValue (e : LetValue pu) : M Format := do
   | .unbox fvarId _ => return f!"unbox {← ppFVar fvarId}"
   | .isShared fvarId _ => return f!"isShared {← ppFVar fvarId}"
 
+def ppOwnership : Ownership → String
+  | .shared => ""
+  | .borrowed => "@&"
+  | .unique => "@*"
+
 def ppParam (param : Param pu) : M Format := do
-  let borrow := if param.borrow then "@&" else ""
+  let own := ppOwnership param.own
   if pp.funBinderTypes.get (← getOptions) then
-    return Format.paren f!"{param.binderName} : {borrow}{← ppExpr param.type}"
+    return Format.paren f!"{param.binderName} : {own}{← ppExpr param.type}"
   else
-    return format s!"{borrow}{param.binderName}"
+    return format s!"{own}{param.binderName}"
 
 def ppParams (params : Array (Param pu)) : M Format := do
   prefixJoin " " params ppParam
 
 def ppLetDecl (letDecl : LetDecl pu) : M Format := do
+  let own := ppOwnership letDecl.own
   if pp.letVarTypes.get (← getOptions) then
-    return f!"let {letDecl.binderName} : {← ppExpr letDecl.type} := {← ppLetValue letDecl.value}"
+    return f!"let {letDecl.binderName} : {own}{← ppExpr letDecl.type} := {← ppLetValue letDecl.value}"
   else
-    return f!"let {letDecl.binderName} := {← ppLetValue letDecl.value}"
+    return f!"let {own}{letDecl.binderName} := {← ppLetValue letDecl.value}"
 
 def getFunType (ps : Array (Param pu)) (type : Expr) : CoreM Expr :=
   if type.isErased then
@@ -193,7 +199,8 @@ def ppLetValue (e : LetValue pu) : CompilerM Format :=
 
 def ppDecl (decl : Decl pu) : CompilerM Format :=
   PP.run do
-    return f!"def {decl.name}{← PP.ppParams decl.params} : {← PP.ppExpr (← PP.getFunType decl.params decl.type)} :={indentD (← PP.ppDeclValue decl.value)}"
+    let resOwn := PP.ppOwnership decl.resultOwn
+    return f!"def {decl.name}{← PP.ppParams decl.params} : {resOwn}{← PP.ppExpr (← PP.getFunType decl.params decl.type)} :={indentD (← PP.ppDeclValue decl.value)}"
 
 def ppFunDecl (decl : FunDecl pu) : CompilerM Format :=
   PP.run do
