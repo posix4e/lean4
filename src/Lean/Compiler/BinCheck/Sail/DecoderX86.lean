@@ -269,6 +269,21 @@ private def decode0F (bs : ByteArray) (off : Nat) (p : Prefixes) :
     match m.rm with
     | .reg src => return (.btRR w src reg, m.nextOff)
     | .mem _   => .error s!"unmodelled memory bt (0F A3) at offset {off}"
+  -- SHLD r/m, r, imm8 (0F A4) / CL (0F A5) and SHRD r/m, r, imm8 (0F AC) / CL (0F AD)
+  if op2 == 0xA4 || op2 == 0xA5 || op2 == 0xAC || op2 == 0xAD then
+    let isLeft := op2 == 0xA4 || op2 == 0xA5
+    let isImm := op2 == 0xA4 || op2 == 0xAC
+    let m ← decodeModRM bs o1 p w
+    let src ← m.regVal
+    let (cnt, o2) ←
+      if isImm then
+        let (b, oNext) ← readU8 bs m.nextOff
+        pure (ShiftCount.imm (BitVec.ofNat 6 (b % 64)), oNext)
+      else
+        pure (ShiftCount.cl, m.nextOff)
+    match m.rm with
+    | .reg dst => return (.shiftDoubleR isLeft w dst src cnt, o2)
+    | .mem _   => .error s!"unmodelled memory {if isLeft then "shld" else "shrd"} (0F {hexByte op2}) at offset {off}"
   -- IMUL r, r/m: 0F AF
   if op2 == 0xAF then
     let m ← decodeModRM bs o1 p w
@@ -653,6 +668,13 @@ def decodeOneX86 (bs : ByteArray) (off : Nat) (vaddr : BitVec 64) : Except Strin
       match m.rm with
       | .reg tgt => return ← finish (.jmpInd tgt) m.nextOff
       | .mem _   => .error s!"unmodelled indirect memory jmp (FF /4) at offset {off}"
+    | 6 =>
+      if p.hasLock then .error s!"invalid LOCK on PUSH at offset {off}"
+      if op == 0xFE then .error s!"invalid FE /6 at offset {off}"
+      let m64 ← decodeModRM bs o2 p .w64
+      match m64.rm with
+      | .reg src  => return ← finish (.push src) m64.nextOff
+      | .mem addr => return ← finish (.pushM addr) m64.nextOff
     | rf => .error s!"unknown Group 4/5 {hexByte op} /{rf} at offset {off}"
   .error s!"unknown x86-64 opcode {hexByte op} at offset {off}"
 

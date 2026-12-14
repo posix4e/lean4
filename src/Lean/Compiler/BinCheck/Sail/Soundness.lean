@@ -98,6 +98,11 @@ def StepRegionSafe (L : MemoryLayout) (abs : AbsState) (di : DecodedInsn) (s₁ 
     match abs.regPtr .rsp with
     | .spOff off => ∀ i, i < 8 → L.inStackOff (off - 8 + Int.ofNat i)
     | _ => True
+  | .pushM ma =>
+    checkMa ma .w64 ∧
+    (match abs.regPtr .rsp with
+     | .spOff off => ∀ i, i < 8 → L.inStackOff (off - 8 + Int.ofNat i)
+     | _ => True)
   | .pop _ =>
     match abs.regPtr .rsp with
     | .spOff off => ∀ i, i < 8 → L.inStackOff (off + Int.ofNat i)
@@ -165,6 +170,10 @@ structure RelCompat (L : MemoryLayout) (abs : AbsState) (s₁ s₂ : ConcState) 
     L.inStackOff off ∧
     s₁.mem (L.sp0 + BitVec.ofInt 64 off) = 0#8 ∧
     s₂.mem (L.sp0 + BitVec.ofInt 64 off) = 0#8
+  stackPtrsOk : ∀ off p, (off, p) ∈ abs.stackPtrs →
+    (∀ i, i < 8 → L.inStackOff (off + Int.ofNat i)) ∧
+    ptrCompat L p (readMemLE s₁.mem (L.sp0 + BitVec.ofInt 64 off) .w64)
+                  (readMemLE s₂.mem (L.sp0 + BitVec.ofInt 64 off) .w64)
 
 /-- Initial low-equivalence of two concrete states at function entry `cfg.entryPc`:
     - Equal entry PC, `halted = false`, `%rsp = L.sp0`, equal flags;
@@ -523,6 +532,161 @@ private theorem evalAlu_eq_of_eq {op : AluOp} {w : OpWidth} {a₁ a₂ b₁ b₂
   | add | sub | and_ | or_ | xor_ =>
     simp [evalAlu]
 
+private theorem readMemLE_writeMemLE_same_w64 (m : BitVec 64 → BitVec 8) (ea v : BitVec 64) :
+    readMemLE (writeMemLE m ea .w64 v) ea .w64 = v := by
+  have hneq (a b : Nat) (ha : a < 8) (hb : b < 8) (hab : a ≠ b) :
+      ea + BitVec.ofNat 64 a ≠ ea + BitVec.ofNat 64 b := by
+    intro hEq
+    have h0 : BitVec.ofNat 64 a = BitVec.ofNat 64 b := by
+      have hsub := congrArg (fun x => x - ea) hEq
+      simp only [BitVec.add_comm ea, BitVec.add_sub_cancel] at hsub
+      exact hsub
+    have h1 := congrArg BitVec.toNat h0
+    simp only [BitVec.toNat_ofNat] at h1
+    omega
+  have hneq0 (b : Nat) (hb : 0 < b) (hblt : b < 8) : ea ≠ ea + BitVec.ofNat 64 b := by
+    have h := hneq 0 b (by decide) hblt (by omega)
+    simpa only [BitVec.ofNat_eq_ofNat, BitVec.add_zero] using h
+  have hne01 : ea ≠ ea + 1#64 := hneq0 1 (by decide) (by decide)
+  have hne02 : ea ≠ ea + 2#64 := hneq0 2 (by decide) (by decide)
+  have hne03 : ea ≠ ea + 3#64 := hneq0 3 (by decide) (by decide)
+  have hne04 : ea ≠ ea + 4#64 := hneq0 4 (by decide) (by decide)
+  have hne05 : ea ≠ ea + 5#64 := hneq0 5 (by decide) (by decide)
+  have hne06 : ea ≠ ea + 6#64 := hneq0 6 (by decide) (by decide)
+  have hne07 : ea ≠ ea + 7#64 := hneq0 7 (by decide) (by decide)
+  have hwb_same (m' : BitVec 64 → BitVec 8) (a : BitVec 64) (val : BitVec 8) :
+      writeByte m' a val a = val := by simp [writeByte]
+  have hwb_ne (m' : BitVec 64 → BitVec 8) {a b : BitVec 64} (val : BitVec 8) (h : a ≠ b) :
+      writeByte m' b val a = m' a := by simp [writeByte, h]
+  have hb0 : writeMemLE m ea .w64 v ea = v.truncate 8 := by
+    unfold writeMemLE; dsimp only
+    rw [hwb_ne _ _ hne07, hwb_ne _ _ hne06, hwb_ne _ _ hne05, hwb_ne _ _ hne04,
+        hwb_ne _ _ hne03, hwb_ne _ _ hne02, hwb_ne _ _ hne01, hwb_same]; simp
+  have hb1 : writeMemLE m ea .w64 v (ea + 1#64) = (v >>> 8).truncate 8 := by
+    unfold writeMemLE; dsimp only
+    rw [hwb_ne _ _ (hneq 1 7 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 1 6 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 1 5 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 1 4 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 1 3 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 1 2 (by decide) (by decide) (by decide)), hwb_same]
+  have hb2 : writeMemLE m ea .w64 v (ea + 2#64) = (v >>> 16).truncate 8 := by
+    unfold writeMemLE; dsimp only
+    rw [hwb_ne _ _ (hneq 2 7 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 2 6 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 2 5 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 2 4 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 2 3 (by decide) (by decide) (by decide)), hwb_same]
+  have hb3 : writeMemLE m ea .w64 v (ea + 3#64) = (v >>> 24).truncate 8 := by
+    unfold writeMemLE; dsimp only
+    rw [hwb_ne _ _ (hneq 3 7 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 3 6 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 3 5 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 3 4 (by decide) (by decide) (by decide)), hwb_same]
+  have hb4 : writeMemLE m ea .w64 v (ea + 4#64) = (v >>> 32).truncate 8 := by
+    unfold writeMemLE; dsimp only
+    rw [hwb_ne _ _ (hneq 4 7 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 4 6 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 4 5 (by decide) (by decide) (by decide)), hwb_same]
+  have hb5 : writeMemLE m ea .w64 v (ea + 5#64) = (v >>> 40).truncate 8 := by
+    unfold writeMemLE; dsimp only
+    rw [hwb_ne _ _ (hneq 5 7 (by decide) (by decide) (by decide)),
+        hwb_ne _ _ (hneq 5 6 (by decide) (by decide) (by decide)), hwb_same]
+  have hb6 : writeMemLE m ea .w64 v (ea + 6#64) = (v >>> 48).truncate 8 := by
+    unfold writeMemLE; dsimp only
+    rw [hwb_ne _ _ (hneq 6 7 (by decide) (by decide) (by decide)), hwb_same]
+  have hb7 : writeMemLE m ea .w64 v (ea + 7#64) = (v >>> 56).truncate 8 := by
+    unfold writeMemLE; dsimp only; exact hwb_same _ _ _
+  unfold readMemLE; dsimp only
+  rw [show ea + BitVec.ofNat 64 0 = ea from BitVec.add_zero ea]
+  change (writeMemLE m ea .w64 v ea).zeroExtend 64 |||
+         ((writeMemLE m ea .w64 v (ea + 1#64)).zeroExtend 64 <<< 8) |||
+         ((writeMemLE m ea .w64 v (ea + 2#64)).zeroExtend 64 <<< 16) |||
+         ((writeMemLE m ea .w64 v (ea + 3#64)).zeroExtend 64 <<< 24) |||
+         ((writeMemLE m ea .w64 v (ea + 4#64)).zeroExtend 64 <<< 32) |||
+         ((writeMemLE m ea .w64 v (ea + 5#64)).zeroExtend 64 <<< 40) |||
+         ((writeMemLE m ea .w64 v (ea + 6#64)).zeroExtend 64 <<< 48) |||
+         ((writeMemLE m ea .w64 v (ea + 7#64)).zeroExtend 64 <<< 56) = v
+  rw [hb0, hb1, hb2, hb3, hb4, hb5, hb6, hb7]
+  apply BitVec.eq_of_getLsbD_eq
+  intro k hk
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.zeroExtend,
+             BitVec.truncate, BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight, hk,
+             show ∀ s, decide (k - s < 64) = true from fun s => decide_eq_true (by omega),
+             decide_true, Bool.true_and]
+  have hzero (s : Nat) (hs : ¬(k < s) → ¬(k - s < 8)) :
+      (!decide (k < s) && (decide (k - s < 8) && v.getLsbD (s + (k - s)))) = false := by
+    by_cases h : k < s
+    · simp [h]
+    · simp [h, hs h]
+  by_cases c0 : k < 8
+  · simp [c0, hzero 16 (by omega), hzero 24 (by omega),
+          hzero 32 (by omega), hzero 40 (by omega), hzero 48 (by omega), hzero 56 (by omega)]
+  by_cases c1 : k < 16
+  · simp [c0, hzero 16 (by omega), hzero 24 (by omega),
+          hzero 32 (by omega), hzero 40 (by omega), hzero 48 (by omega), hzero 56 (by omega),
+          show k - 8 < 8 by omega, show 8 + (k - 8) = k by omega]
+  by_cases c2 : k < 24
+  · simp [c0, c1, hzero 24 (by omega), hzero 32 (by omega), hzero 40 (by omega),
+          hzero 48 (by omega), hzero 56 (by omega),
+          show ¬(k - 8 < 8) by omega, show k - 16 < 8 by omega, show 16 + (k - 16) = k by omega]
+  by_cases c3 : k < 32
+  · simp [c0, c1, c2, hzero 32 (by omega), hzero 40 (by omega), hzero 48 (by omega), hzero 56 (by omega),
+          show ¬(k - 8 < 8) by omega, show ¬(k - 16 < 8) by omega,
+          show k - 24 < 8 by omega, show 24 + (k - 24) = k by omega]
+  by_cases c4 : k < 40
+  · simp [c0, c1, c2, c3, hzero 40 (by omega), hzero 48 (by omega), hzero 56 (by omega),
+          show ¬(k - 8 < 8) by omega, show ¬(k - 16 < 8) by omega, show ¬(k - 24 < 8) by omega,
+          show k - 32 < 8 by omega, show 32 + (k - 32) = k by omega]
+  by_cases c5 : k < 48
+  · simp [c0, c1, c2, c3, c4, hzero 48 (by omega), hzero 56 (by omega),
+          show ¬(k - 8 < 8) by omega, show ¬(k - 16 < 8) by omega, show ¬(k - 24 < 8) by omega,
+          show ¬(k - 32 < 8) by omega, show k - 40 < 8 by omega, show 40 + (k - 40) = k by omega]
+  by_cases c6 : k < 56
+  · simp [c0, c1, c2, c3, c4, c5, hzero 56 (by omega),
+          show ¬(k - 8 < 8) by omega, show ¬(k - 16 < 8) by omega, show ¬(k - 24 < 8) by omega,
+          show ¬(k - 32 < 8) by omega, show ¬(k - 40 < 8) by omega,
+          show k - 48 < 8 by omega, show 48 + (k - 48) = k by omega]
+  · simp [c0, c1, c2, c3, c4, c5, c6,
+          show ¬(k - 8 < 8) by omega, show ¬(k - 16 < 8) by omega, show ¬(k - 24 < 8) by omega,
+          show ¬(k - 32 < 8) by omega, show ¬(k - 40 < 8) by omega, show ¬(k - 48 < 8) by omega,
+          show k - 56 < 8 by omega, show 56 + (k - 56) = k by omega]
+
+private theorem readMemLE_writeMemLE_other_w64 {m : BitVec 64 → BitVec 8} {base ea v : BitVec 64}
+    {w : OpWidth}
+    (h : ∀ i, i < 8 → ∀ j, j < w.byteSize → base + BitVec.ofNat 64 i ≠ ea + BitVec.ofNat 64 j) :
+    readMemLE (writeMemLE m ea w v) base .w64 = readMemLE m base .w64 := by
+  apply readMemLE_eq
+  intro i hi
+  exact writeMemLE_other (fun j hj => h i hi j hj)
+
+private theorem ptrCompat_le {L : MemoryLayout} {p1 p2 : PtrOrigin} {v1 v2 : BitVec 64}
+    (hp : PtrOrigin.le p1 p2 = true) (hc : ptrCompat L p1 v1 v2) :
+    ptrCompat L p2 v1 v2 := by
+  cases p1 <;> cases p2 <;> simp [PtrOrigin.le, ptrCompat] at hp hc ⊢
+  · subst hp; exact hc
+  · rcases hp with ⟨rfl, hopt⟩
+    rename_i id1 o1 o2
+    cases o1 <;> cases o2 <;> simp_all
+  · exact hc
+
+private theorem lookupStackPtr_compat {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂) (off : Int) :
+    ptrCompat L (lookupStackPtr abs.stackPtrs off)
+      (readMemLE s₁.mem (L.sp0 + BitVec.ofInt 64 off) .w64)
+      (readMemLE s₂.mem (L.sp0 + BitVec.ofInt 64 off) .w64) := by
+  unfold lookupStackPtr
+  cases hf : abs.stackPtrs.find? (fun p => p.1 == off) with
+  | none => trivial
+  | some pair =>
+    have hmem : pair ∈ abs.stackPtrs := List.mem_of_find?_eq_some hf
+    have hkey : pair.1 = off := eq_of_beq (List.find?_some (p := fun p : Int × PtrOrigin => p.1 == off) hf)
+    cases pair with
+    | mk o p =>
+      simp only at hkey
+      subst hkey
+      exact (hc.stackPtrsOk o p hmem).2
+
 /-! ## Section 4: Initial Compatibility & Lattice Monotonicity -/
 
 private theorem findRegIdx_spec (regs : List X86Reg) (r : X86Reg) :
@@ -584,29 +748,22 @@ theorem init_relCompat (cfg : SailAuditConfig) (L : MemoryLayout) (s₁ s₂ : C
   memLowEq := by intro a _ hNotHeap; exact hInit.memEq a hNotHeap
   heapWipedOk := by intro id off h; simp [initAbsState] at h
   stackWipedOk := by intro off h; simp [initAbsState] at h
+  stackPtrsOk := by intro off p h; simp [initAbsState] at h
 
 /-- Lattice monotonicity of relational concretization: if `a₁ ⊑ a₂`, then `γ(a₁) ⊆ γ(a₂)`. -/
 theorem relCompat_mono {L : MemoryLayout} {a₁ a₂ : AbsState} {s₁ s₂ : ConcState}
     (hle : AbsState.le a₁ a₂ = true) (hc : RelCompat L a₁ s₁ s₂) :
     RelCompat L a₂ s₁ s₂ := by
   simp only [AbsState.le, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hle
-  rcases hle with ⟨⟨⟨⟨⟨hRegs, hFlags⟩, hStack⟩, hWiped⟩, hStackWiped⟩, _hFreeChk⟩
+  rcases hle with ⟨⟨⟨⟨⟨⟨hRegs, hFlags⟩, hStack⟩, hWiped⟩, hStackWiped⟩, hStackPtrs⟩, _hFreeChk⟩
   refine {
     pcEq := hc.pcEq
     haltedEq := hc.haltedEq
     regEq := fun r hpub => by
       have hr := hRegs r (reg_mem_all r)
       exact hc.regEq r (taint_le_pub hr.1.1 hpub)
-    regPtrOk := fun r => by
-      have hp := (hRegs r (reg_mem_all r)).1.2
-      have h1 := hc.regPtrOk r
-      cases hp1 : a₁.regPtr r <;> cases hp2 : a₂.regPtr r <;>
-        simp [hp1, hp2, PtrOrigin.le, ptrCompat] at hp h1 ⊢
-      · subst hp; exact h1
-      · rcases hp with ⟨rfl, hopt⟩
-        rename_i id1 o1 o2
-        cases o1 <;> cases o2 <;> simp_all
-      · exact h1
+    regPtrOk := fun r =>
+      ptrCompat_le (hRegs r (reg_mem_all r)).1.2 (hc.regPtrOk r)
     regZeroOk := fun r hz => by
       have hr := (hRegs r (reg_mem_all r)).2
       rcases hr with hfalse | hz1
@@ -624,6 +781,14 @@ theorem relCompat_mono {L : MemoryLayout} {a₁ a₂ : AbsState} {s₁ s₂ : Co
     stackWipedOk := fun off hmem2 => by
       have hmem1 : off ∈ a₁.wipedStackBytes := List.contains_iff_mem.mp (hStackWiped off hmem2)
       exact hc.stackWipedOk off hmem1
+    stackPtrsOk := fun off p2 hmem2 => by
+      have hAny := hStackPtrs (off, p2) hmem2
+      rcases List.any_eq_true.mp hAny with ⟨⟨o1, p1⟩, hmem1, hcond⟩
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+      rcases hcond with ⟨hoEq, hpLe⟩
+      subst hoEq
+      have ⟨hIn, hCompat⟩ := hc.stackPtrsOk o1 p1 hmem1
+      exact ⟨hIn, ptrCompat_le hpLe hCompat⟩
   }
 
 /-! ## Section 5: Memory Address, Load, Store, and Register Transfer Lemmas -/
@@ -837,9 +1002,10 @@ private theorem relCompat_updateRegs {L : MemoryLayout} {abs : AbsState} {s₁ s
     memLowEq := hc.memLowEq
     heapWipedOk := hc.heapWipedOk
     stackWipedOk := hc.stackWipedOk
+    stackPtrsOk := hc.stackPtrsOk
   }
 
-private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+private theorem relCompat_storeMem_ptr {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
     (hc : RelCompat L abs s₁ s₂)
     {npc : BitVec 64} {ma : MemAddr} {w : OpWidth} {v₁ v₂ : BitVec 64}
     {valT : Taint} {isZero : Bool} {fl₁ fl₂ : RFlags} {flT : Taint}
@@ -860,14 +1026,16 @@ private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s�
       | .unknown => True)
     (hVal : valT = .pub → v₁ = v₂)
     (hZero : isZero = true → v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64)
-    (hFl : flT = .pub → fl₁ = fl₂) :
-    RelCompat L { storeMemAbs abs ma w valT isZero with flagsTaint := flT }
+    (hFl : flT = .pub → fl₁ = fl₂)
+    (valPtr : PtrOrigin)
+    (hValPtr : valT = .pub → w = .w64 → ptrCompat L valPtr v₁ v₂) :
+    RelCompat L { storeMemAbs abs ma w valT isZero valPtr with flagsTaint := flT }
       { pc := npc, regs := s₁.regs, flags := fl₁, mem := writeMemLE s₁.mem (evalMemAddr s₂.regs npc ma) w v₁, halted := false }
       { pc := npc, regs := s₂.regs, flags := fl₂, mem := writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂, halted := false } := by
   have hea := evalMemAddr_eq (npc := npc) hc hpubAddr
   have hres := evalMemAddr_resolve (npc := npc) (ma := ma) hc
   have hMem : ∀ a,
-      ¬ addrInSecStack L.sp0 (storeMemAbs abs ma w valT isZero) a →
+      ¬ addrInSecStack L.sp0 (storeMemAbs abs ma w valT isZero valPtr) a →
       ¬ L.isAnyHeapAddr a →
       writeMemLE s₁.mem (evalMemAddr s₁.regs npc ma) w v₁ a =
       writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂ a := by
@@ -945,7 +1113,7 @@ private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s�
       rw [← hea]
       apply writeMemLE_eq_of_mem_eq
       exact hc.memLowEq a (by cases isZero <;> exact hNotSec) hNotHeap
-  have hWiped : ∀ id off, (id, off) ∈ (storeMemAbs abs ma w valT isZero).wipedHeapBytes →
+  have hWiped : ∀ id off, (id, off) ∈ (storeMemAbs abs ma w valT isZero valPtr).wipedHeapBytes →
       L.isHeapAddr id (L.heapBase id + BitVec.ofInt 64 off) ∧
       writeMemLE s₁.mem (evalMemAddr s₁.regs npc ma) w v₁ (L.heapBase id + BitVec.ofInt 64 off) = 0#8 ∧
       writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂ (L.heapBase id + BitVec.ofInt 64 off) = 0#8 := by
@@ -1054,7 +1222,7 @@ private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s�
         have ⟨hz1, hz2⟩ := hZero hisZ
         have ⟨hHeap, hm1, hm2⟩ := hc.heapWipedOk id off hmem
         exact ⟨hHeap, writeMemLE_zero_preserves hz1 hm1, writeMemLE_zero_preserves hz2 hm2⟩
-  have hStackWiped : ∀ off, off ∈ (storeMemAbs abs ma w valT isZero).wipedStackBytes →
+  have hStackWiped : ∀ off, off ∈ (storeMemAbs abs ma w valT isZero valPtr).wipedStackBytes →
       L.inStackOff off ∧
       writeMemLE s₁.mem (evalMemAddr s₁.regs npc ma) w v₁ (L.sp0 + BitVec.ofInt 64 off) = 0#8 ∧
       writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂ (L.sp0 + BitVec.ofInt 64 off) = 0#8 := by
@@ -1134,7 +1302,98 @@ private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s�
         have ⟨hz1, hz2⟩ := hZero hisZ
         have ⟨hInOff, hm1, hm2⟩ := hc.stackWipedOk off hmem
         exact ⟨hInOff, writeMemLE_zero_preserves hz1 hm1, writeMemLE_zero_preserves hz2 hm2⟩
-  rw [hea] at hMem hWiped hStackWiped
+  have hStackPtrs : ∀ off p, (off, p) ∈ (storeMemAbs abs ma w valT isZero valPtr).stackPtrs →
+      (∀ i, i < 8 → L.inStackOff (off + Int.ofNat i)) ∧
+      ptrCompat L p (readMemLE (writeMemLE s₁.mem (evalMemAddr s₁.regs npc ma) w v₁) (L.sp0 + BitVec.ofInt 64 off) .w64)
+                    (readMemLE (writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂) (L.sp0 + BitVec.ofInt 64 off) .w64) := by
+    intro off p hmem
+    unfold storeMemAbs at hmem
+    cases hr : resolveMemAddr abs ma with
+    | spOff soff =>
+      simp only [hr] at hmem hres hRegSafe
+      simp only [ptrCompat] at hres
+      unfold updateStackPtrs at hmem
+      have hdisj : ∀ (old : Int × PtrOrigin),
+          old ∈ abs.stackPtrs.filter (fun (o, _) => o + 8 ≤ soff || soff + Int.ofNat w.byteSize ≤ o) →
+          (∀ i, i < 8 → L.inStackOff (old.1 + Int.ofNat i)) ∧
+          ptrCompat L old.2
+            (readMemLE (writeMemLE s₁.mem (evalMemAddr s₁.regs npc ma) w v₁) (L.sp0 + BitVec.ofInt 64 old.1) .w64)
+            (readMemLE (writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂) (L.sp0 + BitVec.ofInt 64 old.1) .w64) := by
+        rintro ⟨oo, op⟩ hfm
+        simp only [List.mem_filter, Bool.or_eq_true, decide_eq_true_eq] at hfm
+        rcases hfm with ⟨hOld, hSep⟩
+        have ⟨hIn, hCompat⟩ := hc.stackPtrsOk oo op hOld
+        have hNT : ∀ i, i < 8 → ∀ j, j < w.byteSize →
+            (L.sp0 + BitVec.ofInt 64 oo) + BitVec.ofNat 64 i ≠
+            evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 j := by
+          intro i hi j hj hEq
+          have hInI := hIn i hi
+          have hInJ := hRegSafe j hj
+          have hL : (L.sp0 + BitVec.ofInt 64 oo) + BitVec.ofNat 64 i =
+                    L.sp0 + BitVec.ofInt 64 (oo + Int.ofNat i) := by
+            rw [ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+          have hR : evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 j =
+                    L.sp0 + BitVec.ofInt 64 (soff + Int.ofNat j) := by
+            rw [hres.1, ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+          rw [hL, hR] at hEq
+          have hEqO := L.stackInj _ _ hInI.1 hInI.2 hInJ.1 hInJ.2 hEq
+          simp only [Int.ofNat_eq_natCast] at hEqO hSep hi hj
+          omega
+        have hNT2 : ∀ i, i < 8 → ∀ j, j < w.byteSize →
+            (L.sp0 + BitVec.ofInt 64 oo) + BitVec.ofNat 64 i ≠
+            evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 j := by
+          rw [← hea]; exact hNT
+        refine ⟨hIn, ?_⟩
+        rw [readMemLE_writeMemLE_other_w64 hNT, readMemLE_writeMemLE_other_w64 hNT2]
+        exact hCompat
+      split at hmem
+      · rename_i hcond
+        simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+        rcases hcond with ⟨⟨hw64, hvpub⟩, _⟩
+        subst hw64
+        rcases List.mem_cons.mp hmem with hhead | htail
+        · injection hhead with hOffEq hPEq
+          subst hOffEq; subst hPEq
+          refine ⟨hRegSafe, ?_⟩
+          rw [← hres.1, readMemLE_writeMemLE_same_w64, hea, readMemLE_writeMemLE_same_w64]
+          exact hValPtr hvpub rfl
+        · exact hdisj (off, p) htail
+      · exact hdisj (off, p) hmem
+    | heapObj hid ho =>
+      simp only [hr] at hmem hRegSafe
+      have ⟨hIn, hCompat⟩ := hc.stackPtrsOk off p hmem
+      have hNT1 : ∀ i, i < 8 → ∀ j, j < w.byteSize →
+          (L.sp0 + BitVec.ofInt 64 off) + BitVec.ofNat 64 i ≠
+          evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 j := by
+        intro i hi j hj
+        have hInI := hIn i hi
+        have hStep : (L.sp0 + BitVec.ofInt 64 off) + BitVec.ofNat 64 i =
+                     L.sp0 + BitVec.ofInt 64 (off + Int.ofNat i) := by
+          rw [ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+        rw [hStep]
+        rcases (hRegSafe j hj).1 with ⟨o', ho0, holt, hEq⟩
+        rw [hEq]
+        exact L.stackHeapDisjoint hid (off + Int.ofNat i) o' hInI.1 hInI.2 ho0 holt
+      have hNT2 : ∀ i, i < 8 → ∀ j, j < w.byteSize →
+          (L.sp0 + BitVec.ofInt 64 off) + BitVec.ofNat 64 i ≠
+          evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 j := by
+        intro i hi j hj
+        have hInI := hIn i hi
+        have hStep : (L.sp0 + BitVec.ofInt 64 off) + BitVec.ofNat 64 i =
+                     L.sp0 + BitVec.ofInt 64 (off + Int.ofNat i) := by
+          rw [ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+        rw [hStep]
+        rcases (hRegSafe j hj).2 with ⟨o', ho0, holt, hEq⟩
+        rw [hEq]
+        exact L.stackHeapDisjoint hid (off + Int.ofNat i) o' hInI.1 hInI.2 ho0 holt
+      refine ⟨hIn, ?_⟩
+      rw [readMemLE_writeMemLE_other_w64 hNT1, readMemLE_writeMemLE_other_w64 hNT2]
+      exact hCompat
+    | globalPtr =>
+      simp only [hr] at hmem; cases isZero <;> simp at hmem
+    | unknown =>
+      simp only [hr] at hmem; cases isZero <;> simp at hmem
+  rw [hea] at hMem hWiped hStackWiped hStackPtrs
   refine {
     pcEq := rfl
     haltedEq := rfl
@@ -1150,7 +1409,7 @@ private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s�
       exact hc.regEq r hpub'
     regPtrOk := by
       intro r
-      have h : (storeMemAbs abs ma w valT isZero).regPtr r = abs.regPtr r := by
+      have h : (storeMemAbs abs ma w valT isZero valPtr).regPtr r = abs.regPtr r := by
         unfold storeMemAbs
         cases resolveMemAddr abs ma <;> simp
         · cases isZero <;> simp
@@ -1158,7 +1417,7 @@ private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s�
       rw [h]; exact hc.regPtrOk r
     regZeroOk := by
       intro r hz
-      have h : (storeMemAbs abs ma w valT isZero).regZero r = abs.regZero r := by
+      have h : (storeMemAbs abs ma w valT isZero valPtr).regZero r = abs.regZero r := by
         unfold storeMemAbs
         cases resolveMemAddr abs ma <;> simp
         · cases isZero <;> simp
@@ -1168,7 +1427,75 @@ private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s�
     memLowEq := hMem
     heapWipedOk := hWiped
     stackWipedOk := hStackWiped
+    stackPtrsOk := hStackPtrs
   }
+
+private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂)
+    {npc : BitVec 64} {ma : MemAddr} {w : OpWidth} {v₁ v₂ : BitVec 64}
+    {valT : Taint} {isZero : Bool} {fl₁ fl₂ : RFlags} {flT : Taint}
+    (hpubAddr : memAddrRegsPublic abs ma = true)
+    (hTrack : valT = .pub ∨ (∃ off, resolveMemAddr abs ma = .spOff off) ∨
+              (∃ id o, resolveMemAddr abs ma = .heapObj id o))
+    (hRegSafe :
+      match resolveMemAddr abs ma with
+      | .spOff off => ∀ i, i < w.byteSize → L.inStackOff (off + Int.ofNat i)
+      | .heapObj id _ =>
+        ∀ i, i < w.byteSize →
+          L.isHeapAddr id (evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 i) ∧
+          L.isHeapAddr id (evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 i)
+      | .globalPtr =>
+        ∀ i, i < w.byteSize →
+          L.isGlobal (evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 i) ∧
+          L.isGlobal (evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 i)
+      | .unknown => True)
+    (hVal : valT = .pub → v₁ = v₂)
+    (hZero : isZero = true → v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64)
+    (hFl : flT = .pub → fl₁ = fl₂) :
+    RelCompat L { storeMemAbs abs ma w valT isZero with flagsTaint := flT }
+      { pc := npc, regs := s₁.regs, flags := fl₁, mem := writeMemLE s₁.mem (evalMemAddr s₂.regs npc ma) w v₁, halted := false }
+      { pc := npc, regs := s₂.regs, flags := fl₂, mem := writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂, halted := false } :=
+  relCompat_storeMem_ptr hc hpubAddr hTrack hRegSafe hVal hZero hFl .unknown (fun _ _ => trivial)
+
+private theorem relCompat_storeMem_keepFlags_ptr {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂)
+    {npc : BitVec 64} {ma : MemAddr} {w : OpWidth} {v₁ v₂ : BitVec 64}
+    {valT : Taint} {isZero : Bool}
+    (hpubAddr : memAddrRegsPublic abs ma = true)
+    (hTrack : valT = .pub ∨ (∃ off, resolveMemAddr abs ma = .spOff off) ∨
+              (∃ id o, resolveMemAddr abs ma = .heapObj id o))
+    (hRegSafe :
+      match resolveMemAddr abs ma with
+      | .spOff off => ∀ i, i < w.byteSize → L.inStackOff (off + Int.ofNat i)
+      | .heapObj id _ =>
+        ∀ i, i < w.byteSize →
+          L.isHeapAddr id (evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 i) ∧
+          L.isHeapAddr id (evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 i)
+      | .globalPtr =>
+        ∀ i, i < w.byteSize →
+          L.isGlobal (evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 i) ∧
+          L.isGlobal (evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 i)
+      | .unknown => True)
+    (hVal : valT = .pub → v₁ = v₂)
+    (hZero : isZero = true → v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64)
+    (valPtr : PtrOrigin)
+    (hValPtr : valT = .pub → w = .w64 → ptrCompat L valPtr v₁ v₂) :
+    RelCompat L (storeMemAbs abs ma w valT isZero valPtr)
+      { pc := npc, regs := s₁.regs, flags := s₁.flags, mem := writeMemLE s₁.mem (evalMemAddr s₂.regs npc ma) w v₁, halted := false }
+      { pc := npc, regs := s₂.regs, flags := s₂.flags, mem := writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂, halted := false } := by
+  have hflEq : (storeMemAbs abs ma w valT isZero valPtr).flagsTaint = abs.flagsTaint := by
+    unfold storeMemAbs
+    cases resolveMemAddr abs ma <;> simp
+    · cases isZero <;> simp
+    · cases isZero <;> simp
+  have hMain := relCompat_storeMem_ptr hc hpubAddr hTrack hRegSafe hVal hZero
+    (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint) hc.flagsEq valPtr hValPtr
+  have hAbsEq : { storeMemAbs abs ma w valT isZero valPtr with flagsTaint := abs.flagsTaint } =
+                storeMemAbs abs ma w valT isZero valPtr := by
+    cases h : storeMemAbs abs ma w valT isZero valPtr
+    simp only [h] at hflEq
+    simp [hflEq]
+  rwa [hAbsEq] at hMain
 
 private theorem relCompat_storeMem_keepFlags {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
     (hc : RelCompat L abs s₁ s₂)
@@ -1193,20 +1520,8 @@ private theorem relCompat_storeMem_keepFlags {L : MemoryLayout} {abs : AbsState}
     (hZero : isZero = true → v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64) :
     RelCompat L (storeMemAbs abs ma w valT isZero)
       { pc := npc, regs := s₁.regs, flags := s₁.flags, mem := writeMemLE s₁.mem (evalMemAddr s₂.regs npc ma) w v₁, halted := false }
-      { pc := npc, regs := s₂.regs, flags := s₂.flags, mem := writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂, halted := false } := by
-  have hflEq : (storeMemAbs abs ma w valT isZero).flagsTaint = abs.flagsTaint := by
-    unfold storeMemAbs
-    cases resolveMemAddr abs ma <;> simp
-    · cases isZero <;> simp
-    · cases isZero <;> simp
-  have hMain := relCompat_storeMem hc hpubAddr hTrack hRegSafe hVal hZero
-    (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint) hc.flagsEq
-  have hAbsEq : { storeMemAbs abs ma w valT isZero with flagsTaint := abs.flagsTaint } =
-                storeMemAbs abs ma w valT isZero := by
-    cases h : storeMemAbs abs ma w valT isZero
-    simp only [h] at hflEq
-    simp [hflEq]
-  rwa [hAbsEq] at hMain
+      { pc := npc, regs := s₂.regs, flags := s₂.flags, mem := writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂, halted := false } :=
+  relCompat_storeMem_keepFlags_ptr hc hpubAddr hTrack hRegSafe hVal hZero .unknown (fun _ _ => trivial)
 
 /-! ## Section 6: Single-Step Soundness (`step_sound`) & Whole-Program Soundness (`sail_taint_sound`) -/
 
@@ -1410,6 +1725,7 @@ theorem step_sound
     (abs : AbsState) (di : DecodedInsn) (s₁ s₂ : ConcState)
     (hProgFree : prog.freeAddrs = fun addr => (cfg.freeTargetOffset? addr).map (fun off => (off, cfg.expectWipeBytes)))
     (hProgAlloc : prog.allocAddrs = fun addr => cfg.isAllocTarget addr)
+    (hProgSecretCallee : prog.secretCalleeAddrs = fun addr => cfg.isTailSecretCallee addr)
     (hc : RelCompat L abs s₁ s₂)
     (hNotHalted : s₁.halted = false)
     (hFetch : prog.fetch s₁.pc = some di)
@@ -1476,7 +1792,19 @@ theorem step_sound
       exact relCompat_updateRegs hc
         (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
         (fun hlt => loadMemLE_eq_of_pub hc hWin hpub hSafe hlt)
-        (fun _ _ => trivial)
+        (fun hw64 htp => by
+          subst hw64
+          simp only [writeRegTaint, OpWidth.overwritesFullReg, ↓reduceIte] at htp
+          simp only [beq_self_eq_true, htp, Bool.and_self, ↓reduceIte]
+          cases hr : resolveMemAddr abs addr with
+          | spOff off =>
+            dsimp only
+            have hres := evalMemAddr_resolve (npc := di.nextPc) (ma := addr) hc
+            rw [hr] at hres; simp only [ptrCompat] at hres
+            have hCompat := lookupStackPtr_compat hc off
+            rw [← hres.1, hea] at hCompat
+            exact hCompat
+          | heapObj _ _ | globalPtr | unknown => trivial)
         (fun _ _ hz => by contradiction)
         hc.flagsEq
     · intro _; simp [succPcs, hins]
@@ -1491,12 +1819,19 @@ theorem step_sound
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
     · simp only [stepAbs, hins]
-      exact relCompat_storeMem_keepFlags hc hpub htrk hSafe
+      exact relCompat_storeMem_keepFlags_ptr hc hpub htrk hSafe
         (fun hsrc => readRegW_eq (hc.regEq src hsrc))
         (fun hz => by
           simp only [Bool.and_eq_true] at hz
           have ⟨h1, h2⟩ := hc.regZeroOk src hz.2
           simp [readRegW, h1, h2])
+        (if abs.regTaint src == .pub then abs.regPtr src else .unknown)
+        (fun hsrc hw64 => by
+          subst hw64
+          simp only [hsrc, beq_self_eq_true, ↓reduceIte, readRegW, widthMask,
+                     show (0xffffffffffffffff#64 : BitVec 64) = BitVec.allOnes 64 from rfl,
+                     BitVec.and_allOnes]
+          exact hc.regPtrOk src)
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -1732,6 +2067,53 @@ theorem step_sound
             exact ⟨hInOff,
                    by dsimp only; rw [writeMemLE_other (w := .w64) hNT]; exact hm1,
                    by dsimp only; rw [writeMemLE_other (w := .w64) hNT]; exact hm2⟩
+          stackPtrsOk := fun o p hmem => by
+            simp only [setReg] at hmem
+            unfold updateStackPtrs at hmem
+            have hdisj : ∀ (old : Int × PtrOrigin),
+                old ∈ abs.stackPtrs.filter (fun (oo, _) => oo + 8 ≤ off - 8 || (off - 8) + Int.ofNat OpWidth.w64.byteSize ≤ oo) →
+                (∀ i, i < 8 → L.inStackOff (old.1 + Int.ofNat i)) ∧
+                ptrCompat L old.2
+                  (readMemLE (writeMemLE s₁.mem (s₂.regs .rsp - 8#64) .w64 (s₁.regs src)) (L.sp0 + BitVec.ofInt 64 old.1) .w64)
+                  (readMemLE (writeMemLE s₂.mem (s₂.regs .rsp - 8#64) .w64 (s₂.regs src)) (L.sp0 + BitVec.ofInt 64 old.1) .w64) := by
+              rintro ⟨oo, op⟩ hfm
+              simp only [List.mem_filter, Bool.or_eq_true, decide_eq_true_eq] at hfm
+              rcases hfm with ⟨hOld, hSep⟩
+              have ⟨hIn, hCompat⟩ := hc.stackPtrsOk oo op hOld
+              have hNT : ∀ i, i < 8 → ∀ j, j < OpWidth.w64.byteSize →
+                  (L.sp0 + BitVec.ofInt 64 oo) + BitVec.ofNat 64 i ≠
+                  (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 j := by
+                intro i hi j hj hEq
+                have hInI := hIn i hi
+                have hInJ := hSafe j hj
+                have hL : (L.sp0 + BitVec.ofInt 64 oo) + BitVec.ofNat 64 i =
+                          L.sp0 + BitVec.ofInt 64 (oo + Int.ofNat i) := by
+                  rw [ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+                have hR : (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 j =
+                          L.sp0 + BitVec.ofInt 64 (off - 8 + Int.ofNat j) := by
+                  rw [hSp2', ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+                rw [hL, hR] at hEq
+                have hEqO := L.stackInj _ _ hInI.1 hInI.2 hInJ.1 hInJ.2 hEq
+                simp only [OpWidth.byteSize, Int.ofNat_eq_natCast] at hSep hEqO hi hj
+                omega
+              refine ⟨hIn, ?_⟩
+              rw [readMemLE_writeMemLE_other_w64 hNT, readMemLE_writeMemLE_other_w64 hNT]
+              exact hCompat
+            dsimp only at hmem
+            by_cases hcond : (OpWidth.w64 == OpWidth.w64 && (abs.regTaint src == Taint.pub) &&
+                              ((if abs.regTaint src == Taint.pub then abs.regPtr src else PtrOrigin.unknown) != PtrOrigin.unknown)) = true
+            · simp only [hcond, ↓reduceIte] at hmem
+              simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+              rcases List.mem_cons.mp hmem with hhead | htail
+              · injection hhead with hOffEq hPEq
+                subst hOffEq; subst hPEq
+                refine ⟨hSafe, ?_⟩
+                simp only [hcond.1.2]
+                rw [← hSp2', readMemLE_writeMemLE_same_w64, readMemLE_writeMemLE_same_w64]
+                exact hc.regPtrOk src
+              · exact hdisj (o, p) htail
+            · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hmem
+              exact hdisj (o, p) hmem
         }
       | heapObj _ _ | globalPtr | unknown =>
         have hSrcPub : abs.regTaint src = .pub := by
@@ -1767,6 +2149,236 @@ theorem step_sound
             exact writeMemLE_eq_of_mem_eq (hc.memLowEq a hNotSec hNotHeap)
           heapWipedOk := fun _ _ h => by simp at h
           stackWipedOk := fun _ h => by simp at h
+          stackPtrsOk := fun _ _ h => by simp at h
+        }
+    · intro _; simp [succPcs, hins]
+    · intro h; simp at h
+    · intro _ h; simp at h
+  | pushM addr =>
+    simp only [checkInstr, hins, empty_append_iff] at hCheck
+    have hpub := memAddrRegsPublic_of_check hCheck.1.1
+    have hSpPub : abs.regTaint .rsp = .pub := by
+      cases h : abs.regTaint .rsp <;> simp_all
+    have hea := evalMemAddr_eq (npc := di.nextPc) hc hpub
+    have hSpEq : s₁.regs .rsp = s₂.regs .rsp := hc.regEq .rsp hSpPub
+    simp only [StepRegionSafe, hins] at hSafe
+    have hAddrSafe := hSafe.1
+    have hRspSafe := hSafe.2
+    let v1 := readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) .w64
+    let v2 := readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) .w64
+    have hValEq : loadMemTaint abs addr .w64 = .pub → v1 = v2 :=
+      fun hlt => loadMemLE_eq_of_pub hc hWin hpub hAddrSafe hlt
+    have hValPtr : loadMemTaint abs addr .w64 = .pub →
+        ptrCompat L (match resolveMemAddr abs addr with | .spOff aoff => lookupStackPtr abs.stackPtrs aoff | _ => .unknown) v1 v2 := by
+      intro _
+      cases hr : resolveMemAddr abs addr with
+      | spOff aoff =>
+        have hres := evalMemAddr_resolve (npc := di.nextPc) (ma := addr) hc
+        rw [hr] at hres; simp only [ptrCompat] at hres
+        have hC := lookupStackPtr_compat hc aoff
+        rw [← hres.1, hea] at hC
+        exact hC
+      | heapObj _ _ | globalPtr | unknown => trivial
+    simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, hSpEq, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
+    · simp only [stepAbs, hins]
+      cases hspP : abs.regPtr .rsp with
+      | spOff off =>
+        simp only [hspP] at hRspSafe
+        have hspOk := hc.regPtrOk .rsp
+        rw [hspP] at hspOk; simp only [ptrCompat] at hspOk
+        have hSp2' : s₂.regs .rsp - 8#64 = L.sp0 + BitVec.ofInt 64 (off - 8) := by
+          rw [hspOk.2, ofInt_sub, bv_add_sub_assoc]; rfl
+        refine {
+          pcEq := rfl
+          haltedEq := rfl
+          regEq := fun r hpub' => by
+            simp only [setReg] at hpub' ⊢
+            by_cases hr : r = .rsp
+            · subst hr; simp [writeRegW]
+            · have hb : (r == .rsp) = false := beq_false_of_ne hr
+              simp only [hb, Bool.false_eq_true, ↓reduceIte] at hpub'
+              rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regEq r hpub'
+          regPtrOk := fun r => by
+            simp only [setReg]
+            by_cases hr : r = .rsp
+            · subst hr; simp [hSpPub, writeRegW, ptrCompat, hSp2']
+            · have hb : (r == .rsp) = false := beq_false_of_ne hr
+              simp only [hb, Bool.false_eq_true, ↓reduceIte]
+              rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regPtrOk r
+          regZeroOk := fun r hz => by
+            simp only [setReg] at hz ⊢
+            by_cases hr : r = .rsp
+            · subst hr; simp at hz
+            · have hb : (r == .rsp) = false := beq_false_of_ne hr
+              simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
+              rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
+          flagsEq := hc.flagsEq
+          memLowEq := fun a hNotSec hNotHeap => by
+            cases hvt : loadMemTaint abs addr .w64 with
+            | pub =>
+              have hv : readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) .w64 =
+                        readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) .w64 := hValEq hvt
+              dsimp only; rw [hv]
+              by_cases hIn : ∃ i, i < OpWidth.w64.byteSize ∧ a = (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 i
+              · exact writeMemLE_eq_in_range (w := .w64) hIn
+              · apply writeMemLE_eq_of_mem_eq
+                apply hc.memLowEq a _ hNotHeap
+                rintro ⟨o, hoMem, rfl⟩
+                apply hNotSec
+                refine ⟨o, ?_, rfl⟩
+                simp only [setReg, updateStackBytes, hvt, List.mem_filter, Bool.not_eq_true']
+                refine ⟨hoMem, ?_⟩
+                cases hcon : (byteRange (off - 8) OpWidth.w64.byteSize).contains o with
+                | false => rfl
+                | true =>
+                  rcases mem_byteRange.mp (List.contains_iff_mem.mp hcon) with ⟨i, hi, rfl⟩
+                  exfalso; apply hIn
+                  refine ⟨i, hi, ?_⟩
+                  rw [hSp2', ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+            | sec =>
+              have hNT2 : ∀ i, i < OpWidth.w64.byteSize → a ≠ (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 i := by
+                intro i hi hEq
+                apply hNotSec
+                refine ⟨(off - 8) + Int.ofNat i, ?_, ?_⟩
+                · simp only [setReg, updateStackBytes, hvt, mem_dedupList, List.mem_append]
+                  right; exact mem_byteRange.mpr ⟨i, hi, rfl⟩
+                · rw [hEq, hSp2', ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+              dsimp only
+              rw [writeMemLE_other (w := .w64) hNT2, writeMemLE_other (w := .w64) hNT2]
+              apply hc.memLowEq a _ hNotHeap
+              rintro ⟨o, hoMem, rfl⟩
+              apply hNotSec
+              refine ⟨o, ?_, rfl⟩
+              simp only [setReg, updateStackBytes, hvt, mem_dedupList, List.mem_append]
+              left; exact hoMem
+          heapWipedOk := fun id o hmem => by
+            simp only [setReg] at hmem
+            have ⟨hHeap, hm1, hm2⟩ := hc.heapWipedOk id o hmem
+            rcases hHeap with ⟨o2, h0, hlt, hEq2⟩
+            have hNT : ∀ i, i < OpWidth.w64.byteSize → L.heapBase id + BitVec.ofInt 64 o ≠ (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 i := by
+              intro i hi
+              have hIn := hRspSafe i hi
+              have hStep : (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 i =
+                           L.sp0 + BitVec.ofInt 64 (off - 8 + Int.ofNat i) := by
+                rw [hSp2', ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+              rw [hStep, hEq2]
+              exact (L.stackHeapDisjoint id (off - 8 + Int.ofNat i) o2 hIn.1 hIn.2 h0 hlt).symm
+            exact ⟨⟨o2, h0, hlt, hEq2⟩,
+                    by dsimp only; rw [writeMemLE_other (w := .w64) hNT]; exact hm1,
+                    by dsimp only; rw [writeMemLE_other (w := .w64) hNT]; exact hm2⟩
+          stackWipedOk := fun o hmem => by
+            simp only [setReg, updateWipedStack, Bool.false_eq_true, ↓reduceIte, List.mem_filter, Bool.not_eq_true'] at hmem
+            rcases hmem with ⟨hOld, hNotCon⟩
+            have ⟨hInOff, hm1, hm2⟩ := hc.stackWipedOk o hOld
+            have hNT : ∀ i, i < OpWidth.w64.byteSize → L.sp0 + BitVec.ofInt 64 o ≠ (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 i := by
+              intro i hi hEq
+              have hInI := hRspSafe i hi
+              have hStep : (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 i =
+                           L.sp0 + BitVec.ofInt 64 (off - 8 + Int.ofNat i) := by
+                rw [hSp2', ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+              rw [hStep] at hEq
+              have hOffEq := L.stackInj o (off - 8 + Int.ofNat i) hInOff.1 hInOff.2 hInI.1 hInI.2 hEq
+              have hInRng : o ∈ byteRange (off - 8) OpWidth.w64.byteSize := mem_byteRange.mpr ⟨i, hi, hOffEq⟩
+              rw [List.contains_iff_mem.mpr hInRng] at hNotCon
+              contradiction
+            exact ⟨hInOff,
+                   by dsimp only; rw [writeMemLE_other (w := .w64) hNT]; exact hm1,
+                   by dsimp only; rw [writeMemLE_other (w := .w64) hNT]; exact hm2⟩
+          stackPtrsOk := fun o p hmem => by
+            simp only [setReg] at hmem
+            unfold updateStackPtrs at hmem
+            have hdisj : ∀ (old : Int × PtrOrigin),
+                old ∈ abs.stackPtrs.filter (fun (oo, _) => oo + 8 ≤ off - 8 || (off - 8) + Int.ofNat OpWidth.w64.byteSize ≤ oo) →
+                (∀ i, i < 8 → L.inStackOff (old.1 + Int.ofNat i)) ∧
+                ptrCompat L old.2
+                  (readMemLE (writeMemLE s₁.mem (s₂.regs .rsp - 8#64) .w64 v1) (L.sp0 + BitVec.ofInt 64 old.1) .w64)
+                  (readMemLE (writeMemLE s₂.mem (s₂.regs .rsp - 8#64) .w64 v2) (L.sp0 + BitVec.ofInt 64 old.1) .w64) := by
+              rintro ⟨oo, op⟩ hfm
+              simp only [List.mem_filter, Bool.or_eq_true, decide_eq_true_eq] at hfm
+              rcases hfm with ⟨hOld, hSep⟩
+              have ⟨hIn, hCompat⟩ := hc.stackPtrsOk oo op hOld
+              have hNT : ∀ i, i < 8 → ∀ j, j < OpWidth.w64.byteSize →
+                  (L.sp0 + BitVec.ofInt 64 oo) + BitVec.ofNat 64 i ≠
+                  (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 j := by
+                intro i hi j hj hEq
+                have hInI := hIn i hi
+                have hInJ := hRspSafe j hj
+                have hL : (L.sp0 + BitVec.ofInt 64 oo) + BitVec.ofNat 64 i =
+                          L.sp0 + BitVec.ofInt 64 (oo + Int.ofNat i) := by
+                  rw [ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+                have hR : (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 j =
+                          L.sp0 + BitVec.ofInt 64 (off - 8 + Int.ofNat j) := by
+                  rw [hSp2', ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+                rw [hL, hR] at hEq
+                have hEqO := L.stackInj _ _ hInI.1 hInI.2 hInJ.1 hInJ.2 hEq
+                simp only [OpWidth.byteSize, Int.ofNat_eq_natCast] at hSep hEqO hi hj
+                omega
+              refine ⟨hIn, ?_⟩
+              rw [readMemLE_writeMemLE_other_w64 hNT, readMemLE_writeMemLE_other_w64 hNT]
+              exact hCompat
+            cases hvt : loadMemTaint abs addr OpWidth.w64 with
+            | sec =>
+              simp only [hvt, show (Taint.sec == Taint.pub) = false from rfl, Bool.and_false,
+                         Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hmem
+              exact hdisj (o, p) hmem
+            | pub =>
+              simp only [hvt, beq_self_eq_true, Bool.and_true, Bool.true_and, ↓reduceIte] at hmem
+              cases hr : resolveMemAddr abs addr with
+              | spOff aoff =>
+                simp only [hr] at hmem
+                by_cases hne : (lookupStackPtr abs.stackPtrs aoff != PtrOrigin.unknown) = true
+                · simp only [hne, ↓reduceIte] at hmem
+                  rcases List.mem_cons.mp hmem with hhead | htail
+                  · injection hhead with hOffEq hPEq
+                    subst hOffEq; subst hPEq
+                    refine ⟨hRspSafe, ?_⟩
+                    rw [← hSp2', readMemLE_writeMemLE_same_w64, readMemLE_writeMemLE_same_w64]
+                    have := hValPtr hvt; simpa [hr] using this
+                  · exact hdisj (o, p) htail
+                · simp only [hne, Bool.false_eq_true, ↓reduceIte] at hmem
+                  exact hdisj (o, p) hmem
+              | heapObj _ _ | globalPtr | unknown =>
+                simp only [hr, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hmem
+                exact hdisj (o, p) hmem
+        }
+      | heapObj _ _ | globalPtr | unknown =>
+        have hValPub : loadMemTaint abs addr .w64 = .pub := by
+          cases ht : loadMemTaint abs addr .w64 <;> simp_all
+        have hVEq := hValEq hValPub
+        refine {
+          pcEq := rfl
+          haltedEq := rfl
+          regEq := fun r hpub' => by
+            simp only [setReg] at hpub' ⊢
+            by_cases hr : r = .rsp
+            · subst hr; simp [writeRegW]
+            · have hb : (r == .rsp) = false := beq_false_of_ne hr
+              simp only [hb, Bool.false_eq_true, ↓reduceIte] at hpub'
+              rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regEq r hpub'
+          regPtrOk := fun r => by
+            simp only [setReg]
+            by_cases hr : r = .rsp
+            · subst hr; simp [ptrCompat]
+            · have hb : (r == .rsp) = false := beq_false_of_ne hr
+              simp only [hb, Bool.false_eq_true, ↓reduceIte]
+              rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regPtrOk r
+          regZeroOk := fun r hz => by
+            simp only [setReg] at hz ⊢
+            by_cases hr : r = .rsp
+            · subst hr; simp at hz
+            · have hb : (r == .rsp) = false := beq_false_of_ne hr
+              simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
+              rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
+          flagsEq := hc.flagsEq
+          memLowEq := fun a hNotSec hNotHeap => by
+            have hVEq' : readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) .w64 =
+                         readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) .w64 := hValEq hValPub
+            dsimp only; rw [hVEq']
+            exact writeMemLE_eq_of_mem_eq (hc.memLowEq a hNotSec hNotHeap)
+          heapWipedOk := fun _ _ h => by simp at h
+          stackWipedOk := fun _ h => by simp at h
+          stackPtrsOk := fun _ _ h => by simp at h
         }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
@@ -1832,7 +2444,18 @@ theorem step_sound
         regPtrOk := fun r => by
           simp only [setReg]
           by_cases hrd : r = dst
-          · subst hrd; simp [ptrCompat]
+          · subst hrd
+            simp only [beq_self_eq_true, ↓reduceIte, writeRegW_same_64]
+            cases hspP : abs.regPtr .rsp with
+            | spOff off =>
+              by_cases hs : (stackBytesTaint abs off .w64 == .pub) = true
+              · simp only [hs, ↓reduceIte]
+                have hspOk := hc.regPtrOk .rsp; rw [hspP] at hspOk; simp only [ptrCompat] at hspOk
+                have hC := lookupStackPtr_compat hc off
+                rw [← hspOk.1, hSpEq] at hC
+                exact hC
+              · simp only [hs, Bool.false_eq_true, ↓reduceIte]; trivial
+            | heapObj _ _ | globalPtr | unknown => simp [ptrCompat]
           · have hbd : (r == dst) = false := beq_false_of_ne hrd
             simp only [hbd, Bool.false_eq_true, ↓reduceIte]
             rw [writeRegW_other hrd, writeRegW_other hrd]
@@ -1863,6 +2486,7 @@ theorem step_sound
         memLowEq := hc.memLowEq
         heapWipedOk := hc.heapWipedOk
         stackWipedOk := hc.stackWipedOk
+        stackPtrsOk := hc.stackPtrsOk
       }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
@@ -1916,6 +2540,7 @@ theorem step_sound
           memLowEq := hc.memLowEq
           heapWipedOk := hc.heapWipedOk
           stackWipedOk := hc.stackWipedOk
+          stackPtrsOk := hc.stackPtrsOk
         }
       · have hselfF : (dst == src && (op == .xor_ || op == .sub) && w.overwritesFullReg) = false :=
           Bool.eq_false_iff.mpr hself
@@ -1980,6 +2605,7 @@ theorem step_sound
           memLowEq := hc.memLowEq
           heapWipedOk := hc.heapWipedOk
           stackWipedOk := hc.stackWipedOk
+          stackPtrsOk := hc.stackPtrsOk
         }
       · have handZF : (op == .and_ && (imm &&& widthMask w) == 0#64 && w.overwritesFullReg) = false :=
           Bool.eq_false_iff.mpr handZ
@@ -2413,6 +3039,57 @@ theorem step_sound
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
       · intro _ h; simp at h
+  | shiftDoubleR left w dst src cnt =>
+    simp only [checkInstr, hins] at hCheck
+    have hEqSD : ∀ cVal,
+        Taint.join (abs.regTaint dst) (Taint.join (abs.regTaint src) (match cnt with | .imm _ => .pub | .cl => abs.regTaint .rcx)) = .pub →
+        (evalShiftDouble left w (readRegW s₁.regs w dst) (readRegW s₁.regs w src) cVal s₁.flags).fst =
+        (evalShiftDouble left w (readRegW s₂.regs w dst) (readRegW s₂.regs w src) cVal s₂.flags).fst := by
+      intro cVal hp
+      simp only [taint_join_eq_pub] at hp
+      have hd := readRegW_eq (w := w) (hc.regEq dst hp.1)
+      have hs := readRegW_eq (w := w) (hc.regEq src hp.2.1)
+      unfold evalShiftDouble
+      dsimp only
+      rw [hd, hs]
+      by_cases hcond : ((if w == .w64 then cVal.toNat % 64 else cVal.toNat % 32) == 0 ||
+                        decide ((if w == .w64 then cVal.toNat % 64 else cVal.toNat % 32) > w.bitWidth)) = true
+      · simp only [hcond, ↓reduceIte]
+      · simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+    cases cnt with
+    | imm n =>
+      simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
+      refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
+      · simp only [stepAbs, hins]
+        exact relCompat_updateRegs hc
+          (fun hp => hEqSD n hp)
+          (fun _ _ => trivial)
+          (fun _ _ hz => by contradiction)
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            rw [hc.flagsEq hp.1, readRegW_eq (w := w) (hc.regEq dst hp.2.1),
+                readRegW_eq (w := w) (hc.regEq src hp.2.2.1)])
+      · intro _; simp [succPcs, hins]
+      · intro h; simp at h
+      · intro _ h; simp at h
+    | cl =>
+      have hrcx : abs.regTaint .rcx = .pub := by
+        cases h : abs.regTaint .rcx <;> simp_all
+      have hrcxEq := hc.regEq .rcx hrcx
+      simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hrcxEq, Bool.false_eq_true, ↓reduceIte]
+      refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
+      · simp only [stepAbs, hins]
+        exact relCompat_updateRegs hc
+          (fun hp => hEqSD _ hp)
+          (fun _ _ => trivial)
+          (fun _ _ hz => by contradiction)
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            rw [hc.flagsEq hp.1, readRegW_eq (w := w) (hc.regEq dst hp.2.1),
+                readRegW_eq (w := w) (hc.regEq src hp.2.2.1)])
+      · intro _; simp [succPcs, hins]
+      · intro h; simp at h
+      · intro _ h; simp at h
   | cmpRR w lhs rhs =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
@@ -2594,17 +3271,34 @@ theorem step_sound
     | none =>
       have hfree : cfg.isFreeTarget (di.relTarget rel) = false := by
         simp [SailAuditConfig.isFreeTarget, hfo]
-      simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hfo, Option.map, hPcEq, Bool.false_eq_true, ↓reduceIte]
-      refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
-      · intro _; simp [succPcs, hins, hfree]
-      · intro h; simp at h
-      · intro _ h; simp at h
+      cases htc : cfg.isTailSecretCallee (di.relTarget rel) with
+      | false =>
+        simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hProgSecretCallee,
+                   hfo, htc, Option.map, hPcEq, Bool.false_eq_true, ↓reduceIte]
+        refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
+        · simp only [stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
+        · intro _; simp [succPcs, hins, hfree, htc]
+        · intro h; simp at h
+        · intro _ h; simp at h
+      | true =>
+        have hStackCheck := hCheck.1.1.1.1.2
+        simp only [htc, hfree, Bool.not_false, Bool.and_self] at hStackCheck
+        have hEmptyStack : abs.secStackBytes.isEmpty = true := by
+          cases he : abs.secStackBytes.isEmpty with
+          | true => rfl
+          | false => simp [he] at hStackCheck
+        simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hProgSecretCallee,
+                   hfo, htc, Option.map, hPcEq, Bool.false_eq_true, ↓reduceIte]
+        refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
+        · simp only [stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
+        · intro h; contradiction
+        · intro _; dsimp only; exact stack_clean_memEq hc hEmptyStack
+        · intro _ h; simp at h
     | some payOff =>
       have hfree : cfg.isFreeTarget (di.relTarget rel) = true := by
         simp [SailAuditConfig.isFreeTarget, hfo]
-      have hFreeCheck := hCheck.1.1.1
-      have hStackCheck := hCheck.1.1.2
+      have hFreeCheck := hCheck.1.1.1.1.1
+      have hStackCheck := hCheck.1.1.1.1.2
       simp only [hfo, empty_append_iff] at hFreeCheck
       have hRdiPub : abs.regTaint .rdi = .pub := by
         have hp := hFreeCheck.1
@@ -2707,6 +3401,7 @@ theorem step_sound
           memLowEq := hc.memLowEq
           heapWipedOk := hc.heapWipedOk
           stackWipedOk := hc.stackWipedOk
+          stackPtrsOk := hc.stackPtrsOk
         }
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
@@ -2772,6 +3467,7 @@ theorem step_sound
               exact hNotSec ⟨o, by rw [hSecEq]; exact ho, rfl⟩
             heapWipedOk := fun _ _ h => by simp at h
             stackWipedOk := fun _ h => by simp at h
+            stackPtrsOk := fun _ _ h => by simp at h
           }
         · intro _; simp [succPcs, hins]
         · intro h; contradiction
@@ -2834,6 +3530,7 @@ theorem step_sound
                 exact hExt.secretCallMemEq _ (addrInSecStack L.sp0 abs) s₁ s₂ hc.memLowEq a hNotSecOrig hnh
             heapWipedOk := fun _ _ h => by simp at h
             stackWipedOk := fun _ h => by simp at h
+            stackPtrsOk := fun _ _ h => by simp at h
           }
         · intro _; simp [succPcs, hins]
         · intro h; contradiction
@@ -2902,6 +3599,7 @@ theorem step_sound
         memLowEq := hc.memLowEq
         heapWipedOk := hc.heapWipedOk
         stackWipedOk := hc.stackWipedOk
+        stackPtrsOk := hc.stackPtrsOk
       }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
@@ -2967,6 +3665,7 @@ theorem step_sound
         memLowEq := hc.memLowEq
         heapWipedOk := hc.heapWipedOk
         stackWipedOk := hc.stackWipedOk
+        stackPtrsOk := hc.stackPtrsOk
       }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
@@ -3069,6 +3768,7 @@ theorem exec_postFixpoint_sound
     (inv : List (BitVec 64 × AbsState))
     (hProgFree : prog.freeAddrs = fun addr => (cfg.freeTargetOffset? addr).map (fun off => (off, cfg.expectWipeBytes)))
     (hProgAlloc : prog.allocAddrs = fun addr => cfg.isAllocTarget addr)
+    (hProgSecretCallee : prog.secretCalleeAddrs = fun addr => cfg.isTailSecretCallee addr)
     (hPfp : verifyPostFixpoint cfg prog inv = true)
     (hRegSafe : ExecRegionSafe L inv prog)
     (hExt : ExtCallSound L ext) :
@@ -3133,7 +3833,7 @@ theorem exec_postFixpoint_sound
         rw [hFetch] at hRow
         rcases hRow with ⟨_, hWin, hCheck, hSuccs⟩
         have hSafe := hRegSafe s₁.pc abs di s₁ s₂ hLook hFetch hc rfl hH1
-        rcases step_sound cfg L prog ext abs di s₁ s₂ hProgFree hProgAlloc hc hH1 hFetch hWin hCheck hSafe hExt
+        rcases step_sound cfg L prog ext abs di s₁ s₂ hProgFree hProgAlloc hProgSecretCallee hc hH1 hFetch hWin hCheck hSafe hExt
           with ⟨ev, s₁', s₂', hStep1, hStep2, hc', hSuccPc, hHaltMem', hFreeZero⟩
         simp only [execConc, hStep1, hStep2]
         cases hH1' : s₁'.halted with
@@ -3209,7 +3909,7 @@ theorem sail_taint_sound
   have hLookS1 : lookupInv (analyzeSailFn cfg insns).invariant s₁.pc = some a0 := by
     rw [hInit.pc1]; exact hLook0
   have hMain := exec_postFixpoint_sound cfg L (buildProgram cfg insns) ext
-    (analyzeSailFn cfg insns).invariant rfl rfl hPfp hRegSafe hExt
+    (analyzeSailFn cfg insns).invariant rfl rfl rfl hPfp hRegSafe hExt
     fuel s₁ s₂ a0 hLookS1 hc0 (fun hh => by rw [hInit.halted1] at hh; contradiction)
   exact ⟨hMain.1, hMain.2.2⟩
 
@@ -3246,7 +3946,7 @@ theorem sail_free_wipe_zero
   have hLookS1 : lookupInv (analyzeSailFn cfg insns).invariant s₁.pc = some a0 := by
     rw [hInit.pc1]; exact hLook0
   have hMain := exec_postFixpoint_sound cfg L (buildProgram cfg insns) ext
-    (analyzeSailFn cfg insns).invariant rfl rfl hPfp hRegSafe hExt
+    (analyzeSailFn cfg insns).invariant rfl rfl rfl hPfp hRegSafe hExt
     fuel s₁ s₂ a0 hLookS1 hc0 (fun hh => by rw [hInit.halted1] at hh; contradiction)
   exact hMain.2.1
 

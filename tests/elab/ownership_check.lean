@@ -500,3 +500,14 @@ error: ownership [E0002]: in `faultNonDownParentHeld`, `inner` is used or freed 
 #guard_msgs in
 @[noinline] def faultNonDownParentHeld (flag : Bool) (o : @* LockedOuter) : UInt64 :=
   if flag then 0 else o.inner.a ^^^ o.inner.b ^^^ o.c
+
+/-! Reusing a persistent closed constant (`ByteArray.empty`) twice in consuming positions inside
+    an `@*` function passes cleanly instead of reporting `E0001` on `_pconst`. -/
+@[noinline] def takeOwnedShared (x : ByteArray) : ByteArray := x.push 1
+
+#guard_msgs in
+@[noinline] def reusePersistentConst (flag : Bool) (b : @* ByteArray) : @* ByteArray × ByteArray :=
+  let e1 := if flag then ByteArray.empty else takeOwnedShared ByteArray.empty
+  let e2 := takeOwnedShared ByteArray.empty
+  let _ := e1.size
+  (b, e2)

@@ -1829,6 +1829,71 @@ private def sailSelfTestCases : List SailSelfTestCase := [
       0xc3
     ]
     expectClean := false, expectedKinds := ["missing-stack-wipe"]
+  },
+  {
+    name := "sail/clean_shld_shrd_imm"
+    cfg := { symbol := "silo_shld_shrd_ok", entryPc := 0x3200#64,
+             secretRegs := [.rdi, .rsi] }
+    raw := ByteArray.mk #[
+      0x48, 0x0f, 0xa4, 0xf7, 0x13,                   -- shldq $19, %rsi, %rdi
+      0x48, 0x0f, 0xac, 0xfe, 0x07,                   -- shrdq $7, %rdi, %rsi
+      0x48, 0x89, 0xf8,                               -- movq %rdi, %rax
+      0xc3                                            -- retq
+    ]
+    expectClean := true
+  },
+  {
+    name := "sail/mut_shld_secret_cl"
+    cfg := { symbol := "silo_shld_cl_leak", entryPc := 0x3200#64,
+             secretRegs := [.rdi, .rsi, .rcx] }
+    raw := ByteArray.mk #[
+      0x48, 0x0f, 0xa5, 0xf7,                         -- shldq %cl, %rsi, %rdi
+      0xc3                                            -- retq
+    ]
+    expectClean := false, expectedKinds := ["secret-shift-count"]
+  },
+  {
+    name := "sail/clean_push_mem_and_pop"
+    cfg := { symbol := "silo_push_mem_ok", entryPc := 0x3300#64,
+             secretRegs := [.rdi] }
+    raw := ByteArray.mk #[
+      0x48, 0x83, 0xec, 0x10,                         -- subq $16, %rsp
+      0x48, 0x89, 0x3c, 0x24,                         -- movq %rdi, (%rsp)
+      0xff, 0x34, 0x24,                               -- pushq (%rsp)
+      0x58,                                           -- popq %rax
+      0x48, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00, -- movq $0, (%rsp)
+      0x48, 0xc7, 0x44, 0x24, 0xf8, 0x00, 0x00, 0x00, 0x00, -- movq $0, -8(%rsp)
+      0x48, 0x83, 0xc4, 0x10,                         -- addq $16, %rsp
+      0xc3                                            -- retq
+    ]
+    expectClean := true
+  },
+  {
+    name := "sail/clean_tail_secret_callee"
+    cfg := { symbol := "silo_fe_square", entryPc := 0x3400#64,
+             secretRegs := [.rdi], secretCalleeTargets := [0x3400#64, 0x4400#64] }
+    raw := ByteArray.mk #[
+      0x48, 0x89, 0xfe,                               -- movq %rdi, %rsi
+      0xe9, 0xf8, 0x0f, 0x00, 0x00                    -- jmp 0x4400 (3403, next=3408, 3408+0xff8=4400)
+    ]
+    expectClean := true
+  },
+  {
+    name := "sail/clean_spilled_heap_ptr"
+    cfg := { symbol := "silo_spill_heap_ptr", entryPc := 0x3500#64,
+             secretRegs := [.rsi], allocTargets := [0x4500#64] }
+    raw := ByteArray.mk #[
+      0x48, 0x83, 0xec, 0x10,                         -- subq $16, %rsp
+      0xbf, 0x10, 0x00, 0x00, 0x00,                   -- movl $16, %edi
+      0xe8, 0xf2, 0x0f, 0x00, 0x00,                   -- callq 0x4500 (3509, next=350e, 350e+0xff2=4500)
+      0x48, 0x89, 0x04, 0x24,                         -- movq %rax, (%rsp) (spill .heapObj ptr)
+      0x31, 0xc0,                                     -- xorl %eax, %eax (clobber %rax)
+      0x48, 0x8b, 0x04, 0x24,                         -- movq (%rsp), %rax (reload .heapObj ptr)
+      0x48, 0x89, 0x30,                               -- movq %rsi, (%rax) (secret store into heapObj!)
+      0x48, 0x83, 0xc4, 0x10,                         -- addq $16, %rsp
+      0xc3                                            -- retq
+    ]
+    expectClean := true
   }
 ]
 

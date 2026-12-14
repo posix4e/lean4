@@ -83,6 +83,8 @@ structure AbsState where
   wipedHeapBytes  : List (Nat × Int)
   /-- Exact set of stack byte offsets (relative to entry `%rsp`) proven to currently hold `0#8`. -/
   wipedStackBytes : List Int := []
+  /-- Tracked 64-bit public pointer origins spilled to stack offsets (relative to entry `%rsp`). -/
+  stackPtrs       : List (Int × PtrOrigin) := []
   /-- True iff every execution path reaching this PC has executed at least one verified `free` call. -/
   freeChecked     : Bool := false
 
@@ -98,6 +100,8 @@ def AbsState.eqv (a b : AbsState) : Bool :=
   b.wipedHeapBytes.all (fun p => a.wipedHeapBytes.contains p) &&
   a.wipedStackBytes.all (fun o => b.wipedStackBytes.contains o) &&
   b.wipedStackBytes.all (fun o => a.wipedStackBytes.contains o) &&
+  a.stackPtrs.all (fun (o, p1) => b.stackPtrs.any (fun (o2, p2) => o2 == o && p1 == p2)) &&
+  b.stackPtrs.all (fun (o, p2) => a.stackPtrs.any (fun (o1, p1) => o1 == o && p1 == p2)) &&
   a.freeChecked == b.freeChecked
 
 /-- Partial order `a ⊑ b` ("`b` over-approximates `a`"). -/
@@ -110,6 +114,7 @@ def AbsState.le (a b : AbsState) : Bool :=
   a.secStackBytes.all (fun o => b.secStackBytes.contains o) &&
   b.wipedHeapBytes.all (fun p => a.wipedHeapBytes.contains p) &&
   b.wipedStackBytes.all (fun o => a.wipedStackBytes.contains o) &&
+  b.stackPtrs.all (fun (off, p2) => a.stackPtrs.any (fun (o1, p1) => o1 == off && PtrOrigin.le p1 p2)) &&
   (!b.freeChecked || a.freeChecked)
 
 def dedupList [BEq α] (xs : List α) : List α :=
@@ -128,6 +133,12 @@ def AbsState.join (a b : AbsState) : AbsState :=
     secStackBytes := dedupList (a.secStackBytes ++ b.secStackBytes)
     wipedHeapBytes := a.wipedHeapBytes.filter (fun p => b.wipedHeapBytes.contains p)
     wipedStackBytes := a.wipedStackBytes.filter (fun o => b.wipedStackBytes.contains o)
+    stackPtrs := a.stackPtrs.filterMap (fun (o, p1) =>
+      match b.stackPtrs.find? (fun q => q.1 == o) with
+      | some (_, p2) =>
+        let pj := PtrOrigin.join p1 p2
+        if pj != .unknown then some (o, pj) else none
+      | none => none)
     freeChecked := a.freeChecked && b.freeChecked
   }
 
@@ -171,6 +182,9 @@ def SailAuditConfig.isAllocTarget (cfg : SailAuditConfig) (addr : BitVec 64) : B
 def SailAuditConfig.isSecretCalleeTarget (cfg : SailAuditConfig) (addr : BitVec 64) : Bool :=
   cfg.secretCalleeTargets.contains addr
 
+def SailAuditConfig.isTailSecretCallee (cfg : SailAuditConfig) (addr : BitVec 64) : Bool :=
+  cfg.isSecretCalleeTarget addr && addr != cfg.entryPc
+
 def SailAuditConfig.isAssertTarget (cfg : SailAuditConfig) (addr : BitVec 64) : Bool :=
   cfg.assertTargets.contains addr
 
@@ -183,6 +197,7 @@ def buildProgram (cfg : SailAuditConfig) (insns : List DecodedInsn) : Program :=
     fetch := fun pc => insns.find? (fun d => d.addr == pc)
     freeAddrs := fun addr => (cfg.freeTargetOffset? addr).map (fun off => (off, cfg.expectWipeBytes))
     allocAddrs := fun addr => cfg.isAllocTarget addr
+    secretCalleeAddrs := fun addr => cfg.isTailSecretCallee addr
   }
 
 def findRegIdx (r : X86Reg) : Nat → List X86Reg → Option Nat
@@ -207,6 +222,7 @@ def initAbsState (cfg : SailAuditConfig) : AbsState :=
     secStackBytes := []
     wipedHeapBytes := []
     wipedStackBytes := []
+    stackPtrs := []
     freeChecked := false
   }
 
@@ -237,6 +253,19 @@ def updateWipedStack (wiped : List Int) (off : Int) (w : OpWidth) (isZero : Bool
   let rng := byteRange off w.byteSize
   if isZero then dedupList (wiped ++ rng)
   else wiped.filter (fun o => !rng.contains o)
+
+def lookupStackPtr (sp : List (Int × PtrOrigin)) (off : Int) : PtrOrigin :=
+  match sp.find? (fun p => p.1 == off) with
+  | some (_, orig) => orig
+  | none           => .unknown
+
+def updateStackPtrs (sp : List (Int × PtrOrigin)) (storeOff : Int) (w : OpWidth)
+    (valPub : Bool) (valPtr : PtrOrigin) : List (Int × PtrOrigin) :=
+  let kept := sp.filter (fun (o, _) =>
+    o + 8 ≤ storeOff || storeOff + Int.ofNat w.byteSize ≤ o)
+  if w == .w64 && valPub && valPtr != .unknown then
+    (storeOff, valPtr) :: kept
+  else kept
 
 def updateWipedHeap (wiped : List (Nat × Int)) (id : Nat) (off? : Option Int)
     (w : OpWidth) (isZero : Bool) : List (Nat × Int) :=
@@ -318,17 +347,19 @@ def setRegW (abs : AbsState) (w : OpWidth) (dst : X86Reg) (valT : Taint)
   setReg abs dst t' p' z'
 
 def storeMemAbs (abs : AbsState) (ma : MemAddr) (w : OpWidth) (valT : Taint)
-    (isZero : Bool) : AbsState :=
+    (isZero : Bool) (valPtr : PtrOrigin := .unknown) : AbsState :=
   match resolveMemAddr abs ma with
   | .spOff off =>
     { abs with
       secStackBytes := updateStackBytes abs off w valT
-      wipedStackBytes := updateWipedStack abs.wipedStackBytes off w (valT == .pub && isZero) }
+      wipedStackBytes := updateWipedStack abs.wipedStackBytes off w (valT == .pub && isZero)
+      stackPtrs := updateStackPtrs abs.stackPtrs off w (valT == .pub) valPtr }
   | .heapObj id off? =>
     { abs with wipedHeapBytes := updateWipedHeap abs.wipedHeapBytes id off? w isZero }
   | .globalPtr | .unknown =>
     -- Public non-zero write to unknown/global may alias wiped heap/stack unless zero; clear conservatively
-    if isZero then abs else { abs with wipedHeapBytes := [], wipedStackBytes := [] }
+    if isZero then { abs with stackPtrs := [] }
+    else { abs with wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
 
 def callerSavedRegs : List X86Reg :=
   [.rax, .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11]
@@ -394,6 +425,17 @@ def checkInstr (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) :
         | .spOff _ => []
         | _ => [mkV "untracked-secret-store" "secret `push` with untracked `%rsp`"]
     vSp ++ vTrack
+  | .pushM addr =>
+    let vAddr := checkAddr addr
+    let vSp :=
+      if abs.regTaint .rsp == .pub then []
+      else [mkV "secret-addr" "secret `%rsp` in `push`"]
+    let vTrack :=
+      if loadMemTaint abs addr .w64 == .pub then []
+      else match abs.regPtr .rsp with
+        | .spOff _ => []
+        | _ => [mkV "untracked-secret-store" "secret `push` with untracked `%rsp`"]
+    vAddr ++ vSp ++ vTrack
   | .pop _ =>
     if abs.regTaint .rsp == .pub then []
     else [mkV "secret-addr" "secret `%rsp` in `pop`"]
@@ -414,7 +456,7 @@ def checkInstr (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) :
     let cfT := if op.readsCarry then abs.flagsTaint else .pub
     let outT := Taint.join loadT cfT
     checkAddr addr ++ checkStoreTrack addr outT
-  | .shiftR _ _ _ cnt =>
+  | .shiftR _ _ _ cnt | .shiftDoubleR _ _ _ _ cnt =>
     match cnt with
     | .imm _ => []
     | .cl =>
@@ -422,11 +464,25 @@ def checkInstr (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) :
       else [mkV "secret-shift-count" s!"secret-dependent shift count `%cl` in `{di.insn.mnemonic}`"]
   | .jmpRel rel =>
     let target := di.relTarget rel
+    let isTailSec := cfg.isTailSecretCallee target && !cfg.isFreeTarget target
     let vFree := checkFreeAt target
     let vStack :=
       if cfg.isFreeTarget target && !abs.secStackBytes.isEmpty then
         [mkV "unwiped-stack-spill"
           s!"{abs.secStackBytes.length} secret stack byte(s) remain unwiped at tail `free`"]
+      else if isTailSec && !abs.secStackBytes.isEmpty then
+        [mkV "unwiped-stack-spill"
+          s!"{abs.secStackBytes.length} secret stack byte(s) remain unwiped at tail-call"]
+      else []
+    let vTailWipe :=
+      if isTailSec && cfg.expectWipeBytes > 0 && !abs.freeChecked then
+        [mkV "missing-wipe"
+          s!"symbol expects {cfg.expectWipeBytes} B heap wipe before free, but tail-called without a `free` call"]
+      else []
+    let vTailStackWipe :=
+      if isTailSec && cfg.expectStackWipeBytes > 0 && abs.wipedStackBytes.length < cfg.expectStackWipeBytes then
+        [mkV "missing-stack-wipe"
+          s!"explicit stack zero-stores before tail-call ({abs.wipedStackBytes.length} B) < expected {cfg.expectStackWipeBytes} B (possible -O3 DSE)"]
       else []
     let vAssert :=
       if cfg.isAssertTarget target then
@@ -436,7 +492,7 @@ def checkInstr (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) :
       if cfg.isOutlinedTarget target then
         [mkV "outlined-call" s!"outlined function tail-jump to {target}"]
       else []
-    vFree ++ vStack ++ vAssert ++ vOut
+    vFree ++ vStack ++ vTailWipe ++ vTailStackWipe ++ vAssert ++ vOut
   | .jccRel cc _ =>
     if abs.flagsTaint == .pub then []
     else [mkV "secret-branch" s!"secret-dependent conditional branch `j{cc.toString}`"]
@@ -545,9 +601,16 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
     setRegW abs w dst .pub .unknown z
   | .movLoad w dst addr =>
     let lt := loadMemTaint abs addr w
-    setRegW abs w dst lt .unknown false
+    let ptr :=
+      if w == .w64 && lt == .pub then
+        match resolveMemAddr abs addr with
+        | .spOff off => lookupStackPtr abs.stackPtrs off
+        | _ => .unknown
+      else .unknown
+    setRegW abs w dst lt ptr false
   | .movStore w addr src =>
-    storeMemAbs abs addr w (abs.regTaint src) (abs.regTaint src == .pub && abs.regZero src)
+    let valPtr := if abs.regTaint src == .pub then abs.regPtr src else .unknown
+    storeMemAbs abs addr w (abs.regTaint src) (abs.regTaint src == .pub && abs.regZero src) valPtr
   | .movStoreImm w addr imm =>
     let isZero := (imm &&& widthMask w) == 0#64
     storeMemAbs abs addr w .pub isZero
@@ -570,6 +633,8 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
       let orig := resolveMemAddr abs addr
       setRegW abs w dst .pub orig false
   | .push src =>
+    let srcT := abs.regTaint src
+    let valPtr := if srcT == .pub then abs.regPtr src else .unknown
     let spPtr' := match abs.regPtr .rsp with
       | .spOff off => PtrOrigin.spOff (off - 8)
       | _ => .unknown
@@ -577,18 +642,44 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
     match spPtr' with
     | .spOff off' =>
       { abs1 with
-        secStackBytes := updateStackBytes abs1 off' .w64 (abs.regTaint src)
-        wipedStackBytes := updateWipedStack abs1.wipedStackBytes off' .w64 false }
-    | _ => { abs1 with wipedHeapBytes := [], wipedStackBytes := [] }
+        secStackBytes := updateStackBytes abs1 off' .w64 srcT
+        wipedStackBytes := updateWipedStack abs1.wipedStackBytes off' .w64 false
+        stackPtrs := updateStackPtrs abs1.stackPtrs off' .w64 (srcT == .pub) valPtr }
+    | _ => { abs1 with wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
+  | .pushM addr =>
+    let valT := loadMemTaint abs addr .w64
+    let valPtr :=
+      if valT == .pub then
+        match resolveMemAddr abs addr with
+        | .spOff aoff => lookupStackPtr abs.stackPtrs aoff
+        | _ => .unknown
+      else .unknown
+    let spPtr' := match abs.regPtr .rsp with
+      | .spOff off => PtrOrigin.spOff (off - 8)
+      | _ => .unknown
+    let abs1 := setReg abs .rsp (abs.regTaint .rsp) spPtr' false
+    match spPtr' with
+    | .spOff off' =>
+      { abs1 with
+        secStackBytes := updateStackBytes abs1 off' .w64 valT
+        wipedStackBytes := updateWipedStack abs1.wipedStackBytes off' .w64 false
+        stackPtrs := updateStackPtrs abs1.stackPtrs off' .w64 (valT == .pub) valPtr }
+    | _ => { abs1 with wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
   | .pop dst =>
     let valT := match abs.regPtr .rsp with
       | .spOff off => stackBytesTaint abs off .w64
       | _ => .sec
+    let valPtr :=
+      if valT == .pub then
+        match abs.regPtr .rsp with
+        | .spOff off => lookupStackPtr abs.stackPtrs off
+        | _ => .unknown
+      else .unknown
     let spPtr' := match abs.regPtr .rsp with
       | .spOff off => PtrOrigin.spOff (off + 8)
       | _ => .unknown
     let abs1 := setReg abs .rsp (abs.regTaint .rsp) spPtr' false
-    setReg abs1 dst valT .unknown false
+    setReg abs1 dst valT valPtr false
   | .aluRR op w dst src =>
     -- Self-XOR and self-SUB at full register width (32/64-bit) always produce constant 0#64!
     if dst == src && (op == .xor_ || op == .sub) && w.overwritesFullReg then
@@ -699,6 +790,11 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
     let t := Taint.join (abs.regTaint dst) cntT
     let abs1 := setRegW abs w dst t .unknown false
     { abs1 with flagsTaint := Taint.join abs.flagsTaint t }
+  | .shiftDoubleR _ w dst src cnt =>
+    let cntT := match cnt with | .imm _ => .pub | .cl => abs.regTaint .rcx
+    let t := Taint.join (abs.regTaint dst) (Taint.join (abs.regTaint src) cntT)
+    let abs1 := setRegW abs w dst t .unknown false
+    { abs1 with flagsTaint := Taint.join abs.flagsTaint t }
   | .cmpRR _ lhs rhs =>
     { abs with flagsTaint := Taint.join (abs.regTaint lhs) (abs.regTaint rhs) }
   | .cmpRI _ lhs _ =>
@@ -736,15 +832,15 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
       let abs1 := callerSavedRegs.foldl (fun s r =>
         if r == .rax then setReg s r .pub (.heapObj freshObjId none) false
         else setReg s r .sec .unknown false) abs
-      { abs1 with flagsTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [] }
+      { abs1 with flagsTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
     else
       -- Callee: clobbers caller-saved regs (including `rax`) and flags to `.sec`,
       -- clears wiped heap/stack knowledge so wipes must follow any call.
       let abs1 := callerSavedRegs.foldl (fun s r => setReg s r .sec .unknown false) abs
-      { abs1 with flagsTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [] }
+      { abs1 with flagsTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
   | .callInd _ =>
     let abs1 := callerSavedRegs.foldl (fun s r => setReg s r .sec .unknown false) abs
-    { abs1 with flagsTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [] }
+    { abs1 with flagsTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
   | .divR _ w divisor =>
     let t := Taint.join (abs.regTaint .rax) (Taint.join (abs.regTaint .rdx) (abs.regTaint divisor))
     let abs1 := setRegW abs w .rax t .unknown false
@@ -773,7 +869,7 @@ def succPcs (cfg : SailAuditConfig) (di : DecodedInsn) : List (BitVec 64) :=
   | .ret | .int3 | .jmpInd _ => []
   | .jmpRel rel =>
     let target := di.relTarget rel
-    if cfg.isFreeTarget target then [] else [target]
+    if cfg.isFreeTarget target || cfg.isTailSecretCallee target then [] else [target]
   | .jccRel _ rel => [di.nextPc, di.relTarget rel]
   | _ => [di.nextPc]
 

@@ -65,6 +65,8 @@ structure Program where
   freeAddrs  : BitVec 64 → Option (Nat × Nat) := fun _ => none
   /-- True for allowlisted allocator stubs (`malloc`, `calloc`, etc.). -/
   allocAddrs : BitVec 64 → Bool := fun _ => false
+  /-- True for verified external `@[secret]` tail-call targets (excluding self-entry loops). -/
+  secretCalleeAddrs : BitVec 64 → Bool := fun _ => false
 
 /-- Concrete semantics of external calls (`malloc` and arbitrary unknown callees). -/
 structure ExtCallModel where
@@ -305,6 +307,31 @@ def evalShift (op : ShiftOp) (w : OpWidth) (v : BitVec 64) (cnt : BitVec 6) (old
           of_ := if effCnt == 1 then of1 else false }
     (res, fl)
 
+/-- Compute result and `RFlags` for double-precision shifts (`SHLD`/`SHRD`) at width `w`. -/
+def evalShiftDouble (left : Bool) (w : OpWidth) (dstVal srcVal : BitVec 64) (cnt : BitVec 6)
+    (oldFlags : RFlags) : BitVec 64 × RFlags :=
+  let mask := widthMask w
+  let a := dstVal &&& mask
+  let b := srcVal &&& mask
+  let bw := w.bitWidth
+  let rawCnt := cnt.toNat
+  let effCnt := if w == .w64 then rawCnt % 64 else rawCnt % 32
+  if effCnt == 0 || effCnt > bw then
+    (a, oldFlags)
+  else
+    let res :=
+      if left then
+        ((a <<< effCnt) ||| (b >>> (bw - effCnt))) &&& mask
+      else
+        ((a >>> effCnt) ||| (b <<< (bw - effCnt))) &&& mask
+    let cf :=
+      if left then a.getLsbD (bw - effCnt)
+      else a.getLsbD (effCnt - 1)
+    let of_ :=
+      if effCnt == 1 then (widthSignBit w res != widthSignBit w a)
+      else false
+    (res, { cf, zf := res == 0#64, sf := widthSignBit w res, of_ })
+
 /-- Signed multiply (`IMUL`) result and Intel-exact `CF`/`OF` overflow flags at width `w`. -/
 def evalImul (w : OpWidth) (a b : BitVec 64) (oldFlags : RFlags) : BitVec 64 × RFlags :=
   let mask := widthMask w
@@ -394,6 +421,14 @@ def stepConc (prog : Program) (ext : ExtCallModel) (st : ConcState) :
         let regs' := writeRegW st.regs .w64 .rsp sp'
         let mem' := writeMemLE st.mem sp' .w64 v
         some (mkEv (memAddrs := [(sp', 8)]),
+              { st with pc := npc, regs := regs', mem := mem' })
+      | .pushM addr =>
+        let ea := evalMemAddr st.regs npc addr
+        let v := readMemLE st.mem ea .w64
+        let sp' := st.regs .rsp - 8#64
+        let regs' := writeRegW st.regs .w64 .rsp sp'
+        let mem' := writeMemLE st.mem sp' .w64 v
+        some (mkEv (memAddrs := [(ea, 8), (sp', 8)]),
               { st with pc := npc, regs := regs', mem := mem' })
       | .pop dst =>
         let sp := st.regs .rsp
@@ -509,6 +544,16 @@ def stepConc (prog : Program) (ext : ExtCallModel) (st : ConcState) :
         let (res, fl) := evalShift op w (readRegW st.regs w dst) cVal st.flags
         some (mkEv (shiftCount := leakCnt),
               { st with pc := npc, regs := writeRegW st.regs w dst res, flags := fl })
+      | .shiftDoubleR left w dst src cnt =>
+        let (cVal, leakCnt) : (BitVec 6 × Option (BitVec 6)) :=
+          match cnt with
+          | .imm n => (n, none)
+          | .cl    =>
+            let c : BitVec 6 := (st.regs .rcx).truncate 6
+            (c, some c)
+        let (res, fl) := evalShiftDouble left w (readRegW st.regs w dst) (readRegW st.regs w src) cVal st.flags
+        some (mkEv (shiftCount := leakCnt),
+              { st with pc := npc, regs := writeRegW st.regs w dst res, flags := fl })
       | .cmpRR w lhs rhs =>
         let (_, fl) := evalAlu .sub w (readRegW st.regs w lhs) (readRegW st.regs w rhs) st.flags
         some (mkEv, { st with pc := npc, flags := fl })
@@ -561,7 +606,10 @@ def stepConc (prog : Program) (ext : ExtCallModel) (st : ConcState) :
           some (mkEv (callTarget := some target) (freeResidue := some residue),
                 { st with pc := target, halted := true })
         | none =>
-          some (mkEv (callTarget := some target), { st with pc := target })
+          if prog.secretCalleeAddrs target then
+            some (mkEv (callTarget := some target), { st with pc := target, halted := true })
+          else
+            some (mkEv (callTarget := some target), { st with pc := target })
       | .jccRel cc rel =>
         let taken := evalCond st.flags cc
         let target := if taken then di.relTarget rel else npc

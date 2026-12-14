@@ -262,6 +262,17 @@ partial def codeHasUniqueOrReset (code : Code .impure) : Bool :=
   | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => codeHasUniqueOrReset k
   | .jmp .. | .return .. | .unreach .. => false
 
+partial def codeHasUnique (code : Code .impure) : Bool :=
+  match code with
+  | .let decl k =>
+    decl.isUnique || codeHasUnique k
+  | .jp decl k =>
+    decl.params.any (·.isUnique) || codeHasUnique decl.value || codeHasUnique k
+  | .cases cs => cs.alts.any fun alt => codeHasUnique alt.getCode
+  | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+  | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => codeHasUnique k
+  | .jmp .. | .return .. | .unreach .. => false
+
 partial def collectClaimTracked (code : Code .impure) : FVarIdSet := Id.run do
   let mut tracked : FVarIdSet := {}
   let mut jpParams : Std.HashMap FVarId (Array (LCNF.Param .impure)) := {}
@@ -957,6 +968,9 @@ private structure ScopeCtx where
   retTyNode? : Option Nat
   borrowedFVars : FVarIdSet
   persistentFVars : FVarIdSet
+  /-- Persistent zero-arity globals never erased on `_pconst` minting so subsequent `inc`s after
+      consumption can re-arm `persistentFVars`. -/
+  persistentRootFVars : FVarIdSet := {}
   /-- Non-`@*` projections (`childFVar ↦ rootParentFVar`) copied out via `inc` from a `@*` container before
       any modification/drop of `rootParentFVar` (retaining real `.oproj` loan up to `inc`, then rebinding to `.dummySharedObj`). -/
   sharedProjCopyFVars : Std.HashMap FVarId FVarId := {}
@@ -1289,6 +1303,7 @@ partial def translateToCore (d : Decl .impure)
             let ctx' := { ctx with
               varMap := ctx.varMap.insert ld.fvarId x
               persistentFVars := ctx.persistentFVars.insert ld.fvarId
+              persistentRootFVars := ctx.persistentRootFVars.insert ld.fvarId
             }
             return .letDecl x .shared (some x) (.globalConst x) (← go ctx' k)
           else
@@ -1303,6 +1318,7 @@ partial def translateToCore (d : Decl .impure)
             let ctx' := { ctx with
               varMap := ctx.varMap.insert ld.fvarId x
               persistentFVars := ctx.persistentFVars.insert ld.fvarId
+              persistentRootFVars := ctx.persistentRootFVars.insert ld.fvarId
             }
             return .letDecl x .shared (some x) (.globalConst x) (← go ctx' k)
           else
@@ -1526,6 +1542,13 @@ partial def translateToCore (d : Decl .impure)
             cargs := cargs ++ [ca]
           let own : Verification.ParamOwn := if ld.isUnique || isND || seedClaim then .unique else .shared
           let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+          let ctx := args.foldl (init := ctx) fun c a =>
+            match a with
+            | .fvar v =>
+              if c.persistentRootFVars.contains v && !c.incdFVars.contains v && !c.persistentFVars.contains v then
+                { c with persistentFVars := c.persistentFVars.insert v }
+              else c
+            | .erased => c
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
           return preBinds (.letDecl x own (some x) (.ctor x info.cidx cargs) (← go ctx' k))
         | .reset n y =>
@@ -1644,6 +1667,7 @@ partial def translateToCore (d : Decl .impure)
               let ctx' := { ctx with
                 varMap := ctx.varMap.insert ld.fvarId x
                 persistentFVars := ctx.persistentFVars.insert ld.fvarId
+                persistentRootFVars := ctx.persistentRootFVars.insert ld.fvarId
               }
               return .letDecl x .shared (some x) (.globalConst x) (← go ctx' k)
             else
@@ -1809,6 +1833,13 @@ partial def translateToCore (d : Decl .impure)
             resultTyNode? := if retObj then some x else none
           })
           let uHints := if letOwn == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+          let ctx := consumingArgs.foldl (init := ctx) fun c a =>
+            match a with
+            | .fvar v =>
+              if c.persistentRootFVars.contains v && !c.incdFVars.contains v && !c.persistentFVars.contains v then
+                { c with persistentFVars := c.persistentFVars.insert v }
+              else c
+            | .erased => c
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
           return preBinds (.letDecl x letOwn (if retObj then some x else none) (.call stubName callArgs) (← go ctx' k))
 
@@ -2072,7 +2103,13 @@ partial def translateToCore (d : Decl .impure)
         let xid := ctx.varMap.getD x 0
         let sNode ← ensureSlotVar xid slot
         let (ya, w) ← lowerArgFor ctx y (some sNode)
-        return preWrap (w (.oset xid slot ya (← go ctx k)))
+        let ctx' := match y with
+          | .fvar v =>
+            if ctx.persistentRootFVars.contains v && !ctx.incdFVars.contains v && !ctx.persistentFVars.contains v then
+              { ctx with persistentFVars := ctx.persistentFVars.insert v }
+            else ctx
+          | .erased => ctx
+        return preWrap (w (.oset xid slot ya (← go ctx' k)))
 
       | .sset x slot off y _ k =>
         let xid := ctx.varMap.getD x 0
@@ -2170,6 +2207,10 @@ partial def translateToCore (d : Decl .impure)
             modify fun st => { st with
               oprojInScope := st.oprojInScope.filter fun (_, _, pfv, _, _, _) => pfv != x }
           let ctx' := { ctx with varMap := nextVarMap }
+          let ctx' :=
+            if n == 1 && ctx'.persistentRootFVars.contains x && !ctx'.incdFVars.contains x && !ctx'.persistentFVars.contains x then
+              { ctx' with persistentFVars := ctx'.persistentFVars.insert x }
+            else ctx'
           return .dec xid n p (unpromWraps (← go ctx' k))
         else
           go ctx k
@@ -2204,6 +2245,7 @@ partial def translateToCore (d : Decl .impure)
       retTyNode? := retNode?
       borrowedFVars
       persistentFVars := {}
+      persistentRootFVars := {}
       uniqueHintFVars
       varMap
     }
@@ -2495,7 +2537,7 @@ def checkDecl (d : Decl .impure) (forceTrack : Bool := false)
   let claimTracked := collectClaimTracked body
   let hasTracked :=
     forceTrack || !nonDownVars.isEmpty || !claimTracked.isEmpty ||
-    d.resultOwn == .unique || d.params.any (·.isUnique) || codeHasUniqueOrReset body
+    d.resultOwn == .unique || d.params.any (·.isUnique) || codeHasUnique body
   unless hasTracked do return (#[], 0, 0)
   let tr ← translateToCore d closedStrs
   let coreErrs := Verification.checkFnDecl tr.isNonDowngradeable tr.layouts tr.prog tr.fn false

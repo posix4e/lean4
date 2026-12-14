@@ -194,6 +194,7 @@ inductive X86Instr where
   | movsxM      (srcW dstW : OpWidth) (dst : X86Reg) (addr : MemAddr)
   | lea         (w : OpWidth) (dst : X86Reg) (addr : MemAddr)
   | push        (src : X86Reg)
+  | pushM       (addr : MemAddr)
   | pop         (dst : X86Reg)
   -- Scalar ALU / Multiply / Bit-test (DOIT)
   | aluRR       (op : AluOp) (w : OpWidth) (dst src : X86Reg)
@@ -212,7 +213,8 @@ inductive X86Instr where
   | btRI        (w : OpWidth) (src : X86Reg) (bit : BitVec 6)
   | btRR        (w : OpWidth) (src bitReg : X86Reg)
   -- Shifts & rotates (DOIT with public/immediate count; secret `%cl` rejected)
-  | shiftR      (op : ShiftOp) (w : OpWidth) (dst : X86Reg) (cnt : ShiftCount)
+  | shiftR       (op : ShiftOp) (w : OpWidth) (dst : X86Reg) (cnt : ShiftCount)
+  | shiftDoubleR (left : Bool) (w : OpWidth) (dst src : X86Reg) (cnt : ShiftCount)
   -- Compare / test / conditional set / conditional move (DOIT)
   | cmpRR       (w : OpWidth) (lhs rhs : X86Reg)
   | cmpRI       (w : OpWidth) (lhs : X86Reg) (imm : BitVec 64)
@@ -270,6 +272,7 @@ def X86Instr.mnemonic : X86Instr → String
   | .movsxM ..      => "movsx"
   | .lea ..         => "lea"
   | .push ..        => "push"
+  | .pushM ..       => "push"
   | .pop ..         => "pop"
   | .aluRR op ..    => op.mnemonic
   | .aluRI op ..    => op.mnemonic
@@ -287,6 +290,7 @@ def X86Instr.mnemonic : X86Instr → String
   | .btRI ..        => "bt"
   | .btRR ..        => "bt"
   | .shiftR op ..   => op.mnemonic
+  | .shiftDoubleR l .. => if l then "shld" else "shrd"
   | .cmpRR ..       => "cmp"
   | .cmpRI ..       => "cmp"
   | .cmpRM ..       => "cmp"
@@ -347,6 +351,7 @@ def X86Instr.opcodeTag : X86Instr → String
   | .movsxM sw dw ..     => "movs" ++ sw.suffix ++ dw.suffix
   | .lea w ..            => "lea" ++ w.suffix
   | .push _              => "pushq"
+  | .pushM _             => "pushq"
   | .pop _               => "popq"
   | .aluRR op w ..       => op.mnemonic ++ w.suffix
   | .aluRI op w ..       => op.mnemonic ++ w.suffix
@@ -364,6 +369,7 @@ def X86Instr.opcodeTag : X86Instr → String
   | .btRI w ..           => "bt" ++ w.suffix
   | .btRR w ..           => "bt" ++ w.suffix
   | .shiftR op w ..      => op.mnemonic ++ w.suffix
+  | .shiftDoubleR l w .. => (if l then "shld" else "shrd") ++ w.suffix
   | .cmpRR w ..          => "cmp" ++ w.suffix
   | .cmpRI w ..          => "cmp" ++ w.suffix
   | .cmpRM w ..          => "cmp" ++ w.suffix
@@ -404,6 +410,7 @@ def X86Instr.memPatternTag (i : X86Instr) : String :=
   | .jmpRel _               => s!"{op}:branch-direct"
   | .jmpInd _               => s!"{op}:branch-indirect"
   | .push _                 => s!"{op}:stack-push"
+  | .pushM addr             => s!"{op}:{addr.patternTag}:load"
   | .pop _                  => s!"{op}:stack-pop"
   | .lea _ _ addr           => s!"{op}:lea-{addr.patternTag}"
   | .movLoad _ _ addr       => s!"{op}:{addr.patternTag}:load"
