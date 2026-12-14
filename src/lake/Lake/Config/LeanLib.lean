@@ -164,6 +164,13 @@ then the default (which is C for now).
   Backend.orPreferLeft self.config.backend self.pkg.backend
 
 /--
+The `@[secret]` post-link audit policy for this library.
+Prefer the library's `secretAudit` configuration, then the package's.
+-/
+@[inline] public def secretAudit (self : LeanLib) : SecretAudit :=
+  SecretAudit.orPreferLeft self.config.secretAudit self.pkg.secretAudit
+
+/--
 Whether downstream packages can `import all` modules of this library.
 Enabled if either the library or the package enables it.
 -/

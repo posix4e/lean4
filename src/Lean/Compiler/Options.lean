@@ -51,4 +51,9 @@ register_builtin_option compiler.inLeanIR : Bool := {
   descr := "Internal. Indicates whether the compiler is currently running in `leanir`."
 }
 
+register_builtin_option compiler.secret.emitManifest : Bool := {
+  defValue := false
+  descr := "Emit a `.secret.json` manifest alongside generated C output for `@[secret]` functions."
+}
+
 end Lean.Compiler

@@ -335,7 +335,8 @@ private def stampOwnership (res : BatchOwnership) (uniqueLets : FVarIdSet)
       batchArity := batchArity.insert decl.name decl.params.size
       if decl.params.isEmpty || isScalarResult decl.type || res.failedDecls.contains decl.name then
         continue
-      if res.helperResultUnique.contains decl.name then
+      if res.helperResultUnique.contains decl.name ||
+          (!env.contains decl.name && res.helperResultUnique.contains (.str decl.name "_redArg")) then
         declResultUnique := declResultUnique.insert decl.name
       else if env.contains decl.name then
         if let some c ← getContract? decl.name then
@@ -350,12 +351,28 @@ private def stampOwnership (res : BatchOwnership) (uniqueLets : FVarIdSet)
     let contract? ← if env.contains decl.name then getContract? decl.name else pure none
     let aligned := contract?.any (·.params.size == decl.params.size)
     let helperBits? := res.helperParamUnique.find? decl.name
+    let redWrapperUniqFVars : FVarIdSet :=
+      if !env.contains decl.name && helperBits?.isNone then
+        let redName := Name.str decl.name "_redArg"
+        match res.helperParamUnique.find? redName, decl.value with
+        | some redBits, .code (.let { fvarId := r0, value := .const f _ redArgs, .. } (.return r1)) =>
+          if f == redName && r0 == r1 then
+            Id.run do
+              let mut s : FVarIdSet := {}
+              for j in *...redArgs.size do
+                if redBits[j]?.getD false then
+                  if let .fvar fv := redArgs[j]! then
+                    s := s.insert fv
+              return s
+          else {}
+        | _, _ => {}
+      else {}
     let mut params := decl.params
     let mut uniqueVars : FVarIdSet := {}
     for i in *...params.size do
       let p := params[i]!
       let hardContract := aligned && contract?.any (·.params[i]!.mark == .hard)
-      let helperUniq := helperBits?.any (·[i]?.getD false)
+      let helperUniq := helperBits?.any (·[i]?.getD false) || redWrapperUniqFVars.contains p.fvarId
       let p ← if !p.borrow && !isScalarType p.type && !p.type.isErased &&
           (p.isUnique || hardContract || helperUniq) then
           p.updateOwn .unique

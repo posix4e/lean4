@@ -68,6 +68,13 @@ builtin_initialize implementedByAttr : ParametricAttribute Name ← registerPara
           | none => pure fnType
         unless declMarked == fnMarked do
           throwError "Invalid `implemented_by` argument `{fnName}`: `{fnName}` and `{decl.name}` do not have the same uniqueness marks (`@*`, `@*?`) in their signatures"
+      unless (secretSigExt.find? env decl.name).isNone && (secretSigExt.find? env fnName).isNone do
+        let declMarked := ((secretSigExt.find? env decl.name).getD declType).eraseOnlyUniqueMarks
+        let fnMarked ← match secretSigExt.find? env fnName with
+          | some t => pure ((t.instantiateLevelParams fnDecl.levelParams (decl.levelParams.map mkLevelParam)).eraseOnlyUniqueMarks)
+          | none => pure fnType
+        unless declMarked == fnMarked do
+          throwError "Invalid `implemented_by` argument `{fnName}`: `{fnName}` and `{decl.name}` do not have the same `@pub` marks in their signatures"
       unless declType == fnType do
         throwError "Invalid `implemented_by` argument `{fnName}`: `{fnName}` has type{indentExpr fnType}\nbut `{.ofConstName declName}` has type{indentExpr declType}"
       if decl.name == fnDecl.name then

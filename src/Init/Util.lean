@@ -26,6 +26,13 @@ set_option linter.unusedVariables.funArgs false in
 @[never_extract, extern "lean_dbg_trace_if_shared"]
 def dbgTraceIfShared {α : Type u} (s : @& String) (a : α) : α := a
 
+/--
+Compiler marker elaborated from `declassify% "reason" a`. Definitionally equal to `a`, while
+stripped in LCNF after inserting a constant-time value barrier.
+-/
+@[never_extract, noinline, expose]
+def lcDeclassify {α : Sort u} (_ : @& String) (a : α) : α := a
+
 /-- Print stack trace to stderr before evaluating given closure. Currently supported on Linux only. -/
 @[never_extract, extern "lean_dbg_stack_trace"]
 def dbgStackTrace {α : Type u} (f : Unit → α) : α := f ()

@@ -339,11 +339,13 @@ is true, exposes the declaration body, i.e. preserves the full representation in
 independently of `Environment.isExporting` and even for theorems.
 -/
 def addDecl (decl : Declaration) (forceExpose := false) : CoreM Unit := do
-  -- `@*` marks are kept beside the declaration, not in its type.
-  let (decl, marked) := decl.takeUniqueMarks
+  -- `@*`, `@*?`, and `@pub` marks are kept beside the declaration, not in its type.
+  let (decl, uniqueMarked, secretMarked) := decl.takeCompilerMarks
   addDeclCore decl forceExpose
-  for (declName, type) in marked do
+  for (declName, type) in uniqueMarked do
     modifyEnv (uniqueSigExt.insert · declName type)
+  for (declName, type) in secretMarked do
+    modifyEnv (secretSigExt.insert · declName type)
   discard <| decl.getTopLevelNames.mapM snapshotEnvLinterOptions
 
 def addAndCompile (decl : Declaration) (logCompileErrors : Bool := true)
