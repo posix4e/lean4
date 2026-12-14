@@ -13,6 +13,7 @@ public import Lean.Compiler.LCNF.ToExpr
 import Lean.Compiler.LCNF.ElimDead
 import Lean.Compiler.LCNF.DependsOn
 import Lean.Compiler.LCNF.NonDowngradeable
+import Lean.Compiler.LCNF.Secret.Basic
 meta import Init.Data.FloatArray.Basic
 
 public section
@@ -50,6 +51,32 @@ def isIrrelevantArg (arg : Arg .pure) : Bool :=
   | .erased | .type _ => true
   | .fvar _ => false
 
+private partial def hasSecretPrefix (env : Environment) : Name → Bool
+  | .anonymous => false
+  | n => Secret.isSecretFn env n || match n with
+    | .str p _ | .num p _ => hasSecretPrefix env p
+    | .anonymous => false
+
+private def hasSecretAfterAt (env : Environment) (n : Name) : Bool :=
+  let rec go : List Name → Bool
+    | [] => false
+    | `_at_ :: rest =>
+      let rec check (acc : Name) : List Name → Bool
+        | [] => false
+        | c :: cs =>
+          let next := match c with
+            | .str .anonymous s => .str acc s
+            | .num .anonymous k => .num acc k
+            | _ => acc ++ c
+          Secret.isSecretFn env next || check next cs
+      check .anonymous rest || go rest
+    | _ :: rest => go rest
+  go n.components
+
+private def isSecretFnOrHelper (env : Environment) (n : Name) : Bool :=
+  (`SecretBuffer).isPrefixOf n || (`CT).isPrefixOf n ||
+  hasSecretPrefix env n || hasSecretAfterAt env n
+
 structure Context where
   baseName : Name
   sccDecls : Array (Decl .pure)
@@ -75,7 +102,7 @@ partial def shouldExtractLetValue (isRoot : Bool) (v : LetValue .pure) : M Bool 
   | .lit _ | .erased => return !isRoot
   | .const name _ args =>
     let env ← getEnv
-    if isNonDowngradeableCtor env name then
+    if isNonDowngradeableCtor env name || isSecretFnOrHelper env name then
       return false
     if (← read).sccDecls.any (·.name == name) then
       return false
@@ -250,6 +277,8 @@ end ExtractClosed
 
 partial def Decl.extractClosed (decl : Decl .pure) (sccDecls : Array (Decl .pure)) :
     CompilerM (Array (Decl .pure)) := do
+  if ExtractClosed.isSecretFnOrHelper (← getEnv) decl.name then
+    return #[decl]
   let mut ⟨decl, s⟩ ← ExtractClosed.visitDecl decl |>.run { baseName := decl.name, sccDecls } |>.run {}
   if !s.decls.isEmpty then
     -- Closed term extraction might have left behind dead values.

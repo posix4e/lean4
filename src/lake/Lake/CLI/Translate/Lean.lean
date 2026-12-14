@@ -137,6 +137,12 @@ protected def Backend.toLean : Backend → Term
 
 instance : ToLean Backend := ⟨Backend.toLean⟩
 
+protected def SecretAudit.toLean : SecretAudit → Term
+| .default => mkCIdent ``SecretAudit.default
+| .strict => mkCIdent ``SecretAudit.strict
+
+instance : ToLean SecretAudit := ⟨SecretAudit.toLean⟩
+
 def quoteLeanOptionValue : LeanOptionValue → Term
 | .ofString v => toLean v
 | .ofBool v => toLean v

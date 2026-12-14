@@ -303,6 +303,10 @@ public def id? (self : Package) : Option PkgId :=
 @[inline] public def backend (self : Package) : Backend :=
   self.config.backend
 
+/-- The package's `secretAudit` configuration. -/
+@[inline] public def secretAudit (self : Package) : SecretAudit :=
+  self.config.secretAudit
+
 /-- The package's `allowImportAll` configuration. -/
 @[inline] public def allowImportAll (self : Package) : Bool :=
   self.config.allowImportAll

@@ -128,6 +128,13 @@ That is, the package's `weakLinkArgs` plus the executable's  `weakLinkArgs`.
 @[inline] public def moreLinkLibs (self : LeanExe) : TargetArray Dynlib :=
   self.config.moreLinkLibs
 
+/--
+The `@[secret]` post-link audit policy for this executable.
+Prefer the executable's `secretAudit` configuration, then the package's.
+-/
+@[inline] public def secretAudit (self : LeanExe) : SecretAudit :=
+  SecretAudit.orPreferLeft self.config.secretAudit self.pkg.secretAudit
+
 end LeanExe
 
 /-- Locate the named, buildable, but not necessarily importable, module in the package. -/

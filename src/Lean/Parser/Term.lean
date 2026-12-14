@@ -552,6 +552,20 @@ prints `shared RC claim:name` if it is false.
 -/
 @[builtin_term_parser] def claim := leading_parser:maxPrec
   "claim% " >> strLit >> ppSpace >> termParser maxPrec
+/--
+Indicates that a parameter or result of a `@[secret]` declaration carries public (non-secret)
+data, so control flow and memory indexing may depend on it.
+
+From the perspective of Lean's type system, this annotation has no effect. The compiler checks it.
+-/
+@[builtin_term_parser] def pub := leading_parser
+  "@pub " >> termParser leadPrec
+/--
+`declassify% "reason" x` is `x`, explicitly crossing from secret taint to public data inside a
+`@[secret]` declaration after a constant-time value barrier.
+-/
+@[builtin_term_parser] def declassify := leading_parser:maxPrec
+  "declassify% " >> strLit >> ppSpace >> termParser maxPrec
 /-- A literal of type `Name`. -/
 @[builtin_term_parser] def quotedName := leading_parser nameLit
 /--

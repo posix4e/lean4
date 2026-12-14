@@ -74,6 +74,46 @@ public def orPreferLeft : Backend → Backend → Backend
 end Backend
 
 /--
+Post-link constant-time binary verification policy for targets containing `@[secret]` code.
+-/
+public inductive SecretAudit
+  /--
+  Run `lean-bincheck sail-audit --strict` automatically on x86-64 ELF64 outputs (failing closed
+  on leaks), and emit a warning when a non-x86-64 target skips post-link verification.
+  -/
+  | default
+  /--
+  Require post-link `sail-audit` verification on every linked `@[secret]` binary; fail closed,
+  remove the unverified binary, and clear its file hash on non-x86-64 targets as well.
+  -/
+  | strict
+deriving Repr, DecidableEq
+
+namespace SecretAudit
+
+public instance : Inhabited SecretAudit := ⟨.default⟩
+
+@[inline]
+public def ofString? (s : String) : Option SecretAudit :=
+  match s.trimAscii.copy.toLower with
+  | "default" | "auto" | "warn" => some .default
+  | "strict" => some .strict
+  | _ => none
+
+public protected def toString (sa : SecretAudit) : String :=
+  match sa with
+  | .default => "default"
+  | .strict => "strict"
+
+public instance : ToString SecretAudit := ⟨SecretAudit.toString⟩
+
+public def orPreferLeft : SecretAudit → SecretAudit → SecretAudit
+| .default, b => b
+| b, _ => b
+
+end SecretAudit
+
+/--
 Lake equivalent of CMake's
 [`CMAKE_BUILD_TYPE`](https://stackoverflow.com/a/59314670).
 -/
@@ -297,4 +337,9 @@ public configuration LeanConfig where
   Defaults to `false`.
   -/
   allowNonModules : Bool := false
+  /--
+  Post-link constant-time binary verification policy (`"default"` or `"strict"`) for linked
+  targets containing `@[secret]` code. Can also be controlled via `LAKE_SECRET_AUDIT=strict`.
+  -/
+  secretAudit : SecretAudit := .default
 deriving Inhabited, Repr

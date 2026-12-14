@@ -550,11 +550,25 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     if opts.run then
       return ← runMain env opts.leanOpts args
     if let some c := opts.cFileName? then
-      writeFileAtomically c fun out => do
-        profileitIO "C code generation" opts.leanOpts do
-          let data ← Compiler.LCNF.emitC mainModuleName
-            |>.toIO' { fileName, fileMap := default } { env }
+      let effectiveOpts :=
+        match setup? with
+        | some setup => setup.options.toOptions.mergeBy (fun _ _ cliVal => cliVal) opts.leanOpts
+        | none => opts.leanOpts
+      let emitManifest := Compiler.compiler.secret.emitManifest.get effectiveOpts
+      let emitIfNonEmpty := setup?.isSome
+      let manifest? ← writeFileAtomically c fun out => do
+        profileitIO "C code generation" effectiveOpts do
+          let (data, manifest?) ← Compiler.LCNF.emitCWithManifest mainModuleName
+              (emitManifest := emitManifest) (emitIfNonEmpty := emitIfNonEmpty)
+            |>.toIO' { fileName, fileMap := default, options := effectiveOpts } { env }
           out.write data.toUTF8
+          return manifest?
+      if let some manifest := manifest? then
+        let manifestPath :=
+          if setup?.isSome then c.addExtension "secret.json"
+          else c.withExtension "secret.json"
+        writeFileAtomically manifestPath fun out => do
+          out.write manifest.toUTF8
     if let some bc := opts.bcFileName? then
       initLLVM
       profileitIO "LLVM code generation" opts.leanOpts do
@@ -567,14 +581,16 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     -- This is useful when profiling improvements to Lean startup time.
     IO.Process.exit <| if env?.isSome then 0 else 1
 where
-  writeFileAtomically (name : FilePath) (f : IO.FS.Handle → IO Unit) : IO Unit := do
+  writeFileAtomically {α : Type} (name : FilePath) (f : IO.FS.Handle → IO α) : IO α := do
     let pid ← Std.IO.Process.getId
     let tempName := name.addExtension s!"tmp{pid.toUInt64}"
     try
-      IO.FS.withFile tempName .write fun h => do
-        f h
+      let res ← IO.FS.withFile tempName .write fun h => do
+        let res ← f h
         h.flush
+        return res
       IO.FS.rename tempName name
+      return res
     catch e =>
       if ← tempName.pathExists then
         IO.FS.removeFile tempName

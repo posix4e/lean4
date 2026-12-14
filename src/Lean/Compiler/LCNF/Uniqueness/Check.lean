@@ -11,6 +11,7 @@ public import Lean.Compiler.LCNF.Uniqueness.State
 public import Lean.Compiler.LCNF.Uniqueness.Lend
 public import Lean.Compiler.LCNF.Uniqueness.Tag
 import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.Secret.Basic
 import Lean.Compiler.ExportAttr
 import Lean.Compiler.LCNF.Internalize
 import Init.While
@@ -837,7 +838,7 @@ end
 
 /-! ## Checking a batch -/
 
-/-- Declarations in the current batch that already failed frontend uniqueness checking. -/
+/-- Declarations in the current batch that already failed frontend uniqueness or secret checking. -/
 builtin_initialize failedDeclsExt : EnvExtension NameSet ←
   registerEnvExtension (pure {}) (asyncMode := .local)
 
@@ -860,7 +861,11 @@ private def extractAtSpecCaller? (declName : Name) : Option Name :=
       | .str .anonymous seg => !seg.startsWith "spec_"
       | _ => true
     if callerComps.isEmpty || callerComps.length == rest.length then none
-    else some (callerComps.foldl (init := Name.anonymous) fun p c => p ++ c)
+    else some (callerComps.foldl (init := Name.anonymous) fun p c =>
+      match c with
+      | .str .anonymous s => .str p s
+      | .num .anonymous n => .num p n
+      | _ => p)
 
 partial def isFailedDecl (env : Environment) (declName : Name) : Bool :=
   let s := failedDeclsExt.getState env
@@ -1108,7 +1113,7 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM BatchOwnership :=
     if !(← isRoot decl) then
       -- Unchecked template definitions (`@[inline]` / `@[specialize]`) are judged at their call
       -- and specialization sites rather than on their generic fallback body.
-      if env.contains decl.name then
+      if env.contains decl.name && !Secret.isSecretFn env decl.name then
         failedDecls := failedDecls.insert decl.name
       continue
     let ctx : Ctx := { root := writtenName decl.name, batch, kind := .top none }

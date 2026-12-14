@@ -117,7 +117,8 @@ def inferAppType (f : Expr) (args : Array Expr) : MetaM Expr := do
   if fType.isMData then
     fType := fType.dropInferredUniqueMarks
   else if fType.isForall && f.isConst then
-    -- A partial application: what is left of the signature is the type of a function value.
+    -- A partial application: what is left of the signature is the type of a function value,
+    -- without `@*`, `@*?`, or `@pub` signature marks.
     fType := fType.eraseUniqueMarks
   return fType.instantiateBetaRevRange j args.size args
 

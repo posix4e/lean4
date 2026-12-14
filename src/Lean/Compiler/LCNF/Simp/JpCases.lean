@@ -9,6 +9,8 @@ prelude
 public import Lean.Compiler.LCNF.DependsOn
 public import Lean.Compiler.LCNF.Internalize
 public import Lean.Compiler.LCNF.Simp.DiscrM
+import Lean.Compiler.LCNF.Secret.Basic
+import Lean.Compiler.LCNF.Uniqueness.Contract
 
 public section
 
@@ -205,6 +207,10 @@ Note that if all jumps to the join point are with constructors,
 then the join point is eliminated as dead code.
 -/
 partial def simpJpCases? (code : Code .pure) : CompilerM (Option (Code .pure)) := do
+  let env ← getEnv
+  if (Uniqueness.cacheExt.getState env).batch.any
+      (fun n => Secret.isSecretFn env ((Compiler.isUnsafeRecName? n).getD n)) then
+    return none
   let map ← collectJpCasesInfo code
   unless map.isCandidate do return none
   traceM `Compiler.simp.jpCases do

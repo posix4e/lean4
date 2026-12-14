@@ -35,6 +35,7 @@ using the Lean toolchain's linker.
 public def buildLeanSharedLibOfStatic
   (staticLibJob : Job FilePath)
   (weakArgs traceArgs : Array String := #[])
+  (secretAudit : SecretAudit := .default)
 : SpawnM (Job FilePath) :=
   staticLibJob.mapM fun staticLib => do
     addLeanTrace
@@ -51,11 +52,14 @@ public def buildLeanSharedLibOfStatic
       let args := baseArgs ++ weakArgs ++ traceArgs ++
         #["-L", lean.leanLibDir.toString] ++ lean.ccLinkSharedFlags
       compileSharedLib dynlib args lean.cc
+    let staticManifest := staticLib.addExtension "secret.json"
+    if (← staticManifest.pathExists) then
+      finalizeLinkedSecretTarget dynlib #[staticManifest] secretAudit
     return dynlib
 
 def ExternLib.recBuildShared (lib : ExternLib) : FetchM (Job FilePath) :=
   withRegisterJob s!"{lib.staticTargetName.toString}:shared" do
-  buildLeanSharedLibOfStatic (← lib.static.fetch) lib.linkArgs
+  buildLeanSharedLibOfStatic (← lib.static.fetch) lib.linkArgs (secretAudit := lib.pkg.secretAudit)
 
 /-- The facet configuration for the builtin `ExternLib.sharedFacet`. -/
 public def ExternLib.sharedFacetConfig : ExternLibFacetConfig sharedFacet :=

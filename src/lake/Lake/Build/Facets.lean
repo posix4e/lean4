@@ -230,6 +230,7 @@ public structure ModuleLinkInfo where
   args : Array String
   objs : Array FilePath
   libs : Array Dynlib
+  secretManifests : Array FilePath := #[]
   deriving Inhabited
 
 /-- Link information for the module with Lean symbols exported. -/
