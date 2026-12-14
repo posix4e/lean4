@@ -59,7 +59,7 @@ ifeq "${STAGE}" "0"
 endif
 
 # These can be phony since the inner Makefile/Lake will have the correct dependencies and avoid rebuilds
-.PHONY: Init Std Lean leanshared Lake libLake_shared lake lean LeanChecker leanchecker leanchecker-paranoid LeanIR LeanExport leanexport
+.PHONY: Init Std Lean leanshared Lake libLake_shared lake lean LeanChecker leanchecker leanchecker-paranoid LeanIR LeanExport leanexport LeanBinCheck lean-bincheck
 
 ifeq "${USE_LAKE}" "ON"
 
@@ -67,7 +67,7 @@ ifeq "${USE_LAKE}" "ON"
 Init:
 	LEAN_GITHASH=${LAKE_LEAN_GITHASH} ${PREV_STAGE}/bin/lake build -f ${CMAKE_BINARY_DIR}/lakefile.toml ${LEAN_EXTRA_LAKE_OPTS} $(LAKE_EXTRA_ARGS)
 
-Std Lean LeanExport Lake Leanc LeanChecker LeanIR: Init
+Std Lean LeanExport Lake Leanc LeanChecker LeanIR LeanBinCheck: Init
 
 else
 
@@ -102,6 +102,9 @@ LeanChecker: Lake
 LeanIR: Lean
 	+"${LEAN_BIN}/leanmake" lib PKG=LeanIR $(LEANMAKE_OPTS) OUT="${CMAKE_ARCHIVE_OUTPUT_DIRECTORY}" LIB_OUT="${CMAKE_ARCHIVE_OUTPUT_DIRECTORY}" OLEAN_OUT="${CMAKE_ARCHIVE_OUTPUT_DIRECTORY}"
 
+LeanBinCheck: Lean
+	+"${LEAN_BIN}/leanmake" lib PKG=LeanBinCheck $(LEANMAKE_OPTS) OUT="$(OUTARC)" LIB_OUT="$(OUTARC)" TEMP_OUT="${LIB}/temp" OLEAN_OUT="$(OUTARC)" EXTRA_SRC_ROOTS="Lean/Compiler/BinCheck Lean/Compiler/BinCheck.lean"
+
 endif
 
 ${LIB}/temp/empty.c:
@@ -120,6 +123,7 @@ $(OUTBIN)/leanir$(EXE): $(OUTARC)/libLeanIR.a.trace
 $(OUTBIN)/leanchecker$(EXE): $(OUTARC)/libLeanChecker.a.trace
 $(OUTBIN)/leanchecker-paranoid$(EXE): $(OUTARC)/libLeanChecker.a.trace ${LIB}/lean/libInit.a.trace ${LIB}/lean/libStd.a.trace ${LIB}/lean/libLean.a.trace ${LIB}/lean/libLake.a.trace
 $(OUTBIN)/leanexport$(EXE): $(OUTARC)/libLeanExport.a.trace
+$(OUTBIN)/lean-bincheck$(EXE): $(OUTARC)/libLeanBinCheck.a.trace
 endif
 
 # we specify the precise file names here to avoid rebuilds
@@ -234,6 +238,12 @@ $(OUTBIN)/leanexport$(EXE): $(OUTARC)/libLeanExport.a
 	$(LEANC_SH) $< ${CMAKE_EXE_LINKER_FLAGS_MAKE} ${CMAKE_DYN_EXE_LINKER_FLAGS_MAKE} ${LEAN_EXE_LINKER_FLAGS} ${LEANC_OPTS} -o $@
 
 leanexport: $(OUTBIN)/leanexport$(EXE)
+
+$(OUTBIN)/lean-bincheck$(EXE): $(OUTARC)/libLeanBinCheck.a
+	$(link-preamble)
+	$(LEANC_SH) $< ${CMAKE_EXE_LINKER_FLAGS_MAKE} ${CMAKE_DYN_EXE_LINKER_FLAGS_MAKE} ${LEAN_EXE_LINKER_FLAGS} ${LEANC_OPTS} -o $@
+
+lean-bincheck: $(OUTBIN)/lean-bincheck$(EXE)
 
 $(OUTBIN)/leanchecker$(EXE): $(OUTARC)/libLeanChecker.a $(OUTLIB)/libLake_shared$(SO)
 	$(link-preamble)
