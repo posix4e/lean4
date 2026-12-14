@@ -46,7 +46,12 @@ dropped, with every mark below that head. A contract is part of a signature only
 signature states it, so the type of `f x` must not repeat the mark on the result of `f`.
 -/
 def Expr.dropInferredUniqueMarks (e : Expr) : Expr :=
-  if isMarkedUnique e || isMarkedUniqueIf e then e.eraseUniqueMarks else e
+  if isMarkedUnique e || isMarkedUniqueIf e then
+    e.eraseUniqueMarks
+  else if isMarkedBorrowed e && (isMarkedUnique e.mdataExpr! || isMarkedUniqueIf e.mdataExpr!) then
+    e.eraseUniqueMarks
+  else
+    e
 
 /--
 `after` is `before` with its metavariables assigned. Removes the marks of `after` in the positions

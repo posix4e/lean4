@@ -12,7 +12,7 @@ public import Lean.Compiler.LCNF.Internalize
 public import Lean.Compiler.LCNF.ToExpr
 import Lean.Compiler.LCNF.ElimDead
 import Lean.Compiler.LCNF.DependsOn
-import Lean.Compiler.LCNF.Uniqueness.Check
+import Lean.Compiler.LCNF.NonDowngradeable
 meta import Init.Data.FloatArray.Basic
 
 public section
@@ -74,9 +74,12 @@ partial def shouldExtractLetValue (isRoot : Bool) (v : LetValue .pure) : M Bool 
     return !isRoot || v >= Nat.pow 2 63
   | .lit _ | .erased => return !isRoot
   | .const name _ args =>
+    let env ← getEnv
+    if isNonDowngradeableCtor env name then
+      return false
     if (← read).sccDecls.any (·.name == name) then
       return false
-    if hasNeverExtractAttribute (← getEnv) name then
+    if hasNeverExtractAttribute env name then
       return false
     if isRoot then
       if let some constInfo := (← getEnv).find? name then
@@ -170,7 +173,7 @@ partial def visitCode (code : Code .pure) : M (Code .pure) := do
   match code with
   | .let decl k =>
     -- The uniqueness check accepted the function because this value is fresh on every run.
-    if (← Uniqueness.isRelied decl.fvarId) then
+    if decl.isUnique || isNonDowngradeableMonoType (← getEnv) decl.type then
       return code.updateLet! decl (← visitCode k)
     let visitLetDefault := do
       if let some (decl, k) ← searchArrayLiteral decl k then

@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.Uniqueness.Contract
+import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.ExternAttr
 import Init.While
 
@@ -103,6 +104,17 @@ private def trackAlloc (decl : LetDecl .pure) (ctor : ConstructorVal) (args : Ar
   else if ctor.numFields > 0 && !isScalarType decl.type then
     set { s with derived := s.derived.insert decl.fvarId s.kept.size, kept := s.kept.push false }
 
+private def arityOf? (declName : Name) : M (Option Nat) := do
+  if let some bits := (← read).find? declName then
+    return some bits.size
+  if let some bits ← getLends? declName then
+    return some bits.size
+  if let some sig ← getImpureSignature? declName then
+    return some sig.params.size
+  if let some d ← getMonoDecl? declName then
+    return some d.params.size
+  return none
+
 private def visitLet (decl : LetDecl .pure) : M Unit := do
   match decl.value with
   | .const declName _ args =>
@@ -116,20 +128,27 @@ private def visitLet (decl : LetDecl .pure) : M Unit := do
       args.forM keepArg
       if s.allocs then trackAlloc decl ctor args
     else if let some c ← trustedContract? declName then
-      for h : i in *...args.size do
-        let .fvar fvarId := args[i] | continue
-        let ts := c.params[i]?.getD .plain
-        if c.result.hasTVar && ts.hasTVar then
-          -- The result may be, or hold, a part of this argument.
-          derive decl.fvarId decl.type fvarId
-        else if (← get).derived.contains fvarId then
-          unless c.borrowed[i]?.getD false do keep fvarId
+      if args.size < c.params.size then
+        args.forM keepArg
+      else
+        for h : i in *...args.size do
+          let .fvar fvarId := args[i] | continue
+          let ts := c.params[i]?.getD .plain
+          if c.result.hasTVar && ts.hasTVar then
+            -- The result may be, or hold, a part of this argument.
+            derive decl.fvarId decl.type fvarId
+          else if (← get).derived.contains fvarId then
+            unless c.borrowed[i]?.getD false do keep fvarId
     else
       if (← read).contains declName then modify fun s => { s with guessed := true }
-      for h : i in *...args.size do
-        if let .fvar fvarId := args[i] then
-          if (← get).derived.contains fvarId then
-            unless (← lendsAt (← read) declName i) do keep fvarId
+      if (← arityOf? declName).any (args.size < ·) then
+        -- A partial application allocates a closure that captures all supplied arguments.
+        args.forM keepArg
+      else
+        for h : i in *...args.size do
+          if let .fvar fvarId := args[i] then
+            if (← get).derived.contains fvarId then
+              unless (← lendsAt (← read) declName i) do keep fvarId
   | .fvar _ args => args.forM keepArg
   | .proj _ _ fvarId => derive decl.fvarId decl.type fvarId
   | .lit _ => modify fun s => { s with closed := s.closed.insert decl.fvarId }
