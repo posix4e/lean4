@@ -56,6 +56,12 @@ def hasNeverExtract (v : LetValue .pure) : CompilerM Bool :=
     if hasNeverExtractAttribute env declName then return true
     -- Two calls with a unique result are two values, even when the calls are identical.
     if (← getConfig).uniqueChecked then Uniqueness.hasUniqueResult declName else return false
+  | .lit (.str s) => do
+    -- The name of a uniqueness marker stays that marker's own. Merged with the equal name of
+    -- another marker it is one `let` for two places, and a pass that turns a variable in scope
+    -- into a parameter (of a join point, of a lifted function) can then hand it on by itself,
+    -- to where nothing can read the marker.
+    return (← getConfig).uniqueChecked && Uniqueness.isMarkerName s
   | .lit _ | .erased | .proj .. | .fvar .. =>
     return false
 

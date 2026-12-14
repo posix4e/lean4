@@ -85,7 +85,7 @@ where
     | .jp decl k =>
       for p in decl.params do
         unless (← get).values.contains p.fvarId do
-          let init := if p.borrow then .borrow else .bot
+          let init := if p.isUnique then .top else if p.borrow then .borrow else .bot
           modify fun s => { s with values := s.values.insert p.fvarId init }
       collectCode k
       collectCode decl.value

@@ -88,6 +88,7 @@ def eqvLetValue (e₁ e₂ : LetValue pu) : EqvM Bool := do
         let p₁ := params₁[i]
         have : i < params₂.size := by simp_all +arith
         let p₂ := params₂[i]
+        unless p₁.own == p₂.own do return false
         unless (← eqvType p₁.type p₂.type) do return false
         withFVar p₁.fvarId p₂.fvarId do
           go (i+1)
@@ -129,6 +130,7 @@ partial def eqvAlts (alts₁ alts₂ : Array (Alt pu)) : EqvM Bool := do
 partial def eqv (code₁ code₂ : Code pu) : EqvM Bool := do
   match code₁, code₂ with
   | .let decl₁ k₁, .let decl₂ k₂ =>
+    pure (decl₁.own == decl₂.own) <&&>
     eqvType decl₁.type decl₂.type <&&>
     eqvLetValue decl₁.value decl₂.value <&&>
     withFVar decl₁.fvarId decl₂.fvarId (eqv k₁ k₂)
