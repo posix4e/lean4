@@ -8,7 +8,8 @@ open Lean Lean.Compiler.LCNF
 # Stack-Allocated `@[secret]` Zeroization & `NonDowngradeable` Integration Tests
 
 Verifies:
-1. `@[secret]` types register automatically in Layer 1's `NonDowngradeable` extension (`isNonDowngradeable`).
+1. `@[secret]` types register automatically in Layer 1's `NonDowngradeable` extension (`isNonDowngradeable`),
+   and `OwnershipCheck` rejects root `inc` (`E0003`) and closure capture (`E0005`) on `@[secret]` handles.
 2. Non-escaping `@[secret]` structs lower to Layer 2 `.stackLocal` (`LEAN_STACK_CTOR` + `lean_init_stack_ctor`),
    emit `0` `lean_alloc_ctor` / `0` `lean_wipe_free_ctor` / `0` `mi_free`, emit explicit barrier-protected
    `lean_memzero_explicit(&_s_...m_data[0], ...)` before `return`, and record `expectStackWipeBytes` in `.secret.json`.
@@ -25,6 +26,22 @@ structure StackFe where
 
 #eval show CoreM Unit from do
   assert! isNonDowngradeable (← getEnv) ``StackFe
+
+set_option compiler.ownership.testFault "rootinc" in
+/--
+error: ownership [E0003]: in `faultSecretRootInc`, `x` violates uniqueness or aliasing exclusivity (`@*`)
+-/
+#guard_msgs in
+@[secret, noinline] def faultSecretRootInc (x : @* StackFe) : UInt64 :=
+  declassify% "a0" x.a0
+
+set_option compiler.ownership.testFault "papcapture" in
+/--
+error: ownership [E0005]: in `faultSecretPap`, borrowed, reset-token, or non-downgradeable handle `x` escapes illegally
+-/
+#guard_msgs in
+@[secret, noinline] def faultSecretPap (x : @* StackFe) : @* StackFe :=
+  x
 
 @[noinline, secret]
 def stackFeCtEq (a b : @& StackFe) : UInt64 :=

@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.PullLetDecls
+public import Lean.Compiler.LCNF.OwnershipCheck
 public import Lean.Compiler.LCNF.StackAlloc
 public import Lean.Compiler.LCNF.CSE
 public import Lean.Compiler.LCNF.JoinPoints
@@ -156,6 +157,7 @@ def builtinPassManager : PassManager := {
     expandResetReuse,
     coalesceRC,
     pushProj (occurrence := 1),
+    ownershipCheck,
     stackAlloc,
     detectSimpleGround,
     inferVisibility (phase := .impure),
