@@ -152,17 +152,36 @@ def internalizeLetDecl (decl : LetDecl pu) : InternalizeM pu (LetDecl pu) := do
   modifyLCtx fun lctx => lctx.addLetDecl decl
   return decl
 
+private partial def codeHasJmpTo (target : FVarId) (c : Code pu) : Bool :=
+  match c with
+  | .let _ k => codeHasJmpTo target k
+  | .fun d k _ | .jp d k =>
+    (d.fvarId != target && codeHasJmpTo target d.value) || codeHasJmpTo target k
+  | .jmp j _ => j == target
+  | .cases cs => cs.alts.any fun alt => codeHasJmpTo target alt.getCode
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .setTag (k := k) ..
+  | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. =>
+    codeHasJmpTo target k
+  | .return .. | .unreach .. => false
+
 mutual
 
 partial def internalizeFunDecl (decl : FunDecl pu) : InternalizeM pu (FunDecl pu) := do
   let type ← internalizeExpr decl.type
   let binderName ← refreshBinderName decl.binderName
   let params ← decl.params.mapM internalizeParam
-  let value ← internalizeCode decl.value
-  let fvarId ← mkNewFVarId decl.fvarId
-  let decl := ⟨fvarId, binderName, params, type, value⟩
-  modifyLCtx fun lctx => lctx.addFunDecl decl
-  return decl
+  if codeHasJmpTo decl.fvarId decl.value then
+    let fvarId ← mkNewFVarId decl.fvarId
+    let value ← internalizeCode decl.value
+    let decl := ⟨fvarId, binderName, params, type, value⟩
+    modifyLCtx fun lctx => lctx.addFunDecl decl
+    return decl
+  else
+    let value ← internalizeCode decl.value
+    let fvarId ← mkNewFVarId decl.fvarId
+    let decl := ⟨fvarId, binderName, params, type, value⟩
+    modifyLCtx fun lctx => lctx.addFunDecl decl
+    return decl
 
 partial def internalizeCode (code : Code pu) : InternalizeM pu (Code pu) := do
   match code with

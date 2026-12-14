@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.PassManager
+import Lean.Compiler.LCNF.StackAlloc
 import Lean.Compiler.LCNF.ToImpureType
 import Lean.Compiler.LCNF.Uniqueness.Instrument
 import Init.While
@@ -223,12 +224,15 @@ structure UniqueResetScan where
 Collect `reset` `LetDecl.fvarId`s whose target is statically unique (`own == .unique`) and has not
 been downgraded by an `inc` (except a single-owner `oproj` handoff whose parent was already dropped).
 -/
-partial def collectUniqueResets (decl : Decl .impure) (code : Code .impure) :
+partial def collectUniqueResets (decl : Decl .impure) (code : Code .impure)
+    (sccNames : NameSet := ({} : NameSet).insert decl.name)
+    (isRecScc : Bool := StackAlloc.hasSccCallCycle #[decl]) :
     CompilerM FVarIdHashSet := do
   if isBoxedName decl.name || Uniqueness.compiler.unique.debug.get (← getOptions) ||
       Uniqueness.isFailedDecl (← getEnv) decl.name then
     return {}
-  let mut init : UniqueTrack := {}
+  let nonEscapingFresh ← StackAlloc.collectNonEscapingFreshCtors decl code sccNames isRecScc
+  let mut init : UniqueTrack := { uniqueVars := nonEscapingFresh }
   for p in decl.params do
     if p.isUnique then
       init := { init with uniqueVars := init.uniqueVars.insert p.fvarId }
@@ -568,18 +572,26 @@ where
 
 end
 
-def Decl.expandResetReuse (decl : Decl .impure) : CompilerM (Decl .impure) := do
+def Decl.expandResetReuse (decl : Decl .impure)
+    (sccNames : NameSet := ({} : NameSet).insert decl.name)
+    (isRecScc : Bool := StackAlloc.hasSccCallCycle #[decl]) : CompilerM (Decl .impure) := do
   if (← getConfig).resetReuse then
     let value ← decl.value.mapCodeM fun code => do
-      let uniqueResets ← collectUniqueResets decl code
+      let uniqueResets ← collectUniqueResets decl code sccNames isRecScc
       code.expandResetReuse #[] decl.type |>.run' { uniqueResets }
     let decl := { decl with value }
     return decl
   else
     return decl
 
-public def expandResetReuse : Pass :=
-  Pass.mkPerDeclaration `expandResetReuse .impure Decl.expandResetReuse
+public def expandResetReuse : Pass where
+  phase := .impure
+  phaseOut := .impure
+  name := `expandResetReuse
+  run := fun decls => do
+    let sccNames := decls.foldl (init := ({} : NameSet)) fun acc d => acc.insert d.name
+    let isRecScc := StackAlloc.hasSccCallCycle decls
+    decls.mapM fun d => d.expandResetReuse sccNames isRecScc
 
 builtin_initialize
   registerTraceClass `Compiler.expandResetReuse (inherited := true)
