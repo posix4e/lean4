@@ -33,6 +33,34 @@ stripped in LCNF after inserting a constant-time value barrier.
 @[never_extract, noinline, expose]
 def lcDeclassify {α : Sort u} (_ : @& String) (a : α) : α := a
 
+namespace Lean
+
+set_option linter.unusedVariables.funArgs false in
+/--
+Keeps the evaluation of `a` in the compiled program even though nothing reads its value.
+
+The compiler never removes a `keepEffect a`, never merges two of them, never moves one out of its
+function and never moves one into a branch, so the computation of `a` that feeds it stays where it
+was written too. It pins an effect that hides behind an `@[extern]` function with a pure type.
+-/
+@[never_extract, noinline, extern c inline "lean_box(0)"]
+def keepEffect {β : Type} (a : @& β) : Unit := ()
+
+set_option linter.unusedVariables.funArgs false in
+/--
+`effectThen a k` is `k ()`: `a` is evaluated first, for its effect, and then `k` runs.
+
+It replaces the idiom `f a (fun _ => e)` of functions such as `dbgTrace`, where the closure is
+there only to say "afterwards". The compiler rewrites every `effectThen a k` to `keepEffect a`
+followed by the body of `k` in place (`Lean.Compiler.LCNF.lowerEffectThen`). So no closure is
+allocated, a tail call in `k` stays a tail call, and `k` may use a value that must not be captured
+by a closure: a `@[secret]` value or a `@*` one.
+-/
+@[never_extract, noinline, expose, reducible, extern c inline "lean_apply_1(#4, lean_box(0))"]
+def effectThen {β : Type} {α : Type u} (a : @& β) (k : Unit → α) : α := k ()
+
+end Lean
+
 /-- Print stack trace to stderr before evaluating given closure. Currently supported on Linux only. -/
 @[never_extract, extern "lean_dbg_stack_trace"]
 def dbgStackTrace {α : Type u} (f : Unit → α) : α := f ()

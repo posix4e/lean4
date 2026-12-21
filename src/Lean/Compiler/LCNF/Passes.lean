@@ -34,6 +34,7 @@ public import Lean.Compiler.LCNF.ExpandResetReuse
 public import Lean.Compiler.LCNF.SimpleGroundExpr
 public import Lean.Compiler.LCNF.Uniqueness.Instrument
 public import Lean.Compiler.LCNF.Secret.Check
+public import Lean.Compiler.LCNF.EffectThen
 
 public section
 
@@ -97,6 +98,8 @@ def builtinPassManager : PassManager := {
   basePasses := #[
     Uniqueness.instrument,
     init,
+    -- First, so that every later pass sees the continuation of an `effectThen` in place.
+    lowerEffectThen,
     pullInstances,
     cse (shouldElimFunDecls := false),
     simp,

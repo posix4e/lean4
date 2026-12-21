@@ -134,6 +134,10 @@ def initialDecisions (cs : Cases .pure) : BaseFloatM (Std.HashMap FVarId Decisio
     if let .let decl := val then
       if (← ignore? decl) then
         return (acc.insert decl.fvarId .dont, owned, afterMarker)
+      -- `Lean.keepEffect` holds an effect where it was written: it does not move into an arm.
+      if decl.value matches .const ``Lean.keepEffect .. then
+        let (_, owned) ← (visitDecl (← getEnv) val).run owned
+        return (acc.insert decl.fvarId .dont, owned, afterMarker)
       if decl.value matches .const ``dbgTraceIfShared .. then
         let (_, owned) ← (visitDecl (← getEnv) val).run owned
         return (acc.insert decl.fvarId .unknown, owned, true)

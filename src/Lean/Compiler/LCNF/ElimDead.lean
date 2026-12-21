@@ -54,7 +54,11 @@ abbrev collectFVarM (fvarId : FVarId) : M Unit :=
 
 def LetValue.safeToElim (val : LetValue pu) : Bool :=
   match pu with
-  | .pure => true
+  | .pure =>
+    match val with
+    -- `Lean.keepEffect` is there to keep its argument's evaluation.
+    | .const declName _ _ => declName != ``Lean.keepEffect
+    | _ => true
   | .impure =>
     match val with
     | .ctor .. | .reset .. | .reuse .. | .oproj .. | .uproj .. | .sproj .. | .lit .. | .pap ..

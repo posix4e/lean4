@@ -261,7 +261,8 @@ partial def simp (code : Code .pure) : SimpM (Code .pure) := withIncRecDepth do
       attachCodeDecls decls k
     else
       let k ← simp k
-      if (← isUsed decl.fvarId) then
+      -- `Lean.keepEffect` is there to keep its argument's evaluation, so it is never dead.
+      if (← isUsed decl.fvarId) || decl.value matches .const ``Lean.keepEffect .. then
         markUsedLetDecl decl
         return code.updateLet! decl k
       else
