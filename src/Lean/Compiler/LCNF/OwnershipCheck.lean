@@ -987,6 +987,10 @@ private structure ScopeCtx where
   droppedResetTokens : Std.HashSet Nat := {}
   /-- Dismantled containers already re-shelled on the current path. -/
   dismantledFVars : FVarIdSet := {}
+  /-- Fields taken out of a dismantled container (`container ↦ (slot, child)`) that the current path has
+      not overwritten. Such a field is still in the container: when the container is handed on, the
+      model puts the child back (`writeBack`). -/
+  pendingWriteBack : Std.HashMap FVarId (Array (Nat × FVarId)) := {}
   varMap : Std.HashMap FVarId Nat := {}
   jpParamMap : Std.HashMap FVarId (Array (FVarId × Nat × Bool × Bool)) := {}
 
@@ -1231,8 +1235,29 @@ partial def translateToCore (d : Decl .impure)
           borrowedFVars := nextBorrowed
           unownedProjFVars := nextUnowned
           dismantledFVars := if forResetJp?.isSome then ctx.dismantledFVars else ctx.dismantledFVars.insert pfv
+          pendingWriteBack :=
+            if forResetJp?.isSome then ctx.pendingWriteBack
+            else ctx.pendingWriteBack.insert pfv ((ctx.pendingWriteBack.getD pfv #[]) ++ extractedPairs)
         }
         return (ctx', wrap)
+
+      -- `dismantleContainer` takes a field out of the container when some path overwrites its slot. On a
+      -- path that does not, the compiled code leaves the field where it is, and the container is handed
+      -- on with it. The model says so with an `oset` of the child just before the container is consumed.
+      -- If that path had dropped the child, the `oset` is a use after move and the check reports it.
+      let writeBack (ctx : ScopeCtx) (preWrap : PreCode → PreCode)
+          (consumedArgs : Array (LCNF.Arg .impure)) : BridgeM (ScopeCtx × (PreCode → PreCode)) := do
+        let mut pending := ctx.pendingWriteBack
+        let mut wrap : PreCode → PreCode := preWrap
+        for a in consumedArgs do
+          if let .fvar v := a then
+            if let some slots := pending[v]? then
+              if let some shellVid := ctx.varMap[v]? then
+                for (slot, cfv) in slots do
+                  if let some cvid := ctx.varMap[cfv]? then
+                    wrap := wrap ∘ (fun inner => .oset shellVid slot (.var cvid) inner)
+              pending := pending.erase v
+        return ({ ctx with pendingWriteBack := pending }, wrap)
 
       -- Detect `ExpandResetReuse` `expandUnique` un-`inc`'d slot move before consuming instruction:
       let maybeDismantle (ctx : ScopeCtx) (consumedArgs : Array (LCNF.Arg .impure))
@@ -1407,6 +1432,9 @@ partial def translateToCore (d : Decl .impure)
                   dismantleContainer ctx1 y k
                 else
                   pure (ctx1, id)
+              -- The slot is overwritten on some path only: on the others the field is still in `y`.
+              let ctx2 := { ctx2 with pendingWriteBack :=
+                ctx2.pendingWriteBack.insert y ((ctx2.pendingWriteBack.getD y #[]).push (slot, ld.fvarId)) }
               return .letDecl readTmp .shared none (.isShared yid)
                 (.letDecl x .shared (some x) (.dummySharedObj x) (dWrap (← go ctx2 k)))
             -- Shared (non-`@*`) field copied out via `inc` from a `@*` container (or its borrowed element
@@ -1529,6 +1557,7 @@ partial def translateToCore (d : Decl .impure)
               let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
               return .letDecl x .shared none (.litNat info.cidx) (← go ctx' k)
           let (ctx, preWrap) ← maybeDismantle ctx args k
+          let (ctx, preWrap) ← writeBack ctx preWrap args
           let x ← mintVar ld.binderName true isND
           markStructVar x
           if info.ssize + info.usize * 8 > 0 then
@@ -1562,6 +1591,7 @@ partial def translateToCore (d : Decl .impure)
           return .letDecl x own (some x) (.reset n yid) (← go ctx' k)
         | .reuse tok info _ args =>
           let (ctx, preWrap) ← maybeDismantle ctx args k
+          let (ctx, preWrap) ← writeBack ctx preWrap args
           let tid := ctx.varMap.getD tok 0
           let x ← mintVar ld.binderName true isND
           unifyVars x tid
@@ -1579,6 +1609,7 @@ partial def translateToCore (d : Decl .impure)
           return preBinds (.letDecl x own (some x) (.reuse tid x info.cidx cargs) (← go ctx' k))
         | .pap fn args =>
           let (ctx, preWrap) ← maybeDismantle ctx args k
+          let (ctx, preWrap) ← writeBack ctx preWrap args
           let x ← mintVar ld.binderName true false true
           let stubName := s!"{fn}@pap{x}"
           let mut preBinds : PreCode → PreCode := preWrap
@@ -1608,6 +1639,7 @@ partial def translateToCore (d : Decl .impure)
           return preBinds (.letDecl x own (some x) (.pap stubName papArgs) (← go ctx' k))
         | .fvar g args =>
           let (ctx, preWrap) ← maybeDismantle ctx (#[.fvar g] ++ args) k
+          let (ctx, preWrap) ← writeBack ctx preWrap (#[.fvar g] ++ args)
           let gid := ctx.varMap.getD g 0
           let retObj := ld.type.isPossibleRef
           let x ← mintVar ld.binderName retObj isND
@@ -1785,6 +1817,7 @@ partial def translateToCore (d : Decl .impure)
             if !((ps[i]?.map (·.borrow)).getD false) then
               consumingArgs := consumingArgs.push args[i]
           let (ctx, preWrap) ← maybeDismantle ctx consumingArgs k
+          let (ctx, preWrap) ← writeBack ctx preWrap consumingArgs
           let retObj := ld.type.isPossibleRef
           let arraySwapUniq : Bool :=
             if f == ``Array.uget || f == ``Array.getInternal then
@@ -1888,10 +1921,15 @@ partial def translateToCore (d : Decl .impure)
             if let some (_, _, extPairs) := (← get).resetJpSharedToExtracted[jpArr[shIdx].1]? then
               for (_, cfv) in extPairs do
                 bodyUnowned := bodyUnowned.erase cfv
+        -- The body is reached from jumps in `k`. A slot that `k` writes may have been written by then,
+        -- so it is not put back in the body.
+        let bodyPending := ctx.pendingWriteBack.fold (init := ctx.pendingWriteBack) fun acc c slots =>
+          let written := collectOsetSlotsOn c k
+          acc.insert c (slots.filter fun (slot, _) => !written.contains slot)
         let body' ← go { ctx with
           varMap := bodyVarMap, borrowedFVars := bodyBorrowed,
           uniqueHintFVars := bodyUniqHints, unownedProjFVars := bodyUnowned,
-          jpParamMap := jpMap' } jd.value
+          jpParamMap := jpMap', pendingWriteBack := bodyPending } jd.value
         modify fun s => { s with oprojInScope := savedProjs }
         let finalJpPs := if swapResetJp then [jpPs[1]!, jpPs[0]!] else jpPs
         return .jpDecl jid finalJpPs body' k'
@@ -1899,7 +1937,11 @@ partial def translateToCore (d : Decl .impure)
       | .jmp j args =>
         let some jpArr := ctx.jpParamMap[j]? | return .unreach
         let jid := ctx.varMap.getD j 0
-        let mut preBinds : PreCode → PreCode := id
+        let mut ownedArgs : Array (LCNF.Arg .impure) := #[]
+        for h : i in *...jpArr.size do
+          if !jpArr[i].2.2.2 then ownedArgs := ownedArgs.push (args.getD i .erased)
+        let (ctx, wb) ← writeBack ctx id ownedArgs
+        let mut preBinds : PreCode → PreCode := wb
         let mut jargs : List Verification.Arg := []
         for h : i in *...jpArr.size do
           let (_, pid, isObj, isBorrow) := jpArr[i]
@@ -2089,17 +2131,23 @@ partial def translateToCore (d : Decl .impure)
         return .cases did preAlts
 
       | .return x =>
+        let (ctx, wb) ← writeBack ctx id #[.fvar x]
         let (ra, w) ← lowerArgFor ctx (.fvar x) ctx.retTyNode?
         match ra with
-        | .var vid => return w (.ret vid)
+        | .var vid => return wb (w (.ret vid))
         | _ =>
           let z ← mintVar `_retLit false
-          return w (.letDecl z .shared none (.litNat 0) (.ret z))
+          return wb (w (.letDecl z .shared none (.litNat 0) (.ret z)))
 
       | .unreach _ => return .unreach
 
       | .oset x slot y k =>
         let (ctx, preWrap) ← maybeDismantle ctx #[y] k
+        let (ctx, preWrap) ← writeBack ctx preWrap #[y]
+        let ctx := match ctx.pendingWriteBack[x]? with
+          | some slots =>
+            { ctx with pendingWriteBack := ctx.pendingWriteBack.insert x (slots.filter (·.1 != slot)) }
+          | none => ctx
         let xid := ctx.varMap.getD x 0
         let sNode ← ensureSlotVar xid slot
         let (ya, w) ← lowerArgFor ctx y (some sNode)
@@ -2540,6 +2588,8 @@ def checkDecl (d : Decl .impure) (forceTrack : Bool := false)
     d.resultOwn == .unique || d.params.any (·.isUnique) || codeHasUnique body
   unless hasTracked do return (#[], 0, 0)
   let tr ← translateToCore d closedStrs
+  -- What the verified core is given, so that a verdict can be replayed outside the compiler.
+  trace[Compiler.ownershipCheck] "{d.name}\nlayouts:\n{repr tr.layouts}\nprog:\n{repr tr.prog}"
   let coreErrs := Verification.checkFnDecl tr.isNonDowngradeable tr.layouts tr.prog tr.fn false
   let mut msgs : Array String := #[]
   for e in coreErrs do
